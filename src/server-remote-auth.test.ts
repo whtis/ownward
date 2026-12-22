@@ -139,7 +139,21 @@ describe("listen=all remote authentication", () => {
   // 评审第 2 条：本机无 Origin 的请求（curl / agent）不能作答审批、切全部放行、往任务里塞「用户的决定」
   test("人工写接口：路由表 + 页面会话 / token 才放行", async () => {
     const { isHumanOnlyRoute, humanWriteDenial } = await import("./server.ts");
-    for (const p of ["/api/decisions/t1%3Ar1", "/api/dev/approval-mode", "/api/dev/set-access", "/api/work/items/t1%231/note", "/api/actions/choose", "/api/assistant/control", "/api/assistant/role-proposal"]) expect(isHumanOnlyRoute("POST", p)).toBe(true);
+    for (const p of [
+      "/api/decisions/t1%3Ar1", "/api/decisions/t1/action", "/api/dev/approval-mode", "/api/dev/set-access",
+      "/api/approvals/revoke", "/api/approvals/revoke-many",
+      "/api/work/items/t1%231/note", "/api/actions/choose", "/api/assistant/control", "/api/assistant/role-proposal",
+      "/api/roles/dev/candidates/c1/promote", "/api/roles/dev/candidates/c1/dismiss",
+      "/api/roles/owner-x/project-candidates/pc1/promote", "/api/roles/owner-x/project-candidates/pc1/dismiss",
+      "/api/roles/owner-x/project-candidates/accept-batch", "/api/roles/owner-x/project-candidates/dismiss-batch",
+      "/api/roles/owner-x/auto-decisions/a1/undo",
+      "/api/roles/owner-x/project-status/refresh", "/api/roles/owner-x/project-status/toggle",
+      "/api/vault/save", "/api/vault/new", "/api/today/memory-review", "/api/memory/goals/confirm", "/api/today/runner-recheck",
+    ]) expect(isHumanOnlyRoute("POST", p)).toBe(true);
+    // 候选创建口与全局候选追加口留给 Shift/自动化写入待审池（不涉及合并正式记忆）
+    expect(isHumanOnlyRoute("POST", "/api/roles/owner-x/project-candidates")).toBe(false);
+    expect(isHumanOnlyRoute("POST", "/api/roles/dev/candidates")).toBe(false);
+    expect(isHumanOnlyRoute("POST", "/api/memory/candidates")).toBe(false);
     expect(isHumanOnlyRoute("GET", "/api/decisions/t1%3Ar1")).toBe(false);
     expect(isHumanOnlyRoute("GET", "/api/decisions")).toBe(false);
     expect(isHumanOnlyRoute("POST", "/api/work/items/seen")).toBe(false);
@@ -217,9 +231,9 @@ describe("listen=all remote authentication", () => {
       const server = startServer({ webDist }), base = "http://127.0.0.1:" + server.port;
       const token = readFileSync(join(process.env.OWNWARD_DATA_ROOT, "secrets/api-token.txt"), "utf8").trim();
       const defaultBody = { choice: "allow", remember: "global", id: "t1", mode: "all-access", access: "full" };
-      const call = async (path, headers = {}, body = defaultBody) => {
+      const call = async (path, headers = {}, body = defaultBody, method = "POST") => {
         for (let attempt = 1; ; attempt++) {
-          try { const r = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }); const t = await r.text(); return r.status + (t.includes("HUMAN_ONLY") ? ":HUMAN_ONLY" : ""); }
+          try { const r = await fetch(base + path, { method, headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }); const t = await r.text(); return r.status + (t.includes("HUMAN_ONLY") ? ":HUMAN_ONLY" : ""); }
           catch (error) { if (attempt >= 3 || !/ECONNRESET|ECONNREFUSED|socket/i.test(String(error?.code ?? error))) throw error; await Bun.sleep(50); }
         }
       };
@@ -261,6 +275,24 @@ describe("listen=all remote authentication", () => {
       result.preserved = breaker.incident("runner").incidentId === next;
       result.bearerReset = await call("/api/action", { authorization: "Bearer " + token }, contextual(next));
       result.curlAssistantControl = await call("/api/assistant/control");
+      // 实际走 HTTP，不只检查路由谓词。处理器移到人工门之前、漏传门禁回调都会失败。
+      result.unguarded = [];
+      for (const route of [
+        "/api/approvals/revoke", "/api/approvals/revoke-many",
+        "/api/roles/dev/candidates/c1/promote", "/api/roles/dev/candidates/c1/dismiss",
+        "/api/roles/owner-x/project-candidates/x/promote", "/api/roles/owner-x/project-candidates/x/dismiss",
+        "/api/roles/owner-x/project-candidates/accept-batch", "/api/roles/owner-x/project-candidates/dismiss-batch",
+        "/api/roles/owner-x/auto-decisions/test/undo", "/api/roles/owner-x/project-status/refresh",
+        "/api/roles/owner-x/project-status/toggle", "/api/vault/save", "/api/vault/new", "/api/today/memory-review", "/api/memory/goals/confirm", "/api/today/runner-recheck",
+        "/api/report-drafts/example/2026-12-17", "/api/report-drafts/example/2026-12-17/approve",
+        "/api/report-drafts/example/2026-12-17/skip", "/api/shifts", "/api/shifts/example/run",
+      ]) {
+        const status = await call(route, {}, {});
+        if (status !== "403:HUMAN_ONLY") result.unguarded.push({route, status});
+      }
+      result.draftPut = await call("/api/report-drafts/example/2026-12-17", {}, {}, "PUT");
+      result.pageRevoke = await call("/api/approvals/revoke", browser, {});
+      result.tokenRevoke = await call("/api/approvals/revoke-many", { authorization: "Bearer " + token }, {});
       server.stop(true);
       console.log(JSON.stringify(result));
       process.exit(0);
@@ -270,6 +302,7 @@ describe("listen=all remote authentication", () => {
     try {
       expect(exitCode, stderr).toBe(0);
       expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
+        unguarded: [], draftPut: "403:HUMAN_ONLY", pageRevoke: "404", tokenRevoke: "400",
         curlDecision: "403:HUMAN_ONLY", curlMode: "403:HUMAN_ONLY", curlAccess: "403:HUMAN_ONLY", curlNote: "403:HUMAN_ONLY", curlChoose: "403:HUMAN_ONLY",
         curlOrigin: "403:HUMAN_ONLY", bearer: false, page: false, remote: false,
         curlBreakerReset: "403:HUMAN_ONLY", pageBreakerReset: false,

@@ -8,12 +8,13 @@ import type { Msg } from "../conversation/fold.ts";
 import { DialogCloseButton } from "../dialog.tsx";
 import { lang, t } from "../i18n.ts";
 import { toast } from "../state/toast.ts";
-import { cardKey, defaultPicks, fileName, pickables, rangeFragments, toCard } from "./model.ts";
-import { FORMATS, guessFormat, renderCard, THEMES, type CardMsg } from "./render.ts";
+import { cardKey, defaultPicks, defaultShareTitle, fileName, pickables, rangeFragments, toCard } from "./model.ts";
+import { redact } from "./redact.ts";
+import { FORMATS, guessFormat, renderCard, THEMES } from "./render.ts";
 // 样式 share.css 由 work/Drawer.tsx 静态 import 进 main.css：懒加载 chunk 自己 import 的 CSS 会被 Bun 拆成 chunk-*.css，但没有人去加载它
 
 export type ShareCtx = {
-  title: string; project?: string; provider?: string;
+  project?: string; provider?: string;
   messages: Msg[]; omitted?: number;
   /** 点「分享」那一刻页面上的划选（Drawer 在 mousedown 时记下）：落在对话里就只分享这几段 */
   range?: Range | null;
@@ -29,13 +30,16 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
   const preset = useMemo(() => ctx.fragments ?? rangeFragments(ctx.range || null), [ctx]);
   const [usePreset, setUsePreset] = useState(!!preset);
   const [picked, setPicked] = useState<number[]>(() => defaultPicks(list));
-  const [title, setTitle] = useState(ctx.title || ""), [theme, setTheme] = useState(() => (THEMES[store.get("ownward-share-theme")] ? store.get("ownward-share-theme") : "warm"));
+  const [manualTitle, setManualTitle] = useState<string | null>(null);
+  const [theme, setTheme] = useState(() => (THEMES[store.get("ownward-share-theme")] ? store.get("ownward-share-theme") : "warm"));
   const [format, setFormat] = useState(() => (FORMATS[store.get("ownward-share-format")] ? store.get("ownward-share-format") : guessFormat()));
   const [redactOn, setRedact] = useState(true);
   const [preview, setImg] = useState<{ key: string; blob: Blob; url: string } | null>(null), [err, setErr] = useState(""), [canShare, setCanShare] = useState(false);
   const seq = useRef(0), dlg = useRef<HTMLDivElement>(null);
 
-  const messages: CardMsg[] = usePreset && preset ? preset.map(({ role, text }) => ({ role, text })) : toCard(list, picked);
+  const messages = useMemo(() => usePreset && preset ? preset : toCard(list, picked), [usePreset, preset, list, picked]);
+  // 只在没有编辑过时跟随选区。手动清空也要保留。
+  const title = useMemo(() => manualTitle ?? defaultShareTitle(messages), [manualTitle, messages]);
   const key = JSON.stringify([cardKey(messages), title, theme, format, redactOn, usePreset, picked]);
   // 重画期间不能导出上一版，尤其是切回划选或重新打开脱敏时。
   const img = preview?.key === key ? preview : null;
@@ -77,7 +81,8 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
   };
   const shareNative = async () => {
     if (!img) return;
-    try { await navigator.share({ files: [new File([img.blob], fileName(), { type: "image/png" })], title: title || "Ownward" }); }
+    const shareTitle = (redactOn ? redact(title) : title).trim();
+    try { await navigator.share({ files: [new File([img.blob], fileName(), { type: "image/png" })], title: shareTitle || "Ownward" }); }
     catch (e) { if ((e as Error)?.name !== "AbortError") toast(t("系统分享失败，请用「下载 PNG」"), "bad"); }
   };
 
@@ -114,7 +119,7 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
           </div>
           <div class="nx-share-side">
             <label class="nx-f-label" for="nx-share-title">{t("标题")}</label>
-            <input id="nx-share-title" class="nx-search" type="text" maxLength={120} value={title} placeholder={t("给这张图起个标题（可留空）")} onInput={(e) => setTitle((e.target as HTMLInputElement).value)} />
+            <input id="nx-share-title" class="nx-search" type="text" maxLength={120} value={title} placeholder={t("给这张图起个标题（可留空）")} onInput={(e) => setManualTitle((e.target as HTMLInputElement).value)} />
             <div class="nx-f-label">{t("风格")}</div>
             <div class="nx-share-themes" role="radiogroup" aria-label={t("风格")}>
               {Object.entries(THEMES).map(([k, v]) => <button key={k} type="button" role="radio" aria-checked={theme === k} data-on={theme === k ? "true" : undefined} class="nx-share-theme" title={t(v.label)} style={`background:${v.paper};color:${v.accent}`} onClick={() => { setTheme(k); store.set("ownward-share-theme", k); }}>Aa</button>)}

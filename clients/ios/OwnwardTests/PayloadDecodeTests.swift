@@ -74,8 +74,20 @@ struct PayloadDecodeTests {
         #expect(one.rememberLimit == "none")
     }
 
+    @MainActor @Test func workSnapshotsShareOrder() throws {
+        let http = try Payload.decode("work_items", as: WorkItemsPayload.self)
+        let sse = try Payload.frame("work", as: WorkItemsPayload.self)
+        let order = WorkSnapshotOrder()
+        let request = order.beginRequest()
+        #expect(order.receive(sse) == .apply)
+        #expect(order.receive(http, request: request) == .ignore)
+        #expect(order.receive(sse) == .confirmed)
+    }
+
     @Test func workItems_column与whoColor_线程卡带threadIndex() throws {
         let p = try Payload.decode("work_items", as: WorkItemsPayload.self)
+        #expect(p.instanceId == "daemon-fixture-a")
+        #expect(p.revision == 42)
         #expect(!p.items.isEmpty)
         #expect(Set(p.items.map(\.column)) == ["needs-you", "running", "done"])
         let task = try #require(p.items.first { $0.id == "20261104-ctrt" })
@@ -144,6 +156,15 @@ struct PayloadDecodeTests {
         #expect(msgs.allSatisfy { larkTsMs($0.ts) > 0 })
     }
 
+    @Test func 归档摘要保留话题键时间和末句() throws {
+        let response = try Payload.decode("assistant_history", as: SearchResponse.self)
+        let hit = try #require(response.hits.first)
+        #expect(response.hits.count == 1)
+        #expect(hit.taskId == "as:first")
+        #expect(hit.title == "周五的评审" && hit.snippet == "上午十点开始")
+        #expect(hit.lastAt == 1793782804000 && hit.archived)
+    }
+
     @Test func 角色与主助手() throws {
         let roles = try Payload.decode("roles", as: RolesResponse.self)
         #expect(roles.roles.contains { $0.id == "fixture" })
@@ -174,7 +195,10 @@ struct PayloadDecodeTests {
         #expect(try Payload.frame("tasks", as: [WorkTask].self).contains { $0.id == "20261104-ctrt" && $0.roleName == "fixture" })
         guard case .object(let inbox)? = try Payload.frames()["inbox"], case .number(let rev)? = inbox["rev"] else { Issue.record("inbox 帧缺 rev"); return }
         #expect(rev > 0)
-        #expect(try Payload.frame("work", as: WorkItemsPayload.self).items.contains { $0.column == "needs-you" })
+        let board = try Payload.frame("work", as: WorkItemsPayload.self)
+        #expect(board.items.contains { $0.column == "needs-you" })
+        #expect(board.instanceId == "daemon-fixture-a")
+        #expect(board.revision == 43)
         let d = try Payload.frame("decision", as: Decision.self)
         #expect(d.state == "pending")
         #expect(d.id == "20261104-ctse:approval-sse")

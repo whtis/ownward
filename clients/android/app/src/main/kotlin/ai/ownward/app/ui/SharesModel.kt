@@ -156,14 +156,88 @@ fun shareSourceLabel(source: ShareSource?): String {
     return ""
 }
 
-fun formatShareCopyBundle(item: ShareAdminItem): String {
-    val lines = mutableListOf(item.title, tr("链接：${item.url}", "Link: ${item.url}"))
-    if (!item.passcode.isNullOrEmpty()) {
-        lines += tr("访问码：${item.passcode}", "Passcode: ${item.passcode}")
+private fun encodeSharePasscodeComponent(code: String): String {
+    val sb = StringBuilder(code.length)
+    for (b in code.toByteArray(Charsets.UTF_8)) {
+        val c = b.toInt() and 0xFF
+        val ok = (c in 'A'.code..'Z'.code) || (c in 'a'.code..'z'.code) || (c in '0'.code..'9'.code) ||
+            c == '-'.code || c == '_'.code || c == '.'.code || c == '!'.code ||
+            c == '~'.code || c == '*'.code || c == '\''.code || c == '('.code || c == ')'.code
+        if (ok) sb.append(c.toChar())
+        else sb.append(String.format(java.util.Locale.US, "%%%02X", c))
     }
-    val exp = item.expiresAt?.takeIf { it.isNotEmpty() }
-    if (exp != null) {
-        val day = exp.take(10)
+    return sb.toString()
+}
+
+fun sharePlainUrl(item: ShareAdminItem): String {
+    item.plainUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    val raw = item.url.trim()
+    val hashIdx = raw.indexOf('#')
+    return if (hashIdx >= 0) raw.substring(0, hashIdx) else raw
+}
+
+fun shareDirectUrl(item: ShareAdminItem): String {
+    val plain = sharePlainUrl(item)
+    val code = item.passcode?.trim().orEmpty()
+    return if (item.visibility == "passcode" && code.isNotEmpty() && plain.isNotEmpty()) {
+        "$plain#code=${encodeSharePasscodeComponent(code)}"
+    } else {
+        plain
+    }
+}
+
+private fun shareZone(timezone: String?): java.time.ZoneId =
+    runCatching { timezone?.takeIf { it.isNotBlank() }?.let { java.time.ZoneId.of(it) } }.getOrNull()
+        ?: java.time.ZoneId.systemDefault()
+
+fun formatShareExpiryDate(iso: String?, timezone: String? = null): String {
+    val raw = iso?.trim().orEmpty()
+    if (raw.isEmpty()) return ""
+    val ms = isoMsOrNull(raw)
+    if (ms != null) {
+        return java.time.Instant.ofEpochMilli(ms).atZone(shareZone(timezone)).toLocalDate().toString()
+    }
+    return if (raw.length >= 10) raw.take(10) else ""
+}
+
+fun defaultCustomExpiryDate(
+    item: ShareAdminItem,
+    nowMs: Long = System.currentTimeMillis(),
+    timezone: String? = null,
+): String {
+    val zone = shareZone(timezone)
+    if (!item.expired) {
+        val expMs = isoMsOrNull(item.expiresAt)
+        if (expMs != null && expMs > nowMs) {
+            return java.time.Instant.ofEpochMilli(expMs).atZone(zone).toLocalDate().toString()
+        }
+    }
+    return java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate().plusDays(7).toString()
+}
+
+fun validateShareCustomDate(
+    raw: String,
+    nowMs: Long = System.currentTimeMillis(),
+    timezone: String? = null,
+): String? {
+    val trimmed = raw.trim()
+    val date = runCatching { java.time.LocalDate.parse(trimmed) }.getOrNull()
+        ?: return tr("请输入有效日期（YYYY-MM-DD）", "Enter a valid date (YYYY-MM-DD)")
+    val today = java.time.Instant.ofEpochMilli(nowMs).atZone(shareZone(timezone)).toLocalDate()
+    if (date.isBefore(today)) {
+        return tr("到期时间不能早于当前时间", "Expiry cannot be in the past")
+    }
+    return null
+}
+
+fun formatShareCopyBundle(item: ShareAdminItem, timezone: String? = null): String {
+    val direct = shareDirectUrl(item)
+    val lines = mutableListOf(item.title, tr("链接：$direct", "Link: $direct"))
+    if (item.visibility == "passcode" && !item.passcode.isNullOrEmpty()) {
+        lines += tr("访问码：${item.passcode}（点链自动填入）", "Passcode: ${item.passcode} (auto-fills from link)")
+    }
+    val day = formatShareExpiryDate(item.expiresAt, timezone)
+    if (day.isNotEmpty()) {
         lines += tr("有效期至：$day", "Expires: $day")
     } else {
         lines += tr("有效期：永久有效", "Expires: Permanent")

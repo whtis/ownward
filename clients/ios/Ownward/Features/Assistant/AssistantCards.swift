@@ -75,7 +75,7 @@ struct AskUserCard: View {
                            : (sent || sending ? "" : tr("每题都选了才能提交", "Pick an option for every question first")))
     }
 
-    private var hint: some View { Text(tr("也可以点「接着这件事说」补充回答", "Or tap “Follow up” below to reply freely")).caption() }
+    private var hint: some View { Text(tr("也可以在下方输入框补充回答", "Or reply in the message field below")).caption() }
 }
 
 /// 会话内结构化提问卡（AskUserQuestion / ask_question，与 Android SessionAskCard / Web AskUserCard 同口径）

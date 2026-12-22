@@ -2,6 +2,8 @@
 // 以及一行怎么读（W8-B1，DESIGN §5 / §10）：文本开头的 emoji 映射成状态字形、剥掉；第一行是一句话，其余行是次级说明；
 // [项目] 标签拆出来单独画；连续同一句（同 kind + 来源 + 第一行）折成一条 ×n。
 import type { FeedEntry } from "./types.ts";
+import { feedKey } from "./feed-merge.ts";
+export { feedKey, mergeFeed } from "./feed-merge.ts";
 
 /** label 是给人看的来源名（筛选芯片、方块的 title）；颜色只做 8px 方块（DESIGN §1.4） */
 export const FEED_SOURCES: Record<string, { label: string; color: string }> = {
@@ -33,9 +35,6 @@ export function sourceChips(list: FeedEntry[]): string[] {
   for (const e of list) if (e.source && e.source !== "system" && !out.includes(e.source)) out.push(e.source);
   return out;
 }
-
-/** 条目没有 id：ts + 来源 + 文本当身份（同一毫秒同来源同文本的两条，在界面上本来也分不开） */
-export const feedKey = (e: FeedEntry) => `${e.ts}|${e.source}|${e.kind}|${e.text}`;
 
 /** 状态字形只取 DESIGN §5 里不带「需要你」含义的两个：成功 ✓（三级灰）、上线 ✓（墨色）、失败 ✕（危险色）。
  *  ◐ / ◆ 在 §5 是「等你批准 / 等你拍板」，暖色、只给此刻在等人的地方——通知流是历史记录，提醒类（🔐 ⏸ ⚠️ …）不借它们，留空位对齐。
@@ -123,10 +122,4 @@ export function feedFlag(e: FeedEntry): { notified: boolean; text: string } {
 export function newSince(shown: FeedEntry[], latest: FeedEntry[]): FeedEntry[] {
   const have = new Set(shown.map(feedKey));
   return latest.filter((e) => !have.has(feedKey(e)));
-}
-/** 并入：新的放最前，按 key 去重，封顶 cap 条 */
-export function mergeFeed(shown: FeedEntry[], fresh: FeedEntry[], cap = 300): FeedEntry[] {
-  const seen = new Set<string>(), out: FeedEntry[] = [];
-  for (const e of [...fresh, ...shown]) { const k = feedKey(e); if (seen.has(k)) continue; seen.add(k); out.push(e); }
-  return out.slice(0, cap);
 }

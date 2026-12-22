@@ -1,12 +1,16 @@
 // 报告草稿桥接层：扫描 V4 Shift（如 work-daily-curator）落盘的 runs/<jobId>/<YYYY-MM-DD>/draft.md，
 // 供今日页（Web / Android / iOS）预览、编辑、跳过与人工确认写入（红线 4：写入飞书文档永远只走人工触发）。
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
-import { join, resolve } from "path";
-import { dispatchTask, loadTasks } from "./dispatch.ts";
+import { dirname, join, resolve } from "path";
+import { archiveSession, isArchived } from "./archived-sessions.ts";
+import { dispatchTask, loadTasksAt, mutateTasksAt, type WorkTask } from "./dispatch.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { listRoles } from "./roles.ts";
+import { sessionIndex } from "./session-index.ts";
 import { loadShifts } from "./shift/store.ts";
+import { isInterruptExit } from "./task-outcome.ts";
 import { DATA, cfg, ensureDir, expandHome, log } from "./util.ts";
+import { invalidateWorkItemsCache, loadSeenStore, saveSeenStore } from "./work-items.ts";
 
 export type ReportDraftStatus = "pending" | "writing" | "written" | "skipped";
 
@@ -35,6 +39,8 @@ export interface ReportDraftDetail extends ReportDraftSummary {
 interface DraftStateRecord {
   status: ReportDraftStatus;
   writeTaskId?: string;
+  /** 仅当通过今日页点击「写入」派发时为 true；写入并核验成功后自动完成该写入任务卡 */
+  autoCompleteTask?: boolean;
   approvedAt?: string;
   skippedAt?: string;
   writtenAt?: string;
@@ -53,6 +59,18 @@ export interface ReportDraftsOptions {
   nowMs?: number;
   maxAgeDays?: number;
   includeClosed?: boolean;
+  readFinalText?: (task: WorkTask) => string | undefined;
+}
+
+export type WriteTaskOutcome =
+  | { kind: "running" }
+  | { kind: "succeeded" }
+  | { kind: "failed"; error: string; exitedZero?: boolean };
+
+export interface ReconcileReportDraftsResult {
+  changed: boolean;
+  completedTaskIds: string[];
+  failed: Array<{ id: string; title: string; taskId: string; error: string; exitedZero: boolean }>;
 }
 
 export interface ReportDraftRouteContext {
@@ -66,6 +84,13 @@ const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
 const MAX_DRAFT_BYTES = 512 * 1024;
+/** 历史版本误把 exited + 退出码 0 判成失败的固定报错文案，用于启动/读取时安全自愈 */
+const LEGACY_EXITED_ZERO_ERROR = "写入任务未成功结束（状态：exited，退出码 0）";
+const WRITE_FAIL_PREFIX_RE = /^(?:REPORT_WRITE_FAILED|REPORT_WRITE_BLOCKED|SHIFT_ERROR|SHIFT_BLOCKED|SHIFT_ALERT)\s*[:：]\s*(.*)$/i;
+const WRITE_NON_EXECUTED_RE = /(?:未执行任何飞书写入|已停止写入|停止写入|暂未写入飞书|未写入飞书)/;
+const WRITE_CONFIRMED_RE = /(?:已完成[^\n]{0,30}写入|已成功写入|此前已成功写入|内容完好在位|幂等跳过|回读核验(?:通过|一致))/;
+const RECEIPT_FAILED_STATUSES = new Set(["failed", "error", "conflict", "blocked", "aborted"]);
+const inflightApprovals = new Map<string, Promise<{ ok: true; taskId: string; msg: string }>>();
 
 export function reportDraftsRunsRoot(override?: string): string {
   const raw = String(
@@ -168,28 +193,221 @@ function friendlyDraftTitle(jobId: string, date: string, shiftName?: string): st
   return `${clean}草稿 · ${date}`;
 }
 
+function readFlightConclusion(flightPath?: string): string | undefined {
+  if (!flightPath || !existsSync(flightPath)) return undefined;
+  try {
+    const raw = readFileSync(flightPath, "utf8");
+    const m = /^##\s+结论\s*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/m.exec(raw);
+    if (!m) return undefined;
+    const text = m[1]!.replace(/^\*\*任务\*\*[：:]\s*/, "").trim();
+    return text || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readTaskFinalText(task: WorkTask, dataRoot: string): string | undefined {
+  const fromFlight = readFlightConclusion(task.flightPath);
+  if (fromFlight) return fromFlight;
+  try {
+    if (existsSync(join(dataRoot, "index", "sessions.sqlite"))) {
+      const row = sessionIndex(dataRoot).list().find((r) => r.taskId === task.id);
+      if (row?.lastRole === "assistant" && row.lastText.trim()) return row.lastText.trim();
+    }
+  } catch { /* ignore index fallback failure */ }
+  return undefined;
+}
+
+function inspectWriteReceipt(
+  draftFilePath?: string,
+  approvedAt?: string,
+): { verified: boolean; failedError?: string } {
+  if (!draftFilePath) return { verified: false };
+  const receiptFile = join(dirname(draftFilePath), "write-receipt.json");
+  if (!existsSync(receiptFile)) return { verified: false };
+  try {
+    const st = statSync(receiptFile);
+    const approvedMs = approvedAt ? Date.parse(approvedAt) : NaN;
+    const parsed = JSON.parse(readFileSync(receiptFile, "utf8")) as Record<string, unknown>;
+    const verifiedAtMs = typeof parsed?.verified_at === "string" ? Date.parse(parsed.verified_at) : NaN;
+    const receiptTimeMs = Number.isFinite(verifiedAtMs) ? verifiedAtMs : st.mtimeMs;
+    if (Number.isFinite(approvedMs) && receiptTimeMs < approvedMs - 60_000) {
+      return { verified: false };
+    }
+    const status = typeof parsed?.status === "string" ? parsed.status.trim().toLowerCase() : "";
+    if (RECEIPT_FAILED_STATUSES.has(status)) {
+      const reason = [parsed?.error, parsed?.reason, parsed?.message]
+        .find((v): v is string => typeof v === "string" && !!v.trim())
+        ?.trim();
+      return { verified: false, failedError: reason || "飞书写入受阻，请打开写入会话排查" };
+    }
+    if (status === "verified") return { verified: true };
+  } catch { /* ignore malformed receipt */ }
+  return { verified: false };
+}
+
+/** 判定点击「写入」派发出的任务是否真正完成了飞书写入与核验；
+ *  Runner 正常收尾在 tasks.json 中落的是 status="exited" + exitCode=0 + !uncertain，绝不把正常退出误判为失败；
+ *  同时对异常退出、人工中断、状态待确认、显式阻塞/失败前缀与冲突回执保持 fail-closed。 */
+export function evaluateWriteTaskOutcome(
+  task: Pick<WorkTask, "id" | "status" | "exitCode" | "uncertain" | "endedAt" | "flightPath">,
+  opts: { draftFilePath?: string; approvedAt?: string; finalText?: string } = {},
+): WriteTaskOutcome {
+  if (task.status === "running") return { kind: "running" };
+  if (task.uncertain || (task.status === "exited" && task.exitCode == null)) {
+    return { kind: "failed", error: "写入任务结果待确认，请打开写入会话核查后再试" };
+  }
+  if (isInterruptExit(task.exitCode)) {
+    return { kind: "failed", error: `写入任务已中断（退出码 ${task.exitCode}），未自动完成` };
+  }
+  if (task.status === "exited" && task.exitCode !== 0) {
+    return { kind: "failed", error: `写入任务执行失败（退出码 ${task.exitCode}）` };
+  }
+  const cleanExit = task.status === "done" || (task.status === "exited" && task.exitCode === 0);
+  if (!cleanExit) {
+    return { kind: "failed", error: `写入任务未成功结束（状态：${task.status}${task.exitCode != null ? `，退出码 ${task.exitCode}` : ""}）` };
+  }
+
+  const receipt = inspectWriteReceipt(opts.draftFilePath, opts.approvedAt);
+  if (receipt.failedError) {
+    return { kind: "failed", error: receipt.failedError, exitedZero: true };
+  }
+
+  const finalText = opts.finalText?.trim() || "";
+  if (finalText) {
+    const headLines = finalText
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\s*(?:>\s*|#{1,6}\s+|[*_`]+)/, "").replace(/[*_`]+$/, "").trim())
+      .filter(Boolean)
+      .slice(0, 3);
+    for (const line of headLines) {
+      const m = WRITE_FAIL_PREFIX_RE.exec(line);
+      if (m) {
+        const detail = m[1]?.trim().slice(0, 200);
+        return { kind: "failed", error: detail || "飞书写入未完成，请打开写入会话查看原因", exitedZero: true };
+      }
+    }
+    if (!receipt.verified && WRITE_NON_EXECUTED_RE.test(finalText) && !WRITE_CONFIRMED_RE.test(finalText)) {
+      return { kind: "failed", error: "写入任务未完成飞书写入（可能存在冲突或仍等待确认），请打开写入会话查看", exitedZero: true };
+    }
+  }
+
+  return { kind: "succeeded" };
+}
+
+/** 仅对通过今日页点击「写入」且核验成功的写入任务卡执行自动收口：
+ *  tasks.json 标 done + work-items 标已读 + 自动归档（保留完整历史/飞行记录，仍可直达回看）。 */
+function autoCompleteWriteTask(task: WorkTask, dataRoot: string, nowMs: number): boolean {
+  let changed = false;
+  const endMs = Math.max(nowMs, Date.parse(task.endedAt || "") || 0);
+  try {
+    const tasksFile = join(dataRoot, "tasks.json");
+    if (existsSync(tasksFile)) {
+      mutateTasksAt(dataRoot, (tasks) => {
+        const target = tasks.find((x) => x.id === task.id);
+        if (target && target.status !== "done") {
+          target.status = "done";
+          if (!target.endedAt) target.endedAt = new Date(endMs).toISOString();
+          changed = true;
+        }
+        return tasks;
+      });
+    }
+  } catch (e) {
+    log(`report-drafts: 自动完成任务状态失败 [${task.id}]: ${e instanceof Error ? e.message : e}`);
+  }
+  try {
+    const store = loadSeenStore(dataRoot, nowMs);
+    const prevSeen = store.seen[task.id] ?? 0;
+    const hadUnread = Boolean(store.unread && task.id in store.unread);
+    if (prevSeen < endMs || hadUnread) {
+      store.seen[task.id] = Math.max(prevSeen, endMs);
+      if (store.unread && task.id in store.unread) delete store.unread[task.id];
+      saveSeenStore(store, dataRoot);
+      changed = true;
+    }
+  } catch (e) {
+    log(`report-drafts: 自动标已读失败 [${task.id}]: ${e instanceof Error ? e.message : e}`);
+  }
+  try {
+    if (!isArchived(task.id, endMs, dataRoot)) {
+      archiveSession(task.id, endMs, dataRoot);
+      changed = true;
+    }
+  } catch (e) {
+    log(`report-drafts: 自动归档写入任务卡失败 [${task.id}]: ${e instanceof Error ? e.message : e}`);
+  }
+  if (changed && dataRoot === DATA) {
+    try { invalidateWorkItemsCache(); } catch { /* ignore */ }
+  }
+  return changed;
+}
+
 function resolveDraftRecord(
   key: string,
   state: DraftStateFile,
-  tasksById: Map<string, ReturnType<typeof loadTasks>[number]>,
-): { status: ReportDraftStatus; writeTaskId?: string; lastError?: string; mutated: boolean } {
+  tasksById: Map<string, WorkTask>,
+  opts: {
+    dataRoot: string;
+    draftFilePath?: string;
+    draftMtimeMs?: number;
+    nowMs: number;
+    readFinalText?: (task: WorkTask) => string | undefined;
+  },
+): {
+  status: ReportDraftStatus;
+  writeTaskId?: string;
+  lastError?: string;
+  mutated: boolean;
+  completedTaskId?: string;
+  failed?: { taskId: string; error: string; exitedZero: boolean };
+} {
   const rec = state.records[key];
   if (!rec) return { status: "pending", mutated: false };
-  if (rec.status === "writing" && rec.writeTaskId) {
+  const isLegacyFalseError = rec.status === "pending" && !!rec.writeTaskId && rec.lastError === LEGACY_EXITED_ZERO_ERROR;
+  if ((rec.status === "writing" || isLegacyFalseError) && rec.writeTaskId) {
     const t = tasksById.get(rec.writeTaskId);
     if (t && t.status !== "running") {
-      const ok = t.status === "done" && (t.exitCode === 0 || t.exitCode == null);
-      if (ok) {
-        rec.status = "written";
-        rec.writtenAt = t.endedAt || new Date().toISOString();
-        rec.updatedAt = new Date().toISOString();
-        delete rec.lastError;
-        return { status: "written", writeTaskId: rec.writeTaskId, mutated: true };
+      // 历史误判自愈前确认草稿文件未在写入结束后被人工重新编辑过
+      const taskEndedMs = Date.parse(t.endedAt || "") || 0;
+      const editedAfterWrite = isLegacyFalseError && !!opts.draftMtimeMs && !!taskEndedMs && opts.draftMtimeMs > taskEndedMs + 5_000;
+      if (!editedAfterWrite) {
+        const finalText = opts.readFinalText ? opts.readFinalText(t) : readTaskFinalText(t, opts.dataRoot);
+        const outcome = evaluateWriteTaskOutcome(t, {
+          draftFilePath: opts.draftFilePath,
+          approvedAt: rec.approvedAt,
+          finalText,
+        });
+        if (outcome.kind === "succeeded") {
+          const nowIso = new Date(opts.nowMs).toISOString();
+          rec.status = "written";
+          rec.writtenAt = t.endedAt || nowIso;
+          rec.updatedAt = nowIso;
+          delete rec.lastError;
+          if (rec.autoCompleteTask !== false) {
+            autoCompleteWriteTask(t, opts.dataRoot, opts.nowMs);
+          }
+          return {
+            status: "written",
+            writeTaskId: rec.writeTaskId,
+            mutated: true,
+            completedTaskId: t.id,
+          };
+        }
+        if (outcome.kind === "failed" && rec.status === "writing") {
+          const nowIso = new Date(opts.nowMs).toISOString();
+          rec.status = "pending";
+          rec.lastError = outcome.error;
+          rec.updatedAt = nowIso;
+          return {
+            status: "pending",
+            writeTaskId: rec.writeTaskId,
+            lastError: rec.lastError,
+            mutated: true,
+            failed: { taskId: t.id, error: outcome.error, exitedZero: outcome.exitedZero === true },
+          };
+        }
       }
-      rec.status = "pending";
-      rec.lastError = `写入任务未成功结束（状态：${t.status}${t.exitCode != null ? `，退出码 ${t.exitCode}` : ""}）`;
-      rec.updatedAt = new Date().toISOString();
-      return { status: "pending", writeTaskId: rec.writeTaskId, lastError: rec.lastError, mutated: true };
     }
   }
   return {
@@ -198,6 +416,61 @@ function resolveDraftRecord(
     ...(rec.lastError ? { lastError: rec.lastError } : {}),
     mutated: false,
   };
+}
+
+/** 主动对账所有在途（writing）及受旧 exited=0 误判卡住的日报写入记录：
+ *  在 daemon 任务收尾（kickReap）与启动时调用，写入成功即自动完成草稿卡与写入任务卡，失败保留报错。 */
+export function reconcileReportDrafts(
+  opts: Pick<ReportDraftsOptions, "runsRoot" | "dataRoot" | "nowMs" | "readFinalText"> = {},
+): ReconcileReportDraftsResult {
+  const dataRoot = opts.dataRoot ?? DATA;
+  const state = loadStateFile(dataRoot);
+  const keys = Object.keys(state.records);
+  if (!keys.length) return { changed: false, completedTaskIds: [], failed: [] };
+
+  const candidates = keys.filter((k) => {
+    const rec = state.records[k];
+    return !!rec?.writeTaskId && (rec.status === "writing" || (rec.status === "pending" && rec.lastError === LEGACY_EXITED_ZERO_ERROR));
+  });
+  if (!candidates.length) return { changed: false, completedTaskIds: [], failed: [] };
+
+  const runsRoot = reportDraftsRunsRoot(opts.runsRoot);
+  const nowMs = opts.nowMs ?? Date.now();
+  const tasksById = new Map(loadTasksAt(dataRoot).map((t) => [t.id, t]));
+  const shiftsById = new Map(loadShifts(dataRoot).map((s) => [s.id, s]));
+
+  let mutated = false;
+  const completedTaskIds: string[] = [];
+  const failed: ReconcileReportDraftsResult["failed"] = [];
+
+  for (const key of candidates) {
+    const parsedKey = parseDraftKey(key);
+    const draftFilePath = parsedKey ? resolveDraftPath(parsedKey.jobId, parsedKey.date, runsRoot) ?? undefined : undefined;
+    let draftMtimeMs: number | undefined;
+    if (draftFilePath && existsSync(draftFilePath)) {
+      try { draftMtimeMs = statSync(draftFilePath).mtimeMs; } catch { /* ignore */ }
+    }
+    const resolved = resolveDraftRecord(key, state, tasksById, {
+      dataRoot,
+      draftFilePath,
+      draftMtimeMs,
+      nowMs,
+      readFinalText: opts.readFinalText,
+    });
+    if (resolved.mutated) mutated = true;
+    if (resolved.completedTaskId) completedTaskIds.push(resolved.completedTaskId);
+    if (resolved.failed) {
+      const title = parsedKey
+        ? friendlyDraftTitle(parsedKey.jobId, parsedKey.date, shiftsById.get(parsedKey.jobId)?.name)
+        : key;
+      failed.push({ id: key, title, ...resolved.failed });
+    }
+  }
+
+  if (mutated) {
+    try { saveStateFile(state, dataRoot); } catch (e) { log(`report-drafts state save failed: ${e}`); }
+  }
+  return { changed: mutated, completedTaskIds, failed };
 }
 
 function matchSourceTaskId(jobId: string, date: string, mtimeMs: number, shiftsById: Map<string, ReturnType<typeof loadShifts>[number]>): string | undefined {
@@ -236,7 +509,7 @@ export function listReportDrafts(opts: ReportDraftsOptions = {}): ReportDraftSum
   const shifts = loadShifts(dataRoot);
   const shiftsById = new Map(shifts.map((s) => [s.id, s]));
   const rolesById = new Map(listRoles().map((r) => [r.id, r]));
-  const tasksById = new Map(loadTasks().map((t) => [t.id, t]));
+  const tasksById = new Map(loadTasksAt(dataRoot).map((t) => [t.id, t]));
   const state = loadStateFile(dataRoot);
   let stateMutated = false;
 
@@ -268,7 +541,13 @@ export function listReportDrafts(opts: ReportDraftsOptions = {}): ReportDraftSum
       if (st.mtimeMs < cutoffMs) continue;
 
       const key = draftKey(jobId, date);
-      const resolved = resolveDraftRecord(key, state, tasksById);
+      const resolved = resolveDraftRecord(key, state, tasksById, {
+        dataRoot,
+        draftFilePath: file,
+        draftMtimeMs: st.mtimeMs,
+        nowMs,
+        readFinalText: opts.readFinalText,
+      });
       if (resolved.mutated) stateMutated = true;
       if (!opts.includeClosed && (resolved.status === "written" || resolved.status === "skipped")) continue;
 
@@ -308,7 +587,7 @@ export function listReportDrafts(opts: ReportDraftsOptions = {}): ReportDraftSum
 export function getReportDraft(
   jobId: string,
   date: string,
-  opts: Pick<ReportDraftsOptions, "runsRoot" | "dataRoot"> = {},
+  opts: Pick<ReportDraftsOptions, "runsRoot" | "dataRoot" | "nowMs" | "readFinalText"> = {},
 ): ReportDraftDetail | null {
   const runsRoot = reportDraftsRunsRoot(opts.runsRoot);
   const file = resolveDraftPath(jobId, date, runsRoot);
@@ -320,15 +599,22 @@ export function getReportDraft(
   try { content = readFileSync(file, "utf8"); } catch { return null; }
 
   const dataRoot = opts.dataRoot ?? DATA;
+  const nowMs = opts.nowMs ?? Date.now();
   const shifts = loadShifts(dataRoot);
   const shiftsById = new Map(shifts.map((s) => [s.id, s]));
   const shift = shiftsById.get(jobId);
   const roleId = shift?.roleId;
   const roleName = roleId ? listRoles().find((r) => r.id === roleId)?.name : undefined;
-  const tasksById = new Map(loadTasks().map((t) => [t.id, t]));
+  const tasksById = new Map(loadTasksAt(dataRoot).map((t) => [t.id, t]));
   const state = loadStateFile(dataRoot);
   const key = draftKey(jobId, date);
-  const resolved = resolveDraftRecord(key, state, tasksById);
+  const resolved = resolveDraftRecord(key, state, tasksById, {
+    dataRoot,
+    draftFilePath: file,
+    draftMtimeMs: st.mtimeMs,
+    nowMs,
+    readFinalText: opts.readFinalText,
+  });
   if (resolved.mutated) {
     try { saveStateFile(state, dataRoot); } catch (e) { log(`report-drafts state save failed: ${e}`); }
   }
@@ -371,6 +657,22 @@ export function saveReportDraft(
   writeFileSync(tmp, content, "utf8");
   renameSync(tmp, file);
 
+  // 用户修改已写/已跳过草稿时，将其恢复为待审状态以便按最新正文重新写入
+  const dataRoot = opts.dataRoot ?? DATA;
+  const state = loadStateFile(dataRoot);
+  const key = draftKey(jobId, date);
+  const prev = state.records[key];
+  if (prev && prev.status !== "writing") {
+    const nowIso = new Date().toISOString();
+    state.records[key] = {
+      ...prev,
+      status: "pending",
+      updatedAt: nowIso,
+    };
+    delete state.records[key]!.lastError;
+    saveStateFile(state, dataRoot);
+  }
+
   const updated = getReportDraft(jobId, date, opts);
   if (!updated) throw new Error("保存后回读草稿失败");
   return updated;
@@ -396,62 +698,85 @@ export function skipReportDraft(
   return { ok: true, msg: "已跳过本次草稿" };
 }
 
-/** 人工确认写入：仅允许人工入口调用，派发一次明确授权的局部写入任务给对应角色 */
+/** 人工确认写入：仅允许人工入口调用，用户点击「写入」即最终授权，直接执行飞书局部写入并回读核验，
+ *  严禁再引导用户进会话二次确认；写入核验成功后自动完成对应草稿卡与写入任务卡。 */
 export async function approveReportDraftWrite(
   jobId: string,
   date: string,
-  opts: Pick<ReportDraftsOptions, "runsRoot" | "dataRoot"> & {
+  opts: Pick<ReportDraftsOptions, "runsRoot" | "dataRoot" | "nowMs" | "readFinalText"> & {
     dispatchFn?: typeof dispatchTask;
   } = {},
 ): Promise<{ ok: true; taskId: string; msg: string }> {
-  const detail = getReportDraft(jobId, date, opts);
-  if (!detail) throw new Error("找不到该草稿");
-  if (detail.status === "writing" && detail.writeTaskId) {
-    return { ok: true, taskId: detail.writeTaskId, msg: "已在写入中，请查看写入任务" };
-  }
-
   const dataRoot = opts.dataRoot ?? DATA;
-  const shift = loadShifts(dataRoot).find((s) => s.id === jobId);
-  const roleId = shift?.roleId || (jobId === "work-daily-curator" ? "memory-curator-work" : "none");
-  const role = roleId !== "none" ? listRoles().find((r) => r.id === roleId) : undefined;
-  const roots = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots : [];
-  const rawDir = shift?.dir || role?.dirs?.[0] || cfg.dispatch?.defaults?.dir || roots[0];
-  const dir = rawDir ? expandHome(String(rawDir)) : undefined;
+  const key = draftKey(jobId, date);
+  const lockKey = `${dataRoot}:${key}`;
+  const existing = inflightApprovals.get(lockKey);
+  if (existing) return existing;
 
-  const prompt = [
-    `【人工审阅已确认 · 飞书文档安全局部写入】`,
-    `用户已在 Ownward 今日页审阅并确认草稿，请将下述已审阅草稿安全局部写入对应飞书在线文档并回读核验：`,
-    `- 草稿文件：\`${detail.filePath}\``,
-    ...(detail.docUrl ? [`- 目标文档：${detail.docUrl}`] : []),
-    `- 目标日期：${date}`,
-    ``,
-    `执行要求：`,
-    `1. 先读取上述草稿文件的最新正文（用户可能刚在审阅弹窗中修改过）；`,
-    `2. 仅写入草稿指定的本人单元格/区域，严禁改动他人行或未授权的历史空栏；`,
-    `3. 写入前核对在线文档现状，若目标栏已有手填内容且存在冲突则停止写入并汇报；`,
-    `4. 写入后必须在线回读核验内容一致，并在结论中给出文档链接与写入回执。`,
-  ].join("\n");
+  const work = (async (): Promise<{ ok: true; taskId: string; msg: string }> => {
+    const detail = getReportDraft(jobId, date, opts);
+    if (!detail) throw new Error("找不到该草稿");
+    if (detail.status === "writing" && detail.writeTaskId) {
+      return { ok: true, taskId: detail.writeTaskId, msg: "正在写入飞书，完成后自动收口" };
+    }
+    if (detail.status === "written") {
+      return { ok: true, taskId: detail.writeTaskId || "", msg: "该草稿已写入飞书并完成" };
+    }
 
-  const task = await (opts.dispatchFn ?? dispatchTask)({
-    ...(dir ? { dir } : {}),
-    prompt,
-    role: roleId,
-    ...(shift?.engine ? { provider: shift.engine } : {}),
-    ...(shift?.model ? { model: shift.model } : {}),
-    ...(shift?.effort ? { effort: shift.effort } : {}),
-    ordinary: true,
-  });
+    const shift = loadShifts(dataRoot).find((s) => s.id === jobId);
+    const roleId = shift?.roleId || (jobId === "work-daily-curator" ? "memory-curator-work" : "none");
+    const role = roleId !== "none" ? listRoles().find((r) => r.id === roleId) : undefined;
+    const roots = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots : [];
+    const rawDir = shift?.dir || role?.dirs?.[0] || cfg.dispatch?.defaults?.dir || roots[0];
+    const dir = rawDir ? expandHome(String(rawDir)) : undefined;
 
-  const state = loadStateFile(dataRoot);
-  const nowIso = new Date().toISOString();
-  state.records[draftKey(jobId, date)] = {
-    status: "writing",
-    writeTaskId: task.id,
-    approvedAt: nowIso,
-    updatedAt: nowIso,
-  };
-  saveStateFile(state, dataRoot);
-  return { ok: true, taskId: task.id, msg: "已派发写入任务" };
+    const prompt = [
+      `【人工审阅已确认 · 直接执行飞书文档安全局部写入】`,
+      `用户已在 Ownward 今日页显式点击「写入」，本次操作本身即最终人工审阅与确认授权。`,
+      `请**直接执行**安全局部写入飞书在线文档并完成在线回读核验，**严禁**再次向用户发起确认、**严禁**停下来询问“是否写入”或引导用户进入会话二次确认。`,
+      `- 草稿文件：\`${detail.filePath}\``,
+      ...(detail.docUrl ? [`- 目标文档：${detail.docUrl}`] : []),
+      `- 目标日期：${date}`,
+      ``,
+      `执行要求：`,
+      `1. 先读取上述草稿文件的最新正文（用户可能刚在审阅弹窗中修改过）；`,
+      `2. 写入前核对在线文档现状：`,
+      `   - 若目标栏与最新草稿已逐字一致（幂等已写），无需重复追加，完成回读核验即可；`,
+      `   - 若目标栏已有不同的手填内容且存在冲突，则停止写入，并在最终回复首行以 \`REPORT_WRITE_BLOCKED: <简要冲突原因>\` 开头汇报；`,
+      `3. 仅写入草稿指定的本人单元格/区域，严禁改动他人行或未授权的历史空栏；`,
+      `4. 写入后必须在线回读核验内容一致，将核验回执写入同目录 \`write-receipt.json\`，并在结论中给出文档链接与写入回执；`,
+      `5. 若因飞书权限失效、接口异常、草稿缺失或回读校验失败导致未能完成写入，严禁谎报成功，必须在最终回复首行以 \`REPORT_WRITE_FAILED: <简要失败原因>\` 开头汇报原因。`,
+    ].join("\n");
+
+    const task = await (opts.dispatchFn ?? dispatchTask)({
+      ...(dir ? { dir } : {}),
+      prompt,
+      role: roleId,
+      ...(shift?.engine ? { provider: shift.engine } : {}),
+      ...(shift?.model ? { model: shift.model } : {}),
+      ...(shift?.effort ? { effort: shift.effort } : {}),
+      ordinary: true,
+    });
+
+    const state = loadStateFile(dataRoot);
+    const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString();
+    state.records[key] = {
+      status: "writing",
+      writeTaskId: task.id,
+      autoCompleteTask: true,
+      approvedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    saveStateFile(state, dataRoot);
+    return { ok: true, taskId: task.id, msg: "已开始写入飞书，完成后自动收口" };
+  })();
+
+  inflightApprovals.set(lockKey, work);
+  try {
+    return await work;
+  } finally {
+    if (inflightApprovals.get(lockKey) === work) inflightApprovals.delete(lockKey);
+  }
 }
 
 /** Shift 刚执行完时，查找本轮新落盘（mtime >= runStartMs - 60s）的待审草稿 */

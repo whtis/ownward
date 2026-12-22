@@ -318,7 +318,7 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-proc-ver[data-tone="bad"] { color: var(--danger); }
 .nx-proc-ver[data-tone="none"] { color: var(--text-tertiary); }
 .nx-proc-go { color: var(--accent); white-space: nowrap; }
-.nx-proc-entry.nx-live { margin-left: 0; padding: 6px 8px; }
+.nx-proc-entry.nx-live { justify-content: center; margin-left: 0; padding: 6px 8px; }
 .nx-live-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
 .nx-live[data-state="ask"] .nx-live-dot { background: var(--attention); animation: none; }
 .nx-live[data-state="ask"] .nx-proc-sum { color: var(--attention-ink); }

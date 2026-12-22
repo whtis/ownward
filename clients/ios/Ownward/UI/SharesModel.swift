@@ -177,13 +177,53 @@ func shareSourceLabel(_ source: ShareSource?) -> String {
     return ""
 }
 
-func formatShareCopyBundle(_ item: ShareAdminItem) -> String {
-    var lines = [item.title, tr("链接：\(item.url)", "Link: \(item.url)")]
-    if let code = item.passcode, !code.isEmpty {
-        lines.append(tr("访问码：\(code)", "Passcode: \(code)"))
+private let sharePasscodeAllowedChars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+
+func sharePlainUrl(_ item: ShareAdminItem) -> String {
+    if let p = item.plainUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+        return p
     }
-    if let exp = item.expiresAt, !exp.isEmpty {
-        let day = String(exp.prefix(10))
+    let raw = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let hashIdx = raw.firstIndex(of: "#") {
+        return String(raw[..<hashIdx])
+    }
+    return raw
+}
+
+func shareDirectUrl(_ item: ShareAdminItem) -> String {
+    let plain = sharePlainUrl(item)
+    let code = item.passcode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if item.visibility == "passcode", !code.isEmpty, !plain.isEmpty {
+        let encoded = code.addingPercentEncoding(withAllowedCharacters: sharePasscodeAllowedChars) ?? code
+        return "\(plain)#code=\(encoded)"
+    }
+    return plain
+}
+
+func shareDateInputString(_ date: Date, timezone tz: String? = nil) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = TimeFormat.zone(tz)
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: date)
+}
+
+func formatShareExpiryDate(_ iso: String?, timezone tz: String? = nil) -> String {
+    guard let iso, !iso.isEmpty else { return "" }
+    if let d = TimeFormat.parse(iso) {
+        return shareDateInputString(d, timezone: tz)
+    }
+    return iso.count >= 10 ? String(iso.prefix(10)) : ""
+}
+
+func formatShareCopyBundle(_ item: ShareAdminItem, timezone tz: String? = nil) -> String {
+    let direct = shareDirectUrl(item)
+    var lines = [item.title, tr("链接：\(direct)", "Link: \(direct)")]
+    if item.visibility == "passcode", let code = item.passcode, !code.isEmpty {
+        lines.append(tr("访问码：\(code)（点链自动填入）", "Passcode: \(code) (auto-fills from link)"))
+    }
+    let day = formatShareExpiryDate(item.expiresAt, timezone: tz)
+    if !day.isEmpty {
         lines.append(tr("有效期至：\(day)", "Expires: \(day)"))
     } else {
         lines.append(tr("有效期：永久有效", "Expires: Permanent"))

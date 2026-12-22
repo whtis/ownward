@@ -2,6 +2,7 @@ import { createHash } from "crypto";
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { ensureApiToken } from "../api-token.ts";
+import { validateLarkBotBindings } from "../lark-bots.ts";
 import { LLM_ENGINES } from "../llm.ts";
 import { ROLE_ENGINES } from "../role-engine.ts";
 import { MODEL_ID_RE, effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair, isPiEffort, isPiModelEffortPair } from "../session-options.ts";
@@ -203,12 +204,28 @@ function validateNode(value: unknown, spec: SettingSchemaNode, path: string, iss
     issues.push({ path, code: "VALUE", message: "默认权限只能是 safe 或 bypass" });
   }
   if (/\/(?:intervalMin|pollMin|maxBatch|watchSec|maxTurnMinutes)$/.test(path) && (value as number) < 0) issues.push({ path, code: "VALUE", message: "不能小于 0" });
-  if (typeof value === "string" && /\/(?:time|start|end)$/.test(path) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) issues.push({ path, code: "VALUE", message: "时间必须是 HH:mm" });
+  if ((path === "/engine/compactAtTokens" || /^\/engine\/compactByProvider\/[^/]+$/.test(path)) && (!Number.isInteger(value) || (value as number) < 0)) {
+    issues.push({ path, code: "VALUE", message: "必须是大于等于 0 的整数" });
+  }
+  if (path === "/engine/compactWindowPercent" && (!Number.isInteger(value) || (value as number) < 0 || (value as number) > 95)) {
+    issues.push({ path, code: "VALUE", message: "窗口比例上限必须是 0–95 的整数百分比" });
+  }
+  if (typeof value === "string" && (/\/(?:time|start|end)$/.test(path) || path === "/gitHygiene/schedule") && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) issues.push({ path, code: "VALUE", message: "时间必须是 HH:mm" });
+  if (path === "/gitHygiene/frequency" && value !== "weekly" && value !== "weekdays" && value !== "daily") issues.push({ path, code: "VALUE", message: "频率只能是 weekly、weekdays 或 daily" });
+  if (path === "/gitHygiene/weekday" && !["mon", "tue", "wed", "thu", "fri", "sat", "sun"].includes(String(value))) issues.push({ path, code: "VALUE", message: "星期只能是 mon–sun" });
+  if ((path === "/gitHygiene/activeGraceMinutes" || path === "/gitHygiene/cooldownDays") && (value as number) < 0) issues.push({ path, code: "VALUE", message: "不能小于 0" });
+  if ((path === "/gitHygiene/staleBranchDays" || path === "/gitHygiene/staleStashDays") && (value as number) < 1) issues.push({ path, code: "VALUE", message: "不能小于 1" });
   if (path === "/timezone" && typeof value === "string" && value !== "auto" && value !== "") { try { new Intl.DateTimeFormat("en", { timeZone: value }); } catch { issues.push({ path, code: "VALUE", message: "无效时区" }); } }
   if (path === "/approval/highRisk" && value !== "session" && value !== "always-ask") issues.push({ path, code: "VALUE", message: "高危命令档位只能是 session 或 always-ask" });
   if (path === "/approval/precheck/engine" && value !== "codex") issues.push({ path, code: "VALUE", message: "预审引擎目前只能是 codex" });
   if (path === "/approval/precheck/timeoutSec" && (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 600)) issues.push({ path, code: "VALUE", message: "预审超时必须是 1–600 的整数秒" });
   if (path === "/lang" && value !== "zh" && value !== "en" && value !== "auto") issues.push({ path, code: "VALUE", message: "界面语言只能是 zh、en 或 auto" });
+  if (path === "/connectors/lark/bots") {
+    const checked = validateLarkBotBindings(value, path);
+    if ("issues" in checked) {
+      for (const issue of checked.issues) issues.push({ path: issue.path, code: "VALUE", message: issue.message });
+    }
+  }
   // 对象只在复核整份配置时传入，保留旧文件的未知键。新写入的补丁必须命中 schema 叶子。
   if (spec.type === "object") {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {

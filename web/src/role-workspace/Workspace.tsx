@@ -24,6 +24,7 @@ import { closePeek, listOpen, mattersOpen, setMattersOpen, sidebarCollapsed, syn
 import { topLayer } from "../a11y.ts";
 import type { WorkItem } from "../types.ts";
 import { paneKind } from "../new/route-kinds.ts";
+import { keyboardPick } from "../new/picker-open.ts";
 import { SidebarGroups } from "../work/SidebarGroups.tsx";
 import { bucketOf, composeTarget, headlineOf } from "../work/list-model.ts";
 import { RoleRow } from "./RoleRow.tsx";
@@ -117,7 +118,10 @@ export function Workspace({ item, children, width, onResize, onResizeKey, deskto
   // 窄屏同一时刻只留一个遮罩：左侧浮层打开时，右栏先让位（开合偏好不动，左栏关掉就回来）。
   const phoneList = phone && !r.item;
   const hasMatters = selectedRole !== ASSISTANT && !!(owner || r.item === "new:dir");
-  const mattersVisible = hasMatters && mattersOpen.value && (mattersColumn || !listOpen.value);
+  // 键盘新建时，会抢走输入焦点的会话浮层只在这次草稿里让位。保留宽屏占列和开合偏好。
+  const picked = keyboardPick.value === r;
+  const [hiddenFor, setHiddenFor] = useState<typeof r | null>(null);
+  const mattersVisible = hasMatters && mattersOpen.value && (mattersColumn || (!listOpen.value && !picked && hiddenFor !== r));
   const mattersOverlay = mattersVisible && !mattersColumn;
   const mattersW = effectivePaneWidth("matters", availableW, mattersOverlay);
 
@@ -140,6 +144,17 @@ export function Workspace({ item, children, width, onResize, onResizeKey, deskto
   useEffect(() => { void loadRoles(); void loadArchivedIndex(); afterFirstScreen(() => void loadListAux()); }, []);
   // 刷新 / 从别的 tab 回来：沿用上次的开合（默认关）。放在挂载后，别覆盖本次会话里刚点的选择。
   useLayoutEffect(() => { syncMattersPreference(); }, []);
+  useLayoutEffect(() => {
+    if (!picked || keyboardPick.peek() !== r) return;
+    keyboardPick.value = null;
+    listOpen.value = false;
+    if (!mattersColumn) setHiddenFor(r);
+    // 正文与草稿已在本次提交中就绪。只交接一次，后续刷新不再抢焦点。
+    const body = layoutRef.current?.querySelector<HTMLTextAreaElement>(".nx-draft textarea.nx-input, #nx-w-task");
+    if (!body || body.disabled || document.activeElement !== document.body) return;
+    body.focus();
+    body.setSelectionRange(body.value.length, body.value.length);
+  }, [picked, r, mattersColumn]);
   // Explicit URLs and deep links own role selection.
   useLayoutEffect(() => {
     if (previous.current !== r.item || r.tab !== "work") {
@@ -271,7 +286,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey, deskto
   }
   /** 点事项 / 角标只换中间聊天：不碰右栏开合（不为了露出选中行擅自把栏打开或关掉）。 */
   function openMatter(id: string, key = selectedRole) { open(id, key); }
-  function openMatters() { if (panelTab.value !== null) closeDrawer(); hideSidePane(); setMattersOpen(true); if (!mattersColumn) listOpen.value = false; }
+  function openMatters() { if (panelTab.value !== null) closeDrawer(); hideSidePane(); setHiddenFor(null); setMattersOpen(true); if (!mattersColumn) listOpen.value = false; }
   // 关闭后等这一帧的卸载走完再把焦点还给入口；a11y 的入场/移除定时器都不会把它抢走。
   function closeMatters() { setMattersOpen(false); setTimeout(() => mattersToggle.current?.focus(), 0); }
   function toggleMattersPanel() { if (mattersVisible) closeMatters(); else openMatters(); }

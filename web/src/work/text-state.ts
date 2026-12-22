@@ -3,6 +3,7 @@ import { signal } from "@preact/signals";
 export interface LocalFileTarget {
   path: string;
   label?: string;
+  output?: boolean;
   lineStart?: number;
   lineEnd?: number;
 }

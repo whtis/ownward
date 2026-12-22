@@ -31,7 +31,7 @@
 | `dashboard.port` | `4517` | 服务端口 |
 | `dashboard.listen` | 只监听 127.0.0.1 | `"all"` 监听 0.0.0.0 开放远程：非本机请求需令牌（`data/secrets/api-token.txt` 自动生成）。浏览器首访出令牌输入页，验证后换 HttpOnly cookie；API 走 `Authorization: Bearer`；同 IP 10 分钟 40 次错误凭证封 10 分钟；`/logout` 清会话。真上外网务必套 TLS（cloudflared/tailscale funnel），代理带 `x-forwarded-proto: https` 时 cookie 自动加 Secure |
 | `heartbeat` | on / 30min | 主动提醒（清单：`prompts/heartbeat.md`）|
-| `triage` | 20min / 50 | 事件分流批频率与批量 |
+| `triage` | 20min / 50 | 事件分流频率与批量。模型返回的 `notifications` 和 `log` 必须都是数组，字段与来源按本批校验。异常结果整批回队，两个空数组表示无需动作。 |
 | `llm.engine` | `claude` | 后台决策与摘要引擎：`claude` / `codex` / `agy` / `codebuddy` |
 | `llm.claudeModel` | `sonnet` | `llm.engine=claude` 时的后台默认模型（分流/总结类活，`haiku` 更省）|
 | `llm.codexModel` | `gpt-5.6-sol` | `llm.engine=codex` 时的后台默认模型（亦作 `~/.codex/config.toml` 未设默认型号时的回退）|
@@ -39,9 +39,11 @@
 | `llm.codebuddyModel` | `""` | `llm.engine=codebuddy` 时的后台默认模型；留空跟随 `codebuddy` CLI 默认 |
 | `llm.roleMatchModel` | `haiku` | 主目录不是仓库时按任务描述匹配领域角色用的模型（跟当前 `llm.engine` 配套，留空跟随后台默认模型；同一段描述缓存 30 分钟）|
 | （角色主会话，无开关） | — | 所有在岗、无冲突角色均可打开长期沟通。`architecture.allowFullAccess=true` 时，新建/缺失后重建的角色主会话和 `start_task` 子任务默认 full-access；普通后台派发绑定角色且权限留空时同样默认 full-access，显式 safe、无角色和未获 full-access capability 的扩展仍为 workspace。已有会话保留原权限；终端接管、跨角色协作和定时职责仍按各自权限入口。代码角色使用独立 worktree；无仓库角色使用源码及 vault 之外的独立目录，记忆只读注入 |
-| （Thread 订阅，无开关） | — | 任务订阅自己的 PR（`src/pr-watch.ts` / `src/pr-watch-runner.ts`）：仓库面板开 PR、派发原文里带 PR 链接时自动订阅，daemon 3 分钟 `gh pr view` 一次。订阅者本人的评论当一句追加发进去，别人的评论和 CI 只攒着、人下次说话时带上。机器人评论不算。已订阅 PR 的 GitHub 通知不再开「待 review」、不进分流。任务页输入框上方能退订（`POST /api/tasks/unsubscribe`）；PR 关闭或订阅满 14 天自动不再看 |
-| `roles.memoryMode` | `core` | 任务首条消息 / 主会话带的角色记忆。`core`（P3）：项目现状 + 已知陷阱 + 按任务原文挑出的相关决策和日志，其余只给目录和绝对路径，agent 要细节用 Read 去读（生产 60 个任务实测：中位数 6963 字 → 约 1.6K 字）；`full`：老的全量档，不管问什么都按固定顺序塞满预算 |
-| `engine.compactAtTokens` | `200000` | 长会话按绝对 token 压缩（`src/session-compact.ts`）：空闲的 Claude / Antigravity（agy 须在 `session-updated.commands` 里宣告了 `compact`）后台会话上下文超过它就发一次 `/compact`，同一会话 15 分钟内不重复；每轮巡检（120s）最多发 2 个（主会话优先、其余最近活动的优先），不齐射；发送失败不锁死同一占用、过冷却期会重试；`/compact` 维护轮不改写 `endedAt` / `exitCode`、不触发 `flight` 与 `harvest`。上下文只认 request 级**正值** usage（Magpie 等兼容网关 assistant 帧报 0、`message_delta` 才给真值，adapter 会补采；agy 的 `/compact` 那一轮不报占用、成功发 `compact_ok` 清零）。只在轮次之间生效——单轮内部的上下文增长靠引擎自己的压缩。0 关闭；`engine.autoCompact=false` 也关 |
+| （Thread 订阅，无开关） | — | 任务订阅自己的 PR（`src/pr-watch.ts` / `src/pr-watch-runner.ts`）：仓库面板开 PR、派发原文里带 PR 链接时自动订阅，daemon 3 分钟 `gh pr view` 一次。仅将本人已发表的新反馈作为追加消息，接收失败时按原请求号重试。其他人的评论与 CI 作为上下文，最多保留 20 条，随下次对话成功提交或排队后清除。归档期间暂停，机器人评论与评审草稿跳过。单次快照或累计反馈标识超过 400 条时跳过本轮并记日志。已订阅 PR 的 GitHub 通知不再开「待 review」、不进分流。任务页输入框上方能退订（`POST /api/tasks/unsubscribe`）；PR 关闭或订阅满 14 天自动不再看 |
+| `roles.memoryMode` | `core` | 任务首条消息 / 主会话带的角色记忆（与 `full` 共用 `readProjectKnowledge` 统一读层）。`core`（P3，主项目 1200 字硬上限）：README 定位与架构（150）+ 自动现状 `status.md`（300，超 30 天自动退出常驻注入，无快照时兜底老 `README ## 现状`）+ 已知陷阱（180 独立保底，永不被现状挤没）+ 按任务原文挑出的相关决策（260，紧凑裁剪正文+来源不因长证据整条跳过）与排障（120）及日志/目录；`full`：全量档，按固定顺序塞满预算 |
+| `engine.compactAtTokens` | `180000` | 长会话自动压缩的默认绝对上限（`src/compact-policy.ts` + `src/session-compact.ts`）：生效阈值取 `min(模型实际窗口 × compactWindowPercent%, 引擎绝对上限)`，主会话 `org-main` 额外封顶 `100000`。Claude / Antigravity / CodeBuddy 后台会话在轮次之间空闲超阈值时自动发 `/compact`（agy 与 codebuddy 须在 `session-updated.commands` 里宣告了 `compact`），同一会话 15 分钟冷却、每轮巡检（120s）最多发 2 个且主会话优先，维护轮不改写 `endedAt` / `exitCode`；上下文只认 request 级**正值** usage（Magpie 等兼容网关会从 `message_delta` 补采）。Codex 走无状态 `codex exec`，由 Runner 启动时自动按同一套公式透传 `--config model_auto_compact_token_limit=<N>`（尊重 `~/.codex/config.toml` 里更严格的上限，支持配置热重载）。0 关闭未单独覆盖的引擎；`engine.autoCompact=false` 关闭全部引擎 |
+| `engine.compactWindowPercent` | `70` | 窗口比例上限（0–95 整数百分比，0 表示不按窗口百分比封顶，只看绝对上限）：自动适配 128k/200k 小窗口与 1M 大窗口（如 200k 窗口 70% = 140k，早于引擎原生线；1M 窗口受绝对上限封顶，不拖到 700k+）|
+| `engine.compactByProvider` | `{claude:0, agy:0, codex:220000, codebuddy:0}` | 按引擎覆盖绝对 token 上限（`0` 表示沿用 `engine.compactAtTokens`）。Codex 默认 `220000`，配合 70% 窗口比例可在 272k 模型下约 190k、在 500k/872k 扩展窗口下 220k 触发原生压缩，守住 >272k 长上下文计价阶梯 |
 | `providers.agy.mcpServers` | `[]` | agy acp 在 `session/new` / `session/resume` 时**同步**预加载的额外 stdio MCP：`[{name, command, args, env}]`（`env` 可写对象或 `[{name,value}]`；保留名 `ownward` 不许占）。用途：agy 插件 MCP（如 agy-fast）在 ACP 冷启时异步加载、第一轮工具表里没有（2026-12-01 实测：首轮 NONE、第二轮才出现）。名字写成插件注册时的同名（agy-fast 是 `agy-fast_fast`，工具名才是 `mcp_agy-fast_fast_*`，插件随后加载也不会重复注册）；`command` 写绝对路径（launchd 的 PATH 不含 nvm）|
 | `providers.agy.idleTtlMs` | `1200000` | 空闲的 `agy acp` 常驻进程（连同它拉起的 MCP 子进程）多久没活动就回收，`nativeRef` 保留，下一句自动 `session/resume`（多 2–6 秒冷启）。0 = 不回收 |
 | `providers.pi.enabled` | `false` | 启用 pi（`@earendil-works/pi-coding-agent`）作为可派发引擎。opt-in 默认关闭；支持流式输出、续聊、中断、会话内 `set-options` 与 `--fork`，不支持沙箱/审批/额外目录/图片入参与主会话 MCP 编排 |
@@ -53,14 +55,15 @@
 | `approval.precheck` | 关 / `codex` / `45` | Codex 预审：`{enabled, engine, timeoutSec}`，请求到人之前先让 Codex 判一次风险，结果进坞的「为什么问你」。引擎目前只认 `codex`，超时 1–600 秒 |
 | `approval.mobileQuickAllow` | `true` | 手机胶囊「允许一次」：只对策略判「问」且非高危（`rememberLimit = any`）的请求开放；`false` 时胶囊只给「看」。网页端 `capsuleFor()`（`web/src/work/list-model.ts`）读 `/api/state.approval` |
 | `approval.oneAtATime` | `true` | 请求坞同一件事同时只显示一个待处理请求，其余排队；`false` 时同一件事的请求一起列出 |
-| `share` | `~/.ownward/share` / `passcode` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，与 Ownward 主 Token 彻底解耦，提供三档权限——凭码访问 `https://<workbenchUrl>/share/code/<token>`（默认，自动生成 6 位去歧义码、单页 `HttpOnly` 签名 Cookie 与 `IP + token` 退避限速）、持链免登 `/share/link/<token>`、私密仅本人 `/share/private/<token>`（向下兼容历史 `/share/auth/<token>`、`/share/<token>` 与 `visibility="auth"`，fail-closed 自动映射为 `private`）；严格保留无 `allow-same-origin` 的沙箱 CSP 与 SVG 禁脚本策略，目录型分享通过短期签名子资源前缀完整加载独立 CSS/JS/图片；支持传 `share_id` 原子原地更新（复用原 URL、权限、访问码与访客 Cookie，每个分享最多保留最近 3 版历史快照并支持 `POST /api/shares/:id/rollback` 一键回滚）；`defaultExpireDays` 为 0 表示永久有效（`expiresAt: null`，免受 30 天自动清理），并支持工作台「资料库 → 分享」（含同来源重复分组与显式确认清理旧版）及 `GET/PATCH/DELETE /api/shares`、`POST /api/shares/batch-delete`、`own shares` 全生命周期管理 |
-| `memory.dailyExtract` | 开 / 每日 `00:05` | 轻量每日记忆与项目决策提取（`src/memory.ts` `sweepDailyMemoryExtract`，不生成日报）：到达 `time`（`< 12:00` 提刚结束的前一自然日，`>= 12:00` 提当天）后按天去重落盘（`state.json` 的 `dailyMemoryExtractDay`），收集当日会话收割与非自动例行任务，调用 `extractCandidates`；证据逐字出自本人开发记录（排除 `modelInput` / `shiftJobId` / `routine`）的项目决策自动记入 `projects/<slug>/decisions.md`（带 `<!-- auto:id -->`、去重、角色页可撤销），他人消息或外部触发内容一律只进 `_candidates/` 与角色页待审；当日无证据时不调用模型 |
-| `gitHygiene` | 开 / 每日 `23:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；按状态指纹去重冷却（默认 3 天），含 P1 时自动生成 Share HTML 清单并经飞书卡片（`quietExempt` 不受 23:00 静默时段误吞）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
+| `share` | `~/.ownward/share` / `passcode` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，与 Ownward 主 Token 彻底解耦，提供三档权限——凭码访问 `https://<workbenchUrl>/share/code/<token>#code=<passcode>`（默认，自动生成 6 位去歧义码，访问页支持从 `#code=` 及 `?code=` / `?pwd=` 静默 POST 自动解锁并经 `history.replaceState` 清理地址栏，同时保留纯链手动输码、单页 `HttpOnly` 签名 Cookie 与 `IP + token` 退避限速）、持链免登 `/share/link/<token>`、私密仅本人 `/share/private/<token>`（向下兼容历史 `/share/auth/<token>`、`/share/<token>` 与 `visibility="auth"`，fail-closed 自动映射为 `private`）；严格保留无 `allow-same-origin` 的沙箱 CSP 与 SVG 禁脚本策略，目录型分享通过短期签名子资源前缀完整加载独立 CSS/JS/图片；支持传 `share_id` 原子原地更新（复用原 URL、权限、访问码与访客 Cookie，每个分享最多保留最近 3 版历史快照并支持 `POST /api/shares/:id/rollback` 一键回滚）；支持直接修改/缩短/延长有效期、指定具体到期日期及与永久有效（`expiresAt: null`，免受自动清理）双向切换；并支持工作台「资料库 → 分享」（含同来源重复分组与显式确认清理旧版）及 `GET/PATCH/DELETE /api/shares`、`POST /api/shares/batch-delete`、`own shares` 全生命周期管理 |
+| `memory.dailyExtract` | 开 / 每日 `00:05` | 轻量每日记忆与项目决策提取（`src/memory.ts` `sweepDailyMemoryExtract`，不生成日报，覆盖全部 `ALL_SCOPES` 物理隔离）：到达 `time`（`< 12:00` 提刚结束的前一自然日，`>= 12:00` 提当天）后按 scope × 日期落盘去重（`state.json` 的 `memoryExtractV2`，落盘完成后才标完成），先完整解析当日 `inbox/` 再过滤 `modelInput` / `shiftJobId` / `routine` 任务；证据在单条同项目本人开发记录中逐字命中、数值/极性一致且与已有决策无冲突的项目决策自动记入 `projects/<slug>/decisions.md`（带 `<!-- auto:id -->`、精确判重、冲突退回候选、角色页 14 天内可撤销）；全局候选经 `appendGlobalMemoryCandidates` / `POST /api/memory/candidates` 原子合并追加，与整理员 Shift 互不覆盖；当日无证据时不调用模型 |
+| `memory.autoStatus` | 开 / 过时 `14` 天 / 退出 `30` 天 | 项目自动现状快照（`src/project-status.ts`）：基于项目已绑定仓库默认主干已合入提交与近期已完成 `WorkTask`/`log/` 确定性生成独立 `projects/<slug>/status.md`（`managed: true`、零 LLM 成本、不扫未合并 worktree、领域角色仅输出「近期活动」、空骨架不生成）；按 `input_hash` 在收割与每日提取后惰性刷新；服务端 `/api/vault/save` 对托管 `status.md` 只读拦截（403 `VAULT_READONLY`），检测到外部 Obsidian 手改（`body_hash` 漂移或 `managed: false`）自动暂停覆写；角色页支持「立即刷新」「暂停/开启」与「恢复自动生成」 |
+| `gitHygiene` | 开 / 每周五 `17:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；支持 `frequency`（`weekly` / `weekdays` / `daily`，默认 `weekly`）、`weekday`（`mon`–`sun`，默认 `fri`）与 `schedule`（`HH:MM`，默认 `17:00`，按配置时区）；按状态指纹去重冷却（默认 3 天），含 P1 或每周汇总时自动生成 Share HTML 清单并经飞书卡片（`quietExempt`）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
 | `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉；普通后台任务若持续活跃但单轮连续运行超过 `maxTurnMinutes`（默认 120，0 关闭），也会开 Action 提示疑似陷入长循环（不自动强杀，点击「再等等」或提醒后 1 小时冷却）。主会话（Ownward 主会话、角色主会话）也看静默卡住：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡（不触发 `long-turn`）。|
 | `dispatch.worktreeRetentionDays` | `0` | 干净且已落地的 worktree 几天没动就自动回收（daemon 每天扫一次；有未提交改动或未落地提交的永不自动删）；0 关闭。手动：`own worktrees` / `own worktrees clean`，或工作台「系统」页 |
 | `activeEngine` | 跟随默认 | 全局默认引擎、模型及思考深度，可在 Web 侧栏底部选择器或「设置 → 模型」中双向同步修改。任务内切换绑定当前会话；新建派发框、主助手新卡与卡内追问的手选值随本次发送，发送成功后清空。 |
 | `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「模型 → 派发默认」可编辑，描述留空=开「待命会话」进会话再说。思考深度不再提供笼统的「默认」档位，各入口直接展示与保存引擎/模型声明的真实档位标识（兼容旧配置中留空的 `effort`，未声明时不猜测） |
-| `engine.autoCompact` | `true` | 引擎会话上下文超阈值自动 /compact |
+| `engine.autoCompact` | `true` | 自动压缩上下文总开关（控制 Claude / Antigravity / CodeBuddy 轮间 `/compact` 与 Codex 启动透传原生阈值）|
 | `assistant.mode` | `session` | 主助手怎么处理你说的话。`session`：发进长期存在的「Ownward 主会话」（`src/org-main.ts`，默认共享一条，事卡指定引擎时按该卡及模型选项另建 Runner 会话，第一次发送时才建；cwd 是 vault 根、没有 shell，只用 Read / Grep / Glob 看角色与项目记忆，用 `list_roles / list_tasks / consult_role / dispatch_task / follow_task / ask_user / debate_plan` 问角色、派活、追加、派活前一次问清决策点或方案辩论），这一轮结束后把最后一句和派发卡投影回主对话；主会话起不来（Runner 不在、建不出来）就自动走老路径，那条回话标 `mode: "simple"`。`simple`：一律走老路径（一次性 llmJson 分派，规则在 `prompts/assistant-simple.md`）|
 | （主助手新对话，无开关） | — | 主助手标题栏「新对话」、⌘⇧O、或在主助手里打 `/new` `/clear`（飞书私聊同样）→ `POST /api/assistant/new`：主会话 new-session 丢上下文重开、`mainMemoryHash` 清空（下一句重新带指令信封），`thread.jsonl` 追加一条 `divider: true` 的分隔线。主助手还在处理某句、或主会话这一轮在跑时拒绝（409）。界面默认只画最后一条分隔线之后的；分隔线之后回来的旧任务结论连同它那一问一起带进来；「查看更早的对话」接上之前的。移动端不认识 `divider` 字段，照正文画「—— 新对话 ——」 |
 | `assistant.provider` | `""` | Ownward 主会话专用引擎（`claude` / `codex` / `agy` / `codebuddy`，不含无 MCP 编排协议的 `pi`）；留空则跟随当前活跃引擎与派发默认 |
@@ -81,9 +84,10 @@ Ownward 启动 Codex Provider 时为项目指令预留 128 KiB。本机 Codex �
 Codex 的「Fast」（`service_tier = "priority"`，更快但额度消耗更高）目前跟随你的 `~/.codex/config.toml`，Ownward 不单独下发。
 Claude Code 的 Fast mode 在 headless 下要 `--settings '{"fastMode":true}'` 才允许开启，且订阅未开 extra usage 的账号
 会被服务端拒（init 帧 `fast_mode_disabled_reason=extra_usage_disabled`），Ownward 暂不暴露开关。
-订阅额度（会话头部按引擎显示一枚徽标、系统页两家都列）走 `/api/usage`：Claude 读 OMC statusline 缓存或 Keychain 里的 OAuth token
-直调 `api.anthropic.com/api/oauth/usage`（5h + 周窗口）；Codex 读 `$CODEX_HOME/auth.json` 的 ChatGPT token 调 `chatgpt.com/backend-api/wham/usage`
-（窗口按套餐返回，Pro 只有周窗口）。两家 60s 缓存；API-key 模式或拿不到就不画徽标，不算错误。
+订阅额度来自 `/api/usage`，两家均缓存 60 秒。Claude 优先读 OMC statusline 缓存，必要时用 Keychain 里的 OAuth token
+请求 `api.anthropic.com/api/oauth/usage`（5h 和可选的周窗口）。Codex 用 `$CODEX_HOME/auth.json` 的 ChatGPT token
+请求 `chatgpt.com/backend-api/wham/usage`，只取账号的主、次窗口，按模型单独计量的额度不计入这里。
+侧栏按派发默认引擎显示账号各窗口的已用比例，自动模式跟随角色，无读数时不展示百分比。任务抽屉按会话引擎取数，系统运行页列出两家。
 
 ## 角色协作
 
@@ -159,6 +163,8 @@ own skills unlink <name>         # 解除同步链接
 
 V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` / `at` / `dates`，持久化在 `data/shifts.json`，最近 30 条运行记录，连续失败 5 次自动暂停），旧 `role-automations` 与 `routines` 子系统已统一收口到 Shift。支持 Web 界面、MCP 工具（`shift_*`）及 `own shift <list|run|history|enable|disable>` 轻量运维。
 
+同一条规则每次只运行一轮。手动试跑与定时触发共用执行记录，试跑不会消耗一次性排期。运行中改期、修改角色或切换目录对后续执行生效，换角色或目录会解除原持久会话绑定。本轮结果沿用触发时的名称与投递设置。删除规则不会中断已经派发的任务。
+
 ## 运维
 
 > 版本线：历史版本分别冻结在 tag `v1-final`、`v2-final`、`v3-final`；当前唯一研发与生产主干是 **`master`**（架构见 `ARCHITECTURE.md`）。macOS 常驻服务使用 `ai.ownward.v4.runner` 与 `ai.ownward.v4.daemon`。
@@ -172,7 +178,7 @@ own tasks [--running] [--role <id>]   # 列出任务（详情/追问/中断用 o
 own roles [--all]                     # 列出角色与绑定目录
 own engine [show|set <p>|reset]       # 查看或热切换全局活跃引擎
 own shift <list|run|history|enable|disable>  # Shift 定时排班轻量管理
-own shares <list|publish|update|rollback|visibility|reset-code|delete>  # 分享全生命周期管理
+own shares <list|publish|update|rollback|visibility|expire|reset-code|delete>  # 分享全生命周期管理
 own stage --ship --ref <分支>         # 默认自动发布：合入 ../dev → verify.sh → 4519 预发布 + Chrome 冒烟 → 自动 promote 上生产
 own stage --ref <分支>                # 仅预发布留守 4519 供人工点检（随后 own stage promote 上生产，own stage stop 停止）
 own stage status                      # 查看生产 master、dev 待发布队列、互斥锁与 4519 运行状态

@@ -15,14 +15,17 @@
 | 前端 | Preact + signals 写 TSX，Bun 打包出 `web/dist`；`web/public/` 原样提供 | `web/` |
 | 客户端 | macOS WKWebView 壳 + 阿柴桌宠；iOS / Android 四标签原生端（对话 / 工作 / 今日 / 更多），同一套 API / SSE | `clients/macos/`、`clients/ios/`、`clients/android/`（规则 12「三端一张表」） |
 
-四个 seam（一处判定、一处投影，各端只读，不各算一份）：
+四个关键入口（判定和投影各有一个归属）：
 
 - **审批** `src/kernel/approval/`：一条审批 = 一个 Decision（`decision.ts`，判定只有 `judge` 一份）；`ApprovalService`（`service.ts`）是唯一入口，
-  **人工作答只走 `POST /api/decisions/:id`**（`src/workbench.ts` → `decide`，幂等，已收敛回 409）；推 SSE `decision`。见规则 13。
+  **Web 和移动端作答走 `POST /api/decisions/:id`**（`src/approvals/routes.ts`），飞书本人按钮也进入 `decide`，已收敛返回 409。推 SSE `decision`。见规则 13。
 - **一件事投影** `src/work-items.ts`：判列 / 标题 / headline / family 在服务端算（用例表 `src/work-items.test.ts`）；
-  `GET /api/work/items[?since=]` + SSE `work`，详情 `src/work-item.ts`（`GET /api/work/items/:id`）。
+  `GET /api/work/items[?since=]` 与 SSE `work` 共享 `src/work/snapshots.ts` 的实例号及单调版本，详情 `src/work-item.ts`（`GET /api/work/items/:id`）。
+- **输入提交** `src/kernel/sessions/turn-submission.ts` 汇合直发、接力和出队，`input-authority.ts` 在会话写锁内复核输入权并开始写入 Runner。
 - **决定回传** `src/kernel/approval/notices.ts`：人的决定 `record()` 成 Notice → agent 下一轮首条消息带「【用户的决定】」信封（`notice-envelope.ts`）；
-  取用只在 `src/kernel/sessions/turn-notices.ts takeTurnNotices`，由 `KernelSessionService.submitTurn` 调。
+  取用只在 `src/kernel/sessions/turn-notices.ts takeTurnNotices`，由 `TurnSubmission.postTurn` 调。
+
+架构检查见 `scripts/architecture.test.ts`，由 `./verify.sh` 执行，检查受控操作引用、Runner 实际依赖闭包与架构索引路径。
 
 三端解码样例：`test/contract/payloads/` 存放 iOS（`clients/ios/OwnwardTests/PayloadDecodeTests.swift`）与 Android（`clients/android/app/src/test/kotlin/ai/ownward/app/data/PayloadDecodeTest.kt`）共用的解码测试样例（V4 移除全量响应形状快照，不再锁死后端迭代）。验证门见 `./verify.sh`（6 步：TS 打包 / 根 `tsc` / 全量单测 / 冷启动 / API 探活 / Web 构建+`tsc`+路由探活）。
 
@@ -64,7 +67,7 @@ src/app-links.ts     移动端深链唯一拼接处：appLink(kind,id) → ownwa
 src/feed.ts          通知流存储 (data/feed.jsonl)，dashboard 数据源
 src/actions.ts       Action 状态层：「需要 owner 行动的事」一等对象；只做确定性准入（不让 AI 猜）；
                      状态机 open → snoozed(到时回 open) / processing → resolved / dismissed
-src/engine-router.ts V4 动态引擎路由：单次显式指定 > 全局活跃引擎档位 > 角色偏好 > 本机探测兜底
+src/engine-router.ts V4 动态引擎路由：单次显式指定 > 全局活跃引擎档位 > 角色偏好 > 派发默认值 > 本机探测兜底
 src/assistant-control.ts 主助手会话控制操作与局部引擎/模型隔离
 src/assistant.ts     主助手「Ownward」的对话线（data/assistant/thread.jsonl）。默认（assistant.mode=session）把每句话发进
                      Ownward 主会话（org-main.ts；clientMutationId=assistant:<这句 id>、solo），sweepOrgMainTurns 按命令终态把这一轮最后一句
@@ -91,9 +94,10 @@ src/lark-assistant.ts 飞书私聊 → 主助手（assistant.lark.enabled）：�
                      assistantChoose，与 /api/assistant/choose 同一入口）。预发布安全覆盖关掉它（回话发的是真飞书）
 src/pr-watch.ts      Thread 订阅直通的纯逻辑：PR 快照对比（新的人工反馈、当前提交 CI 变红 / 变绿，刚订阅时现有的都记为看过）、写给 agent 的话、谁的话算数
 src/pr-watch-runner.ts 推进（daemon 3 分钟）：本人的评论发进去、别人的攒进 threadInbox。不靠 GitHub 通知：通知不带评论内容，也对不上 CI 是哪个提交
-src/memory-select.ts 记忆按需取：任务原文切词（英文标识符 2 分、中文二字词 1 分），挑相关的决策 / 日志条目；README 只取「现状」「已知陷阱」。
-                     roles.ts roleMemoryCore / project-knowledge.ts projectMemoryCore 拼核心记忆，roles.memoryMode=full 退回老档
-src/session-compact.ts 长会话按绝对 token（engine.compactAtTokens）发 /compact：支持 Claude 与 Agy，限流每轮最多 2 个且维护轮不改写任务终态
+src/memory-select.ts 记忆按需取：任务原文切词（英文标识符 2 分、中文二字词 1 分），挑相关的决策 / 日志条目；README 拆分定位/架构与已知陷阱（已知陷阱独立保底不被自动现状挤出）。
+                     roles.ts roleMemoryCore / project-knowledge.ts projectMemoryCore 拼核心记忆并严格收口在 budget 内，roles.memoryMode=full 退回老档
+src/compact-policy.ts 跨引擎压缩双上限纯逻辑（零 daemon 依赖，供 daemon 与 Runner 共用）：min(ctxWindow×compactWindowPercent%, 按引擎绝对上限)，主会话封顶 100k
+src/session-compact.ts 长会话轮间自动 /compact：支持 Claude / Agy / CodeBuddy（后两者须宣告 compact 命令），限流每轮最多 2 个且维护轮不改写任务终态
 src/watchdog.ts      看门狗（daemon 1 分钟）：后台任务 stuckMinutes 没动静 → 打断并提醒一次；同一任务 1 小时内再卡 → 开 Action 找人。
                      工具在跑（toolMinutes 内）不算卡
 src/delegation.ts     普通角色事项的同 scope 协作工具（Claude / Agy / Codex 统一经 /mcp/agent）：稳定 request_key → 原 main-requests 台账 → 创建时冻结父/root关系；workspace 权限、真实目录校验、三层/十六任务上限（已移除单角色活跃任务并发上限）。read_delegations 只读直接回报；新回报随用户下一轮附上，同 clientMutationId 冻结信封，持久排队/发送后才记已读，不进人工决定 Notice。没有后台自动唤醒父事项
@@ -143,9 +147,9 @@ src/role-proposals.ts 原地建角建议卡与审批落地（propose_role）
 src/role-sessions.ts / src/role-workspace.ts 角色工作区按真实 roleId 分页会话列表与独立工作区目录管理
 src/harvest.ts       任务过程收割 → vault 笔记（含旁观会话手动落盘 harvestObservedSession）
 src/memory.ts        Memory 层：vault 的 memory/ markdown 文件即真相（用户直接看改）；
-                     LLM 只能写 _candidates/ 候选（带证据），正式记忆由人合并；
-                     内置轻量每日记忆提取（sweepDailyMemoryExtract / runDailyMemoryExtract，配置 memory.dailyExtract，按天落盘去重、无证据不调模型）：
-                     仅证据逐字出自本人第一人称开发记录（排除 modelInput / Shift / routine）的项目决策自动记入 projects/<slug>/decisions.md（带 <!-- auto:id -->、去重、角色页可撤销），他人消息只进候选
+                     LLM 只能写 _candidates/ 候选（带证据），正式记忆由人合并；支持 POST /api/memory/candidates 统一安全合并追加全局候选（文件锁 + 全文指纹去重）；
+                     内置轻量每日记忆提取（sweepDailyMemoryExtract / runDailyMemoryExtract，配置 memory.dailyExtract，按 scope 物理隔离 memoryExtractV2 状态、无证据不调模型）：
+                     work 与 private 双侧仅在证据于单条同项目本人开发记录全段顺序命中、正文忠实且与已有决策无冲突时自动记入 projects/<slug>/decisions.md（带 <!-- auto:id -->、14 天可撤销），冲突/他人消息/modelInput/Shift 一律退回候选；完成后惰性刷新当日活动项目的自动现状 status.md
 src/roles.ts         Role 层：两层研发组织落在 <scope>/roles/<id>/。type=lead 职能负责人（跨项目原则）/
                      type=project 项目专家（绑一个主项目当开发入口，主项目记忆每轮强制注入）；
                      记忆包读整个项目目录（project-knowledge.ts），chat / task 两档预算；V3 起 manifest 可选
@@ -155,8 +159,10 @@ src/roles.ts         Role 层：两层研发组织落在 <scope>/roles/<id>/。t
                      旧 role.json 无 type 按 lead 读。组织约束（挂靠同 scope 在岗 lead、无环、
                      一个项目只留一个在岗专家、归档 lead 先安置下属）只在写入路径校验，
                      单份 manifest 的自洽性在读取路径校验（磁盘一律当外部输入，坏的整份作废）
-src/project-memory.ts 项目知识候选：<scope>/projects/<slug>/_candidates/ → 人工晋升进
-                     README/decisions/operations。项目知识只住项目目录，不复制进角色
+src/project-memory.ts 项目知识候选与正式晋升：<scope>/projects/<slug>/_candidates/ → 人工晋升进
+                     decisions（decisions.md）/ operations（operations.md）/ pitfalls（README.md ## 已知陷阱，区间保留写入；兼容旧 README 目标）；
+                     项目知识只住项目目录，不复制进角色；精确判重保留小数/负号，同主题数值或极性反转判冲突不吞掉
+src/project-status-doc.ts / src/project-status.ts 项目自动现状快照：<scope>/projects/<slug>/status.md（managed: true，确定性读取经 allowedRoots 授权主仓库默认主干已合入提交 + 已验证完成任务与收割，按 input_hash 惰性更新、检测外部手改自动暂停覆写、笔记接口服务端只读拦截）
 src/role-auto.ts     自动角色：往一个 git 仓库派任务（/api/work、own work 缺省 role=auto）就有它的项目 Owner
                      （type=project + origin=auto + dirs=主检出目录，没有就建）；跨了几个项目且没有角色同时管时，
                      派发弹窗/角色页问一句要不要建跨项目角色（type=lead，人点头才建）。人建的角色只读不改，
@@ -170,8 +176,8 @@ src/role-auto.ts     自动角色：往一个 git 仓库派任务（/api/work、
                      （cockpit）由现在的 Owner 接，但不登记成它的工作目录，日志仍记在老项目名下
 src/project-identity.ts 目录 → 项目身份（自动角色的主键）：必须是 git 仓库；linked worktree 归主检出
                      （git-common-dir）；slug=主检出目录名小写（与 harvest 记日志的 slug 同源），远程名作别名
-src/project-knowledge.ts 项目记忆的读侧：README（空骨架跳过）→ decisions → operations → log/ 近期工作日志
-                     → 其它文档目录，按预算压成摘要。README 骨架文本只定义在这里（capture 建、这里判）
+src/project-knowledge.ts 项目记忆的读侧：README（定位/架构 + 独立保底已知陷阱，空骨架跳过）→ status.md（≤14 天 fresh / 15–30 天 stale / >30 天过期自动降级）→ decisions → operations → log/ 近期工作日志
+                     → 其它文档目录，严格按 budget 硬上限压成摘要。README 骨架文本（含新旧兼容占位符）只定义在这里（capture 建、这里判）
 src/role-context.ts  角色记忆进任务的「信封」：拼在首条消息最前面（Runner options 是严格白名单且键序是
                      Session 身份，append-system-prompt 也活不过 resume）。**所有展示首条消息的地方都必须拆信封**：
                      kernel 投影器换成一行 system(name=role) 提示，cc-sessions / transcript-history 拆掉再取标题与认领。
@@ -218,6 +224,7 @@ src/providers/agy/   Runner 内 Antigravity ACP 适配器（adapter.ts / protoco
                      以及 noShell 严格 CLI 设置隔离（阻止原生 command/write_file 同时保留 ownward MCP）
 src/providers/codex/ Runner 内 Codex 适配器：每轮独立 `codex exec --json`，resume 只凭显式 nativeRef/cwd/options；
                      CODEX_HOME 是 Provider option，不从 task mode 猜；默认补 128 KiB `project_doc_max_bytes`（尊重用户更大值）；
+                     按 `engine` 压缩策略动态透传 `model_auto_compact_token_limit`（结合 config.toml/目录窗口与 70% 双上限，尊重用户更严格阈值，Runner 热重载生效）；
                      CLI 父 options 全放 `resume` 前且正文经 `--` 隔离；无可验证审批协议所以不声明 approval。
                      `noShell` 主会话强制 `features.shell_tool=false` + `approval_policy="never"` + `--sandbox read-only`（不给 `--add-dir` / bypass），
                      由 `agent-tools.ts` 注入 `mcp_servers.ownward.default_tools_approval_mode="approve"` 放行 Ownward 编排工具。
@@ -241,13 +248,15 @@ src/kernel/approval/ 审批 seam（V3 P1.1）：一条审批 = 一个 Decision�
                      飞书审批卡携带 decisionId 直调 decide（无 decisionId 的旧卡直接记日志忽略）
 src/kernel/approval/notices.ts 决定回传（V3 P1.3）：人对一件事的决定（决策卡选项 / 拒绝审批的理由 /
                      POST /api/work/items/:id/note 补一句）一律 record() 成一条 Notice，data/kernel/notices.jsonl 只追加
-                     （create / consume / release 三种行，读时折叠）。agent 下一轮首条消息最前面带「【用户的决定】」几行
+                     （create / consume / release 三种行，notices-index.ts 增量折叠，跨进程领取时复核消费归属）。agent 下一轮首条消息最前面带「【用户的决定】」几行
                      （notice-envelope.ts，展示侧拆成一行 system(name=decision)「已告诉 agent：…」）。取用只有一个函数
-                     kernel/sessions/turn-notices.ts takeTurnNotices：KernelSessionService.submitTurn（/api/dev/send、
+                     kernel/sessions/turn-notices.ts takeTurnNotices：TurnSubmission.postTurn（/api/dev/send、
                      主助手追加、PR 转发、忙时队列 flush 全汇到这）。
                      先记消费再发：确定被拒 release 回未消费，结果未知保持（同一 identity 重试原样再带）；斜杠命令不带。
                      新加一个「人做决定」的入口就调 record()，别自己往会话里塞话
-src/kernel/sessions/ Kernel SessionService 门面：稳定 DTO、SessionRepository.providerId 唯一分发、cwd/access/control
+src/kernel/sessions/ service.ts 保留 KernelSessionService 门面。input-authority.ts 校验输入权及 controlVersion，
+                     turn-submission.ts 提交，queue-recovery.ts 恢复与出队，runner-snapshot.ts 读一致日志，
+                     session-history.ts 负责历史与缓存。稳定 DTO、SessionRepository.providerId 唯一分发、cwd/access/control
                      由 Kernel 校验；Runner 是唯一会话执行写链，历史 `source: "legacy"` 身份保持只读可见且按需导入初始历史；
                      Runner consumer 以稳定 command/run/session id 分页补读事件并双写 kernel/sessions.json+runs.jsonl；控制命令也先留
                      Kernel bridge acceptance，完成后凭当时授权 roots/access 重验再持久化 grant；控制权是 SessionRepository durable lease
@@ -317,7 +326,7 @@ web/                 前端（V3 起唯一的 web 工作台；V2 的纯静态旧
                      默认路由「工作」那块和它的静态依赖由构建写进 index.html 的 modulepreload（scripts/build-web.ts PRELOAD_ROUTES，从 metafile 算）；别的 chunk 在 import() 时 Bun 运行时自己补 modulepreload。
                      服务端缓存（server.ts webStaticCache）：chunk-*.js 是内容哈希，immutable 一年；其余 no-cache + ETag（304）。
                      **规矩**：① 组件里不许 import CSS，样式只进 web/src/styles.ts（顺序即层叠顺序；chunk 里 import 的 CSS 会被拆成没人加载的 chunk-*.css，styles.test.ts 守）；
-                     ② 壳里的模块别静态引页面 / 组件（会把整块拽回 main.js）：要预热就让被预热的一方订阅信号（例：new/pane.tsx 订阅 pickerOpen）；
+                     ② 壳里的模块别静态引页面 / 组件（会把整块拽回 main.js）：用动态 import() 预热（例：app.tsx 预取新建选择器时并行准备工作页、草稿和派发表单，保证键盘确认后立即可输入）；
                      ③ 壳只要一个大模块里的一小块时按职责拆文件（例：work/decision-phase.ts 从 decision-model.ts 拆出），Bun 是整个模块落进一个 chunk 的。
                      预算两条，数只定义在 verify.sh 第 6 步：main.js 原始 80KB / gzip 30KB；首屏 JS（main.js + modulepreload 的 chunk）gzip 88KB。
                      **坑**：Bun 1.4.2 的 HTML 入口（bun build index.html）会解析 /style.css、/i18n-en.js 这类根路径引用，
@@ -444,7 +453,7 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
      子会话、transcript 写进父会话目录 → Ownward 按 cwd 找不到会话（任务在 Terminal 正常跑但工作台看不到）。
      launchTerminal 已用 `env -u` 清理。terminal↔会话认领按"首条 user 消息==任务原文"确定性匹配，别用 cwd+最新 mtime（会误配 daemon 自己的 claude -p）
    - **人工写接口只认人**（评审第 2 条）：`POST /api/decisions/:id`、`/api/dev/approval-mode`、`/api/dev/set-access`、
-     `/api/work/items/:id/note`、`/api/actions/choose` 要页面会话（ui_session cookie + same-origin）或远程模式的 token，本机无 Origin 的 curl 一律
+     `/api/approvals/revoke`、`/api/approvals/revoke-many`、`/api/work/items/:id/note`、`/api/actions/choose` 要页面会话（ui_session cookie + same-origin）或远程模式的 token，本机无 Origin 的 curl 一律
      403 HUMAN_ONLY（server.ts isHumanOnlyRoute）；审批策略对命令里出现 daemon 地址（127.0.0.1 / localhost:dashboard.port）的一律问人，
      规则侧它是高危键 `ownward api`。注意 cookie 只验形状不验签发，能伪造请求头的本机进程仍过得去——真正挡 agent 的是审批那道门
 6. **验证**：改完在 worktree 根目录跑 `./verify.sh`，全绿才 commit；提交信息用中文 conventional commits。
@@ -611,9 +620,9 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
 | 问题 | 去哪看 |
 |---|---|
 | 审批在哪判？ | `src/kernel/approval/decision.ts` 的 `judge`（纯函数，档位 → 策略 → 规则）；`service.ts` 的 `onRequested` / 60s sweep 调它。策略本身 `src/approval-policy.ts`，记住的规则 `src/approval.ts` |
-| 人工作答的唯一入口？ | `POST /api/decisions/:id`（`src/workbench.ts`）→ `ApprovalService.decide`（`src/kernel/approval/service.ts`）；前端只调 `web/src/state/decisions.ts submitDecision`。规则 13 |
+| 人工作答的唯一入口？ | `POST /api/decisions/:id`（`src/approvals/routes.ts`）→ `ApprovalService.decide`（`src/kernel/approval/service.ts`）；前端只调 `web/src/state/decisions.ts submitDecision`。规则 13 |
 | 一件事怎么投影？ | `src/work-items.ts`（判列 / 标题 / headline / family，用例 `src/work-items.test.ts`）→ `GET /api/work/items` + SSE `work`；详情 `src/work-item.ts` |
-| 决定怎么回给 agent？ | `src/kernel/approval/notices.ts record()` → `notice-envelope.ts`「【用户的决定】」→ `src/kernel/sessions/turn-notices.ts takeTurnNotices`（`KernelSessionService.submitTurn` 调） |
+| 决定怎么回给 agent？ | `src/kernel/approval/notices.ts record()` → `notice-envelope.ts`「【用户的决定】」→ `src/kernel/sessions/turn-notices.ts takeTurnNotices`（`TurnSubmission.postTurn` 调） |
 | 前端怎么构建与联调？ | `bun run build:web`（`scripts/build-web.ts`）；改界面先读 `web/DESIGN.md`；验证是 `./verify.sh` 第 3 / 6 步 |
 | 移动端共享表在哪？ | 规则 12：如 `web/src/work/decision-model.test.ts` ↔ `clients/android/app/src/test/kotlin/ai/ownward/app/ui/DecisionModelTest.kt` ↔ `clients/ios/OwnwardTests/DecisionModelTests.swift`；解码样例 `test/contract/payloads/` |
 | MCP 编排与工具在哪？ | 网关 `src/agent-mcp.ts`、注册表 `src/agent-tool-registry.ts`、跨引擎注入 `src/agent-tools.ts`（含 Codex `default_tools_approval_mode="approve"`）、双脑论证 `src/orchestrator/`、协作室 `src/rooms/` |

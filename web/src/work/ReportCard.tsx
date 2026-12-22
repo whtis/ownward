@@ -105,8 +105,8 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
         <span class="nx-spacer" />
         {task?.branch && <span class="mono nx-report-branch">{task.branch}</span>}
       </div>
-      {short ? <div class="nx-report-body nx-report-lead"><Md text={short.lead} class="nx-doc" />{short.more && <button type="button" class="nx-act nx-report-full" onClick={toReply}>{t("看完整答复")} ↓</button>}</div>
-        : body ? <Md text={body} class="nx-report-body nx-doc" /> : <div class="nx-report-body nx-dim">{t("还没有结论")}</div>}
+      {short ? <div class="nx-report-body nx-report-lead"><Md outputFiles text={short.lead} class="nx-doc" />{short.more && <button type="button" class="nx-act nx-report-full" onClick={toReply}>{t("看完整答复")} ↓</button>}</div>
+        : body ? <Md outputFiles text={body} class="nx-report-body nx-doc" /> : <div class="nx-report-body nx-dim">{t("还没有结论")}</div>}
       {metrics.length > 0 && (
         <div class="nx-report-metrics">
           {metrics.map((m) => (

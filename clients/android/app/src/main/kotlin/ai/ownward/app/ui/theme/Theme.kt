@@ -18,7 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// ChatGPT 式近单色色板（codex UI 调研定稿）：低噪声、层级靠留白与字重，
+// 移动端纸墨 / 石墨色板（与 iOS OW 同值）：低噪声、层级靠留白与字重，
 // 蓝色只用于焦点/链接/状态；语义色固定，不随系统 Dynamic Color 漂移。
 // 深浅两套值跟随系统深浅色切换，通过 ownwardColors 在组合内取当前套。
 // 属性名保持大写开头是为了和旧 object OwnwardColors 的几十处调用点兼容。
@@ -30,6 +30,7 @@ data class OwnwardPalette(
     val Surface3: Color,
     val UserBubble: Color,
     val Text: Color,
+    val TextSecondary: Color,
     val TextDim: Color,
     val Outline: Color,
     val OutlineFaint: Color,
@@ -40,36 +41,38 @@ data class OwnwardPalette(
 )
 
 private val DarkPalette = OwnwardPalette(
-    Bg = Color(0xFF0D0D0E),
-    Surface1 = Color(0xFF171719),
-    Surface2 = Color(0xFF212124),
-    Surface3 = Color(0xFF2A2A2E),
-    UserBubble = Color(0xFF2B2B2F),
-    Text = Color(0xFFF1F1F2),
-    TextDim = Color(0xFFA1A1A8),
-    Outline = Color(0xFF343438),
-    OutlineFaint = Color(0xFF29292C),
-    Accent = Color(0xFF63A8FF),
+    Bg = Color(0xFF0F1012),
+    Surface1 = Color(0xFF17191D),
+    Surface2 = Color(0xFF202329),
+    Surface3 = Color(0xFF282C32),
+    UserBubble = Color(0xFF172539),
+    Text = Color(0xFFE6E4DF),
+    TextSecondary = Color(0xFFA8A59E),
+    TextDim = Color(0xFFA19F99),
+    Outline = Color(0xFF30343A),
+    OutlineFaint = Color(0xFF24272C),
+    Accent = Color(0xFF6EA3F0),
     Success = Color(0xFF56C991),
-    Warn = Color(0xFFE4B85B),
+    Warn = Color(0xFFE8AE62),
     Danger = Color(0xFFF0717E),
 )
 
 // 浅色值都按白底 4.5:1 左右的对比度挑的，语义色比深色套整体压暗一档。
 private val LightPalette = OwnwardPalette(
-    Bg = Color(0xFFFFFFFF),
-    Surface1 = Color(0xFFF6F6F7),
-    Surface2 = Color(0xFFEFEFF1),
-    Surface3 = Color(0xFFE7E7EA),
-    UserBubble = Color(0xFFECECEE),
-    Text = Color(0xFF1A1A1E),
-    TextDim = Color(0xFF70707A),
-    Outline = Color(0xFFD8D8DE),
-    OutlineFaint = Color(0xFFE9E9EE),
-    Accent = Color(0xFF2E6BD6),
-    Success = Color(0xFF178A56),
-    Warn = Color(0xFF9A7A16),
-    Danger = Color(0xFFCC3D52),
+    Bg = Color(0xFFFBFAF7),
+    Surface1 = Color(0xFFF1EFEA),
+    Surface2 = Color(0xFFECE9E2),
+    Surface3 = Color(0xFFE7E3DB),
+    UserBubble = Color(0xFFE6EFF9),
+    Text = Color(0xFF1B1A17),
+    TextSecondary = Color(0xFF5A574F),
+    TextDim = Color(0xFF69655E),
+    Outline = Color(0xFFD6D1C7),
+    OutlineFaint = Color(0xFFE6E2DA),
+    Accent = Color(0xFF176FC1),
+    Success = Color(0xFF1A7F4E),
+    Warn = Color(0xFF9D501D),
+    Danger = Color(0xFFC73342),
 )
 
 val LocalOwnwardColors = staticCompositionLocalOf { DarkPalette }

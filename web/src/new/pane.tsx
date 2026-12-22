@@ -3,15 +3,14 @@
 //   new:dir                        指定目录派任务（DispatchForm）    assistant | as:<key>   主助手对话（AssistantView）
 //   cc:<id>                        旁观外部会话（ObserveView）
 //   pr:<repo>#<num>                PR 页（pr/PrPane，W4）            roles | role:<id>      角色列表 / 角色页（roles/RolesPane，W4）
-// 全部是 import()（W8 起草稿态也是：它只在 ＋ 新建之后出现，＋ 选择器打开时预取）：打包时拆成 chunk-*.js（src/release/web-build.ts --splitting），
+// 全部是 import()（草稿态随 ＋ 选择器一起预取）：打包时拆成 chunk-*.js（src/release/web-build.ts --splitting），
 // main.js 守住预算（verify.sh 第 6 步）。
 // 加载失败（daemon 刚升级、旧 chunk 没了）照实说并给「重新载入页面」（lazy.tsx ChunkFailed：失败的动态 import 被浏览器缓存，重试无效）。
-import { effect, signal } from "@preact/signals";
+import { signal } from "@preact/signals";
 import type { FunctionComponent } from "preact";
 import { t } from "../i18n.ts";
 import { ChunkFailed } from "../lazy.tsx";
 import { paneKind, type PaneKind } from "./route-kinds.ts";
-import { pickerOpen } from "./picker-open.ts";
 
 export { paneKind };
 
@@ -28,18 +27,15 @@ const LOADERS: Record<Lazy, () => Promise<Pane>> = {
 };
 const loaded = signal<Partial<Record<Lazy, Pane>>>({});
 const failed = signal<Partial<Record<Lazy, string>>>({});
-const loading = new Set<Lazy>();
+const loading = new Map<Lazy, Promise<void>>();
 function load(k: Lazy) {
-  if (loaded.value[k] || loading.has(k)) return;
-  loading.add(k);
+  if (loaded.value[k] || loading.has(k)) return loading.get(k);
   failed.value = { ...failed.value, [k]: "" };
-  LOADERS[k]().then((C) => { loaded.value = { ...loaded.value, [k]: C }; }, (e) => { failed.value = { ...failed.value, [k]: String((e as Error)?.message || e) }; }).finally(() => loading.delete(k));
+  const pending = LOADERS[k]().then((C) => { loaded.value = { ...loaded.value, [k]: C }; }, (e) => { failed.value = { ...failed.value, [k]: String((e as Error)?.message || e) }; }).finally(() => loading.delete(k));
+  loading.set(k, pending);
+  return pending;
 }
-/** 提前拉：＋ 选择器一打开就预热派发表单那一块（点「指定目录」时不用再等） */
-export const preloadPane = (k: Lazy) => { if (!loaded.value[k]) load(k); };
-// ＋ 选择器打开 → 预热「指定目录」的派发表单、选完要进的草稿态。由这里订阅而不是 picker-state 来调：
-// picker-state 在壳里，静态引 pane.tsx 会把它连同主助手 / 随便问共用的输入框一起拽进 main.js
-effect(() => { if (pickerOpen.value) { preloadPane("dir"); preloadPane("draft"); } });
+export const preloadPickerPanes = () => Promise.all([load("draft"), load("dir")]);
 
 export function SpecialPane({ item }: { item: string }) {
   const k = paneKind(item);

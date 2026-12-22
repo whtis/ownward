@@ -156,6 +156,29 @@
   overflow: auto;
   background: var(--sf-1);
 }
+.nx-lf-save {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.nx-lf-save > span:first-child { flex: 1 1 180px; }
+.nx-lf-state .nx-lf-save {
+  width: min(100%, 44ch);
+  flex-direction: column;
+  border: 0;
+  padding: 4px 0;
+}
+.nx-lf-state .nx-lf-save > span:first-child { flex: none; }
+.nx-lf-save [role="alert"] { color: var(--danger); width: 100%; }
+.nx-lf-save .nx-btn { max-width: 100%; }
 [data-theme="light"] .nx-lf-body {
   background: var(--sf-2);
 }
@@ -325,6 +348,12 @@
 }
 
 @media (max-width: 640px) {
+  .nx-md button.nx-local-file[data-file-purpose="output"],
+  .nx-lf-save .nx-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding-inline: 12px;
+  }
   .nx-lf-dialog {
     height: min(88dvh, 760px);
   }

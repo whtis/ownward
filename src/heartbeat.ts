@@ -86,8 +86,8 @@ async function gatherContext(): Promise<string> {
   }
 
   // 挂着的行动队列：心跳的催办依据（之前只有通知一次性提醒，搁置的事没人再吭声）
-  const { listActions } = await import("./actions.ts");
-  const open = listActions(false).map((a) => ({
+  const { todayActionView } = await import("./today/action-view.ts");
+  const open = todayActionView(false).map((a) => ({
     id: a.id, kind: a.kind, title: a.title, state: a.state,
     挂了多久: `${Math.round((Date.now() - Date.parse(a.createdAt)) / 360_000) / 10}h`,
   }));

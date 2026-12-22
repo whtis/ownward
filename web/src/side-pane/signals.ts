@@ -5,6 +5,7 @@ export interface SidePaneFileTab {
   id: string;
   kind: "file";
   path: string;
+  output?: boolean;
   title: string;
   lineStart?: number;
   lineEnd?: number;

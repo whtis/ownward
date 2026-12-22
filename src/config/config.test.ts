@@ -220,6 +220,112 @@ describe("V4 hot-reload config & CLI probe", () => {
       }, files);
       expect(badAssistantCodex.valid).toBe(false);
       expect(badAssistantCodex.issues.some((i) => i.path === "/assistant/model")).toBe(true);
+
+      // 飞书多机器人配置：接受合法绑定，拒绝写入 appSecret 与重复目标
+      const okBots = validateSettingsPatches({
+        patches: [{
+          op: "set",
+          path: "/connectors/lark/bots",
+          value: [{ id: "tisme", profile: "Tis.AI分身", target: { kind: "assistant" }, ownerOpenId: "ou_cea0a9fbebaa467f17d9ae52ecbb58c5", enabled: true }],
+        }],
+      }, files);
+      expect(okBots.valid).toBe(true);
+
+      const secretBots = validateSettingsPatches({
+        patches: [{
+          op: "set",
+          path: "/connectors/lark/bots",
+          value: [{ id: "tisme", profile: "Tis.AI分身", appSecret: "leak", target: { kind: "assistant" }, ownerOpenId: "ou_cea0a9fbebaa467f17d9ae52ecbb58c5", enabled: true }],
+        }],
+      }, files);
+      expect(secretBots.valid).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("gitHygiene 默认每周五 17:00，校验 frequency / weekday / schedule 并兼容旧 weekdaysOnly 残留", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-v4-gh-cfg-"));
+    try {
+      const files = { defaultFile: join(ROOT, "config.default.json"), overrideFile: join(dir, "config.json") };
+      // 模拟旧本机配置残留 weekdaysOnly
+      writeFileSync(files.overrideFile, JSON.stringify({ gitHygiene: { weekdaysOnly: true } }, null, 2));
+
+      const initial = loadSettings(files);
+      expect(initial.schema.nodes.gitHygiene?.children?.frequency?.default).toBe("weekly");
+      expect(initial.schema.nodes.gitHygiene?.children?.weekday?.default).toBe("fri");
+      expect(initial.schema.nodes.gitHygiene?.children?.schedule?.default).toBe("17:00");
+      expect(initial.schema.nodes.gitHygiene?.children?.weekdaysOnly).toBeUndefined();
+
+      const ok = applyConfigPatches({
+        patches: [
+          { op: "set", path: "/gitHygiene/frequency", value: "weekly" },
+          { op: "set", path: "/gitHygiene/weekday", value: "fri" },
+          { op: "set", path: "/gitHygiene/schedule", value: "17:00" },
+        ],
+      }, files);
+      expect(ok.ok).toBe(true);
+      expect((ok.snapshot.effective.gitHygiene as any)).toMatchObject({ frequency: "weekly", weekday: "fri", schedule: "17:00" });
+
+      const badFreq = validateSettingsPatches({ patches: [{ op: "set", path: "/gitHygiene/frequency", value: "monthly" }] }, files);
+      expect(badFreq.valid).toBe(false);
+      expect(badFreq.issues[0]?.path).toBe("/gitHygiene/frequency");
+
+      const badWeekday = validateSettingsPatches({ patches: [{ op: "set", path: "/gitHygiene/weekday", value: "friday" }] }, files);
+      expect(badWeekday.valid).toBe(false);
+      expect(badWeekday.issues[0]?.path).toBe("/gitHygiene/weekday");
+
+      const badTime = validateSettingsPatches({ patches: [{ op: "set", path: "/gitHygiene/schedule", value: "25:00" }] }, files);
+      expect(badTime.valid).toBe(false);
+      expect(badTime.issues[0]?.path).toBe("/gitHygiene/schedule");
+
+      const badDays = validateSettingsPatches({ patches: [{ op: "set", path: "/gitHygiene/staleBranchDays", value: 0 }] }, files);
+      expect(badDays.valid).toBe(false);
+      expect(badDays.issues[0]?.path).toBe("/gitHygiene/staleBranchDays");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("engine 上下文压缩双上限与分引擎覆盖：默认值与边界校验", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-v4-compact-cfg-"));
+    try {
+      const files = { defaultFile: join(ROOT, "config.default.json"), overrideFile: join(dir, "config.json") };
+      const initial = loadSettings(files);
+      expect(initial.schema.nodes.engine?.children?.compactAtTokens?.default).toBe(180_000);
+      expect(initial.schema.nodes.engine?.children?.compactWindowPercent?.default).toBe(70);
+      expect(initial.schema.nodes.engine?.children?.compactByProvider?.children?.codex?.default).toBe(220_000);
+      expect(initial.schema.nodes.engine?.children?.compactByProvider?.children?.claude?.default).toBe(0);
+
+      const ok = applyConfigPatches({
+        patches: [
+          { op: "set", path: "/engine/compactAtTokens", value: 160_000 },
+          { op: "set", path: "/engine/compactWindowPercent", value: 75 },
+          { op: "set", path: "/engine/compactByProvider/codex", value: 240_000 },
+          { op: "set", path: "/engine/compactByProvider/agy", value: 150_000 },
+        ],
+      }, files);
+      expect(ok.ok).toBe(true);
+      expect((ok.snapshot.effective.engine as any)).toMatchObject({
+        autoCompact: true,
+        compactAtTokens: 160_000,
+        compactWindowPercent: 75,
+        compactByProvider: { claude: 0, agy: 150_000, codex: 240_000, codebuddy: 0 },
+      });
+
+      for (const [path, value] of [
+        ["/engine/compactAtTokens", -1],
+        ["/engine/compactAtTokens", 12.5],
+        ["/engine/compactWindowPercent", -5],
+        ["/engine/compactWindowPercent", 96],
+        ["/engine/compactWindowPercent", 70.5],
+        ["/engine/compactByProvider/codex", -100],
+        ["/engine/compactByProvider/claude", 1.5],
+      ] as const) {
+        const res = validateSettingsPatches({ patches: [{ op: "set", path, value }] }, files);
+        expect(res.valid).toBe(false);
+        expect(res.issues[0]?.path).toBe(path);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

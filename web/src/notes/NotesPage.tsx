@@ -15,8 +15,8 @@ import { relAge } from "../work/list-model.ts";
 import { toast } from "../state/toast.ts";
 import { buildTree, nameMatches, ntListEnter, ntListIndent, ntMark, ntOutline, ntRelOf, ntRender, ntToggleTask, whereOf, type TextEdit, type TreeNode, type VaultFile } from "./model.ts";
 import {
-  backlinks, conflict, createNote, dirty, files, keepDraft, lastSaved, listError, listLoaded, loadList, loadPrefs, mobileView, mode, noteFile, openFromRoute, openNote,
-  opening, pendingReveal, positions, prefs, query, quickNote, saveError, saveNote, saving, search, sel, setMode, setQuery, setText, settle, text, togglePin,
+  backlinks, conflict, copyReadonlyDraft, createNote, dirty, discardReadonlyDraft, files, keepDraft, lastSaved, listError, listLoaded, loadList, loadPrefs, mobileView, mode, noteFile, openFromRoute, openNote,
+  opening, pendingReveal, positions, prefs, query, quickNote, readonlyDraft, readonlyMeta, readonlyReasonText, saveError, saveNote, saving, search, sel, setMode, setQuery, setText, settle, text, togglePin,
 } from "./store.ts";
 
 /* ---------- 统一 1.5px 线性 SVG 图标（DESIGN §4，零 Unicode 符号代图标） ---------- */
@@ -304,11 +304,15 @@ function Editor() {
   const [outline, setOutline] = useState(false);
   const [missing, setMissing] = useState<string | null>(null);
   const [img, setImg] = useState<string | null>(null);
-  const reading = mode.value === "view";
+  const [askDropDraft, setAskDropDraft] = useState(false);
+  const ro = readonlyMeta.value;
+  const roDraft = readonlyDraft.value;
+  useEffect(() => { setAskDropDraft(false); }, [path, roDraft]);
+  const reading = ro ? true : mode.value === "view";
   const html = useMemo(() => (reading ? ntRender(body, f, files.value) : ""), [reading, body, path, files.value]);
   const heads = useMemo(() => (outline ? ntOutline(body) : []), [outline, body]);
   const pinned = prefs.value.pinned.includes(path);
-  const canSave = dirty() && !conflict.value && !saving.value;
+  const canSave = !ro && dirty() && !conflict.value && !saving.value;
   const rel = ntRelOf(f);
   const slash = rel.lastIndexOf("/");
   const relDir = slash >= 0 ? rel.slice(0, slash + 1) : "";
@@ -406,6 +410,7 @@ function Editor() {
   const onViewChange = (e: Event) => {
     const box = (e.target as HTMLElement).closest?.("input[data-task]") as HTMLInputElement | null;
     if (!box) return;
+    if (readonlyMeta.value) { box.checked = !box.checked; toast(t("这篇自动现状文档为只读，请编辑项目说明 README.md"), "bad"); return; }
     const next = ntToggleTask(text.value, Number(box.dataset.task));
     if (next === text.value) { toast(t("没对上这条待办，切到编辑模式改吧"), "bad"); box.checked = !box.checked; return; }
     setText(next);
@@ -457,17 +462,49 @@ function Editor() {
             </div>
           )}
         </span>
-        <div class="nx-segctl nt-mode-seg" role="group" aria-label={t("视图")}>
-          <button type="button" data-on={reading ? "true" : undefined} aria-pressed={reading} title={t("阅读（{0} 切换）", modKey("E"))} onClick={() => { savePos(); setMode("view"); }}>{t("阅读")}</button>
-          <button type="button" data-on={!reading ? "true" : undefined} aria-pressed={!reading} title={t("编辑（{0} 切换）", modKey("E"))} onClick={() => { savePos(); setMode("edit"); }}>{t("编辑")}</button>
-        </div>
-        <span class="nt-save-slot">
-          <StatusPill />
-          {canSave && (
-            <button type="button" class="nx-btn sm nt-save-btn nt-save-ready" title={t("停手 1 秒多会自动保存")} onClick={() => void saveNote()}>{t("立即保存 {0}", modKey("S"))}</button>
-          )}
-        </span>
+        {ro ? (
+          <span class="nx-tag">{t("自动维护 · 只读")}</span>
+        ) : (
+          <>
+            <div class="nx-segctl nt-mode-seg" role="group" aria-label={t("视图")}>
+              <button type="button" data-on={reading ? "true" : undefined} aria-pressed={reading} title={t("阅读（{0} 切换）", modKey("E"))} onClick={() => { savePos(); setMode("view"); }}>{t("阅读")}</button>
+              <button type="button" data-on={!reading ? "true" : undefined} aria-pressed={!reading} title={t("编辑（{0} 切换）", modKey("E"))} onClick={() => { savePos(); setMode("edit"); }}>{t("编辑")}</button>
+            </div>
+            <span class="nt-save-slot">
+              <StatusPill />
+              {canSave && (
+                <button type="button" class="nx-btn sm nt-save-btn nt-save-ready" title={t("停手 1 秒多会自动保存")} onClick={() => void saveNote()}>{t("立即保存 {0}", modKey("S"))}</button>
+              )}
+            </span>
+          </>
+        )}
       </div>
+      {ro && (
+        <div class="nt-banner" role="status" data-kind="readonly">
+          <span class="nt-banner-msg">{readonlyReasonText(ro)}</span>
+          {ro.readmePath && (
+            <span class="nt-banner-actions">
+              <button type="button" class="nx-btn sm" onClick={() => void openNote(ro.readmePath!)}>{t("编辑项目说明 README.md")}</button>
+            </span>
+          )}
+        </div>
+      )}
+      {ro && roDraft !== null && (
+        <div class="nt-banner" role="alert" data-kind="readonly-draft">
+          <span class="nt-banner-msg">{t("检测到未保存的本地草稿（文档已转为只读，草稿已保留未丢失）：")}</span>
+          <span class="nt-banner-actions">
+            <button type="button" class="nx-btn sm" data-act="copy-ro-draft" onClick={() => void copyReadonlyDraft()}>{t("复制未保存草稿")}</button>
+            {!askDropDraft ? (
+              <button type="button" class="nx-btn sm danger" data-act="ask-discard-ro-draft" onClick={() => setAskDropDraft(true)}>{t("丢弃草稿")}</button>
+            ) : (
+              <>
+                <button type="button" class="nx-btn sm danger" data-act="confirm-discard-ro-draft" onClick={() => { setAskDropDraft(false); discardReadonlyDraft(); }}>{t("确认丢弃草稿")}</button>
+                <button type="button" class="nx-btn sm ghost" onClick={() => setAskDropDraft(false)}>{t("取消")}</button>
+              </>
+            )}
+          </span>
+        </div>
+      )}
       <ConflictBanner />
       {missing && (
         <div class="nt-banner" role="alertdialog" data-kind="new">
@@ -533,12 +570,12 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
       const k = e.key.toLowerCase();
       if ((e.metaKey || e.ctrlKey) && k === "s") {
         e.preventDefault();
-        if (!sel.value) return;
+        if (!sel.value || readonlyMeta.value) return;
         if (conflict.value) { toast(t("有冲突，请先在上方横幅处理"), "bad"); return; }
         if (!dirty()) { if (!saving.value) toast(t("已是最新")); return; }
         void saveNote();
       }
-      else if ((e.metaKey || e.ctrlKey) && k === "e" && sel.value) { e.preventDefault(); setMode(mode.value === "view" ? "edit" : "view"); }
+      else if ((e.metaKey || e.ctrlKey) && k === "e" && sel.value && !readonlyMeta.value) { e.preventDefault(); setMode(mode.value === "view" ? "edit" : "view"); }
     };
     const onHide = () => { keepDraft(); if (document.hidden && dirty()) void saveNote({ auto: true }); };
     addEventListener("keydown", onKey);

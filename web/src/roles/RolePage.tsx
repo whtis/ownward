@@ -5,8 +5,10 @@
 // 页面上没有任何自动晋升 / 自动写入的路径，加功能时也别加。
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { getJSON } from "../api.ts";
+import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
+import { botForRole, ensureLarkBotsLoaded, larkBots } from "../lark/bots-store.ts";
+import { LazyLarkBotModal } from "../lark/LarkBotModalHost.tsx";
 import { navigate, route, TODAY_CALENDAR } from "../router.ts";
 import { nextRoleTab } from "../role-workspace/store.ts";
 import { toast } from "../state/toast.ts";
@@ -16,12 +18,16 @@ import { RoleObservations } from "../observe/ObserveSidebar.tsx";
 import { BackButton } from "../work/BackButton.tsx";
 import { api, fullRoles, loadFullRoles, loadRoleDetail, projectTargets, roleTargets } from "./data.ts";
 import { roleKind } from "./model.ts";
-import { batchIds, candidateSource, PC_RECENT_DAYS, pcFiltered, PROJ_DOCS, PROJ_TARGET_LABEL, projectDocPath, recentForRole, ROLE_DOCS, roleDocPath, roleEngineIsDefault, roleEngineText, roleTypeOf, scopeLabel, TARGET_LABEL, type PcFilter } from "./page-model.ts";
+import { batchIds, CAND_KIND_LABEL, CAND_SOURCE_TYPE_LABEL, candidateSource, PC_RECENT_DAYS, pcFiltered, PROJ_DOCS, PROJ_TARGET_LABEL, projectDocPath, projectTargetDest, recentForRole, ROLE_DOCS, roleDocPath, roleEngineIsDefault, roleEngineText, roleTypeOf, scopeLabel, TARGET_LABEL, type PcFilter } from "./page-model.ts";
 import { RoleForm } from "./RoleForm.tsx";
 import type { ProjectCandidate, RoleCandidate, RoleDetailResponse } from "./types.ts";
 import { Confirm, RoleBadge } from "./ui.tsx";
 
-type Ask = { key: string; text: string; yes: string; tone?: "danger" | "primary"; run: () => Promise<{ ok: boolean; msg?: string }>; okMsg: string; after?: () => void };
+type AskResult = {
+  ok: boolean; msg?: string; partial?: boolean; accepted?: number; duplicates?: number; missing?: string[];
+  conflicted?: Array<{ id: string; text: string; existing: string; reason: string }>;
+};
+type Ask = { key: string; text: string; yes: string; tone?: "danger" | "primary"; run: () => Promise<AskResult>; okMsg: string; after?: (r: AskResult) => void };
 
 function Source({ c }: { c: { sourceChat: string; createdAt: string } }) {
   const s = candidateSource(c.sourceChat);
@@ -38,12 +44,17 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
   const [recent, setRecent] = useState<DevRecentItem[] | null>(null);
   const [shifts, setShifts] = useState<{ id: string; name: string; enabled: boolean; roleId?: string; schedule: { kind: string; expr?: string; tz?: string; everyMs?: number; at?: string; dates?: string[] }; state?: { nextRunAtMs?: number | null; lastStatus?: string; consecutiveErrors?: number } }[] | null>(null);
   const [editing, setEditing] = useState(false);
+  const [larkBindOpen, setLarkBindOpen] = useState(false);
+  const [testingBot, setTestingBot] = useState(false);
   const [ask, setAsk] = useState<Ask | null>(null), [busy, setBusy] = useState(false);
+  const [statusBusy, setStatusBusy] = useState(false);
+  const [batchNote, setBatchNote] = useState<{ text: string; warn: boolean } | null>(null);
   const [pcFilter, setPcFilter] = useState<PcFilter>("all"), [sel, setSel] = useState<Set<string>>(new Set());
   const reload = async () => { const r = await loadRoleDetail(id); setD(r); };
   useEffect(() => {
-    setD(null); setEditing(false); setAsk(null); setSel(new Set()); setPcFilter("all");
+    setD(null); setEditing(false); setAsk(null); setBatchNote(null); setSel(new Set()); setPcFilter("all");
     void reload();
+    ensureLarkBotsLoaded();
     if (!fullRoles.value) void loadFullRoles();
     getJSON<DevRecentItem[]>("/api/dev/recent").then((r) => setRecent(Array.isArray(r) ? r : null), () => setRecent(null));
     getJSON<{ shifts?: typeof shifts }>("/api/shifts").then((r) => setShifts(Array.isArray(r?.shifts) ? r.shifts : null), () => setShifts(null));
@@ -54,10 +65,22 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
     setBusy(true);
     const r = await ask.run();
     setBusy(false);
-    toast(r.ok ? r.msg || t(ask.okMsg) : t("没办成：{0}", r.msg || ""), r.ok ? "info" : "bad");
-    if (!r.ok) return;
+    const hasConflict = Array.isArray(r.conflicted) && r.conflicted.length > 0;
+    const zeroAcceptedWithConflict = r.ok && hasConflict && (r.accepted ?? 0) === 0 && (r.duplicates ?? 0) === 0;
+    toast(
+      r.ok ? (r.msg || t(ask.okMsg)) : t(r.partial ? "部分完成（需注意）：{0}" : "没办成：{0}", r.msg || ""),
+      !r.ok || zeroAcceptedWithConflict ? "bad" : "info",
+    );
+    if (!r.ok) {
+      if (r.partial) {
+        setAsk(null);
+        ask.after?.(r);
+        void reload();
+      }
+      return;
+    }
     setAsk(null);
-    ask.after?.();
+    ask.after?.(r);
     void reload();
   };
   const confirmFor = (key: string) => ask?.key === key ? <Confirm text={ask.text} yes={ask.yes} tone={ask.tone} busy={busy} onYes={() => void doAsk()} onNo={() => setAsk(null)} /> : null;
@@ -82,10 +105,13 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
     );
   }
   const archived = role.status === "archived";
+  const roleBot = botForRole(role.id);
+  const larkSnap = larkBots.value;
   const expert = roleTypeOf(role) === "project";
   const org = d.data?.org || { parent: null, parentMissing: false, parentMsg: "", children: [] };
   const pcs = d.data?.projectCandidates || [], pcView = pcFiltered(pcs, pcFilter), selIds = batchIds(pcs, pcFilter, sel);
   const autos = d.data?.autoDecisions || [], cands = d.data?.candidates || [];
+  const projStatus = d.data?.projectStatus || null;
   const mine = recent ? recentForRole(recent, role) : null;
   const roleShifts = shifts ? shifts.filter((s) => s.roleId === role.id) : null;
   const shiftSchedText = (sc: { kind: string; expr?: string; tz?: string; everyMs?: number; at?: string; dates?: string[] }) =>
@@ -119,9 +145,23 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
 
   const promoteProj = (c: ProjectCandidate, target: string) => setAsk({
     key: `pc:${c.id}`, yes: t("确认晋升为{0}", t(PROJ_TARGET_LABEL[target] || target)), tone: "primary",
-    text: t("把这条候选晋升为「{0}」？内容会追加进 {1}/{2}.md，候选随即删除——这一步不可撤销（想反悔就去笔记里删那一行）。", t(PROJ_TARGET_LABEL[target] || target), slug, target),
+    text: t("把这条候选晋升为「{0}」？内容会写入 {1}，候选随即删除——这一步不可撤销（想反悔就去笔记里删那一行）。", t(PROJ_TARGET_LABEL[target] || target), projectTargetDest(slug, target)),
     run: () => api.promoteProjCand(role.id, c.id, target), okMsg: "已晋升",
   });
+  const refreshStatus = async (force = false) => {
+    setStatusBusy(true);
+    const r = await api.refreshProjStatus(role.id, force);
+    setStatusBusy(false);
+    toast(r.ok ? (r.msg || t("已刷新自动现状")) : t("刷新失败：{0}", r.msg || ""), r.ok ? "info" : "bad");
+    if (r.ok) void reload();
+  };
+  const toggleStatusPaused = async (paused: boolean) => {
+    setStatusBusy(true);
+    const r = await api.toggleProjStatus(role.id, paused);
+    setStatusBusy(false);
+    toast(r.ok ? (r.msg || t(paused ? "已暂停自动现状" : "已开启自动现状")) : t("操作失败：{0}", r.msg || ""), r.ok ? "info" : "bad");
+    if (r.ok) void reload();
+  };
   const dismissProj = (c: ProjectCandidate) => setAsk({
     key: `pc:${c.id}`, yes: "确认丢弃", text: t("丢弃这条项目候选？候选文件会被删除，无法恢复（项目正式记忆不受影响）。"),
     run: () => api.dismissProjCand(role.id, c.id), okMsg: "已丢弃",
@@ -206,6 +246,35 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
                 : <span class="nx-dim">{t(role.origin === "auto" ? "还没登记——往它的项目派一次任务就会记上" : role.origin === "domain" ? "领域角色不绑目录：派任务时用默认目录" : "手建的角色不自动登记目录：派任务时选")}</span>}</dd></div>
               <div class="nx-rl-kv-item nx-rl-kv-wide"><dt>{t("运行时")}</dt><dd class="mono">{roleEngineIsDefault(role) ? <span class="nx-dim">{t("默认引擎（没配引擎 / 型号 / 档位）")}</span> : roleEngineText(role)}
                 <div class="nx-dim">{t("改的是 role.json 的 engine / model / effort，只影响之后新建的会话")}</div></dd></div>
+              <div class="nx-rl-kv-item nx-rl-kv-wide"><dt>{t("飞书机器人")}</dt><dd>
+                <div class="nx-lb-row">
+                  {roleBot ? (
+                    <>
+                      <span>
+                        <span class="nx-lb-dot" data-on={roleBot.enabled && larkSnap?.enabled ? "true" : undefined} aria-hidden="true" />
+                        <strong>{roleBot.label || roleBot.profile}</strong>
+                        {roleBot.appId && <span class="nx-dim mono"> · {roleBot.appId}</span>}
+                        <span class="nx-dim"> · {roleBot.enabled ? t("已启用") : t("已停用")}</span>
+                      </span>
+                      <button type="button" class="nx-btn sm" data-act="role-profile-lark-manage" onClick={() => setLarkBindOpen(true)}>{t("管理")}</button>
+                      {!larkSnap?.staging && (
+                        <button type="button" class="nx-btn sm ghost" disabled={testingBot} onClick={async () => {
+                          setTestingBot(true);
+                          try {
+                            const r = await postResult<{ msg?: string }>("/api/lark/bots/test", { id: roleBot.id });
+                            toast(r.ok ? (r.msg || t("测试卡已发到飞书，请点击卡片上的按钮验证回调")) : (r.msg || t("发送测试卡失败")), r.ok ? "info" : "bad");
+                          } finally { setTestingBot(false); }
+                        }}>{testingBot ? t("发送中…") : t("发测试卡")}</button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span class="nx-dim">{t("未绑定（绑定后可在飞书直接私聊该角色并接收该角色任务的审批/放行卡）")}</span>
+                      {!archived && <button type="button" class="nx-btn sm" data-act="role-profile-lark-bind" onClick={() => setLarkBindOpen(true)}>{t("绑定飞书机器人")}</button>}
+                    </>
+                  )}
+                </div>
+              </dd></div>
             </dl>
 
             <div class="nx-rl-card-sub">
@@ -222,6 +291,60 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
             </div>
           </div>
 
+          {expert && role.primaryProject && projStatus && (
+            <section class="nx-rl-block" id="nx-rl-status" aria-label={t("自动项目现状")}>
+              <div class="nx-rl-sec-h">
+                <div class="nx-rl-sec-title">
+                  <span class="nx-rl-sec-bar" data-tone={projStatus.externallyEdited ? "warn" : undefined} aria-hidden="true" />
+                  <h2>{t("自动项目现状")}</h2>
+                  <span class="nx-tag mono">status.md</span>
+                  {projStatus.externallyEdited && <span class="nx-tag" data-tone="warn">{t("外部已修改 · 已暂停覆写")}</span>}
+                  {!projStatus.externallyEdited && projStatus.paused && <span class="nx-tag">{t("已暂停")}</span>}
+                  {!projStatus.externallyEdited && !projStatus.paused && !projStatus.globalEnabled && <span class="nx-tag">{t("全局已关闭")}</span>}
+                  {!projStatus.externallyEdited && projStatus.exists && projStatus.freshness === "fresh" && projStatus.asOf && (
+                    <span class="nx-tag" data-tone="ok">{t("截至 {0}", projStatus.asOf)}</span>
+                  )}
+                  {!projStatus.externallyEdited && projStatus.exists && projStatus.freshness === "stale" && (
+                    <span class="nx-tag">{t("截至 {0} · 可能过时", projStatus.asOf)}</span>
+                  )}
+                  {!projStatus.externallyEdited && projStatus.exists && projStatus.freshness === "expired" && (
+                    <span class="nx-tag">{t("截至 {0} · 超 {1} 天未注入", projStatus.asOf, projStatus.expireDays || 30)}</span>
+                  )}
+                </div>
+                <div class="nx-rl-status-acts">
+                  <button type="button" class="nx-btn sm" disabled={statusBusy || busy} onClick={() => void refreshStatus(false)}>{statusBusy ? t("刷新中…") : t("立即刷新")}</button>
+                  <button type="button" class="nx-btn sm ghost" disabled={statusBusy || busy} onClick={() => void toggleStatusPaused(!projStatus.paused)}>
+                    {t(projStatus.paused ? "开启自动现状" : "暂停自动现状")}
+                  </button>
+                  {projStatus.exists && <button type="button" class="nx-btn sm ghost" onClick={() => openNote(projectDocPath(role, "status.md"))}>{t("查看 status.md")}</button>}
+                  <button type="button" class="nx-btn sm ghost" onClick={() => openNote(projectDocPath(role, "README.md"))}>{t("编辑 README.md")}</button>
+                </div>
+              </div>
+              <div class="nx-rl-panel-card nx-rl-block-body">
+                <div class="nx-dim">{t("由系统基于主干已合入提交与近期收割记录自动维护（只读，不改动人工 README.md）；长期定位、架构与已知陷阱请在 README.md 维护。")}</div>
+                {projStatus.externallyEdited && (
+                  <div class="nx-rl-cand-conflict">
+                    <strong>{t("检测到外部手工改动：")}</strong>
+                    {t("已自动暂停覆写 status.md，避免盖掉你在 Obsidian 中的编辑。")}
+                    <div class="nx-pane-acts">
+                      <button type="button" class="nx-btn sm" disabled={statusBusy || busy} onClick={() => setAsk({
+                        key: "status-force",
+                        yes: "确认恢复自动生成",
+                        text: t("用系统自动生成的最新版本覆盖 {0}/status.md？你在外部手工修改的内容会被替换。", slug),
+                        run: () => api.refreshProjStatus(role.id, true),
+                        okMsg: "已恢复自动生成",
+                      })}>{t("恢复自动生成")}</button>
+                    </div>
+                  </div>
+                )}
+                {confirmFor("status-force")}
+                {projStatus.exists && projStatus.preview
+                  ? <pre class="nx-rl-status-preview">{projStatus.preview}</pre>
+                  : <div class="nx-dim">{t("暂未生成 status.md（近 {0} 天有主干提交或收割记录时会自动生成，也可点右上角「立即刷新」）。", projStatus.expireDays || 30)}</div>}
+              </div>
+            </section>
+          )}
+
           {expert && (
             <section class="nx-rl-block" id="nx-rl-pcands" aria-label={t("项目候选记忆")}>
               <div class="nx-rl-sec-h">
@@ -230,10 +353,10 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
                   <h2>{t("项目候选记忆")}</h2>
                   {pcs.length > 0 && <span class="nx-rl-sec-cnt mono" data-tone="warn">{pcs.length}</span>}
                 </div>
-                <span class="nx-rl-sec-hint">{t("晋升进 {0}/README·decisions·operations", slug)}</span>
+                <span class="nx-rl-sec-hint">{t("晋升进 {0}/decisions.md · operations.md · README.md（## 已知陷阱）", slug)}</span>
               </div>
               <div class="nx-rl-panel-card nx-rl-block-body">
-                <div class="nx-dim">{t("你自己开发记录里的决策会自动记入 decisions.md（见下方「最近自动记入」）；这里只剩别人消息里的、对话里存的、或证据对不上原文的，需要你看一眼。")}</div>
+                <div class="nx-dim">{t("你自己开发记录里经原文证据核验且无冲突的决策会自动记入 decisions.md（见下方「最近自动记入」）；这里保留外部协作、对话提议、证据不严密或与已有决策冲突的候选，等你拍板。")}</div>
                 {d.data?.projectCandidatesMsg && <div class="nx-alert" data-kind="warning">{d.data.projectCandidatesMsg}</div>}
                 {pcs.length > 0 && (
                   <div class="nx-rl-pcbar">
@@ -244,20 +367,49 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
                     </select>
                     <label class="nx-check-l"><input type="checkbox" checked={pcView.length > 0 && selIds.length === pcView.length} onChange={(e) => setSel(new Set((e.target as HTMLInputElement).checked ? pcView.map((c) => c.id) : []))} /> {t("全选当前 {0} 条", pcView.length)}</label>
                     <div class="nx-rl-pcbar-acts">
-                      <button type="button" class="nx-btn sm" disabled={!selIds.length || busy} onClick={() => setAsk({ key: "batch", tone: "primary", yes: "确认记入",
-                        text: t("把选中的 {0} 条记入 {1}/decisions.md？与已有决策重复的会直接清掉，不重复写。", selIds.length, slug), run: () => api.acceptProjBatch(role.id, selIds), okMsg: "已记入", after: () => setSel(new Set()) })}>{t("记入决策")}{selIds.length ? `（${selIds.length}）` : ""}</button>
+                      <button type="button" class="nx-btn sm" disabled={!selIds.length || busy} onClick={() => setAsk({
+                        key: "batch", tone: "primary", yes: "确认记入",
+                        text: t("把选中的 {0} 条记入 {1}/decisions.md？完全一致的重复项会清理，疑似与已有决策冲突的会保留在待审列表供你逐条核对。", selIds.length, slug),
+                        run: () => api.acceptProjBatch(role.id, selIds),
+                        okMsg: "已记入",
+                        after: (r) => {
+                          const keep = new Set((r.conflicted || []).map((x) => x.id));
+                          setSel(keep);
+                          const acc = r.accepted ?? 0, dup = r.duplicates ?? 0, conf = r.conflicted?.length ?? 0, miss = r.missing?.length ?? 0;
+                          if (conf > 0 || !r.ok || miss > 0) {
+                            setBatchNote({
+                              warn: true,
+                              text: t("批量结果：记入 {0} 条，清理重复 {1} 条，保留冲突 {2} 条{3}", acc, dup, conf, miss ? t("，未找到 {0} 条", miss) : ""),
+                            });
+                          } else {
+                            setBatchNote(null);
+                          }
+                        },
+                      })}>{t("记入决策")}{selIds.length ? `（${selIds.length}）` : ""}</button>
                       <button type="button" class="nx-btn sm danger" disabled={!selIds.length || busy} onClick={() => setAsk({ key: "batch", yes: "确认丢弃",
-                        text: t("丢弃选中的 {0} 条项目候选？候选文件会被删除，无法恢复（项目正式记忆不受影响）。", selIds.length), run: () => api.dismissProjBatch(role.id, selIds), okMsg: "已丢弃", after: () => setSel(new Set()) })}>{t("丢弃所选")}{selIds.length ? `（${selIds.length}）` : ""}</button>
+                        text: t("丢弃选中的 {0} 条项目候选？候选文件会被删除，无法恢复（项目正式记忆不受影响）。", selIds.length), run: () => api.dismissProjBatch(role.id, selIds), okMsg: "已丢弃", after: () => { setSel(new Set()); setBatchNote(null); } })}>{t("丢弃所选")}{selIds.length ? `（${selIds.length}）` : ""}</button>
                     </div>
                   </div>
                 )}
+                {batchNote && <div class={batchNote.warn ? "nx-rl-cand-conflict" : "nx-dim"} role="status">{batchNote.text}</div>}
                 {confirmFor("batch")}
                 {pcView.length ? (
                   <ul class="nx-rl-cands">{pcView.map((c) => (
                     <li key={c.id} class="nx-rl-cand" data-cand={c.id}>
                       <label class="nx-rl-cand-t"><input type="checkbox" checked={sel.has(c.id)} aria-label={t("选中这条")} onChange={(e) => toggleSel(c.id, (e.target as HTMLInputElement).checked)} /><span>{c.text}</span></label>
+                      {c.conflictsWith && (
+                        <div class="nx-rl-cand-conflict" role="note" data-kind={c.conflictKind || "conflict"}>
+                          <strong>{t(c.conflictKind === "exact" ? "已有相同决策" : "疑似与已有决策冲突")}</strong>
+                          {c.conflictReason ? `（${c.conflictReason}）` : ""}：{c.conflictsWith}
+                        </div>
+                      )}
                       {c.evidence && <details class="nx-rl-ev"><summary>{t("原文证据")}</summary><div>{c.evidence}</div></details>}
-                      <div><Source c={c} />{c.sourceDate && <span class="nx-dim"> · {t("来源日期 {0}", c.sourceDate)}</span>}</div>
+                      <div class="nx-rl-cand-meta">
+                        {c.kind && <span class="nx-tag">{t(CAND_KIND_LABEL[c.kind] || c.kind)}</span>}
+                        {c.sourceType && <span class="nx-tag">{t(CAND_SOURCE_TYPE_LABEL[c.sourceType] || c.sourceType)}</span>}
+                        <Source c={c} />
+                        {c.sourceDate && <span class="nx-dim">· {t("来源日期 {0}", c.sourceDate)}</span>}
+                      </div>
                       <div class="nx-pane-acts">
                         {projectTargets.value.map((tg) => <button key={tg} type="button" class="nx-btn sm" data-act="promote" data-target={tg} disabled={busy} onClick={() => promoteProj(c, tg)}>{t("晋升为{0}", t(PROJ_TARGET_LABEL[tg] || tg))}</button>)}
                         <button type="button" class="nx-btn sm danger" data-act="dismiss" disabled={busy} onClick={() => dismissProj(c)}>{t("丢弃")}</button>
@@ -381,6 +533,14 @@ export function RolePage({ id, onTimeline }: { id: string; onTimeline?: () => vo
           )}
         </div>
       </div>
+      {larkBindOpen && (
+        <LazyLarkBotModal
+          target={{ kind: "role", roleId: role.id }}
+          targetName={role.name || role.id}
+          editing={roleBot}
+          onClose={() => setLarkBindOpen(false)}
+        />
+      )}
     </section>
   );
 }

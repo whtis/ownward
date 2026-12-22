@@ -1,6 +1,7 @@
 // Shift 核心调度服务（V4 Phase 4，clawd 风格单 Timer 钳位 + 休眠唤醒单次补跑 + 指数退避 + 会话轮转）：
 import { existsSync, watch, type FSWatcher } from "fs";
 import { basename, dirname } from "path";
+import { RunnerJournalBusyError, RUNNER_JOURNAL_LOCK_STALE_MS } from "../runner/durable-journal.ts";
 import { judgeCommand, realCommandDeps } from "../command-report.ts";
 import { dispatchTask, loadTasks, updateTask, type WorkTask } from "../dispatch.ts";
 import { notify } from "../notify.ts";
@@ -9,14 +10,13 @@ import { getRole } from "../roles.ts";
 import { findFreshDraftForShift, type ReportDraftDetail } from "../report-drafts.ts";
 import { cfg, DATA, expandHome, log, workbenchUrl } from "../util.ts";
 import {
-  applyFailureBackoff,
   CATCH_UP_WINDOW_MS,
   computeNextRunAtMs,
-  MAX_CONSECUTIVE_ERRORS,
   MAX_TIMER_DELAY_MS,
   validateSchedule,
 } from "./schedule.ts";
-import { loadShifts, MAX_RECENT_RUNS, newShiftId, saveShifts, shiftsFile } from "./store.ts";
+import { attachRunTask, beginRun, currentRun, finishRun, isRunning, trackRunEdits } from "./run-state.ts";
+import { loadShifts, newShiftId, mutateShifts, shiftsFile } from "./store.ts";
 import type {
   ShiftCreateInput,
   ShiftDelivery,
@@ -150,10 +150,13 @@ function defaultDeps(root = DATA, runsRoot?: string): Required<Omit<ShiftService
         ...(job.model ? { model: job.model } : {}),
         ...(job.effort ? { effort: job.effort } : {}),
         shiftJobId: job.id,
+        shiftRunId: job.state.runningMutationId ?? undefined,
         modelInput: true,
         ordinary: true,
       });
-      updateTask(task.id, { title: `[定时] ${job.name}`.slice(0, 60), shiftJobId: job.id });
+      // 任务已受理，标题更新失败不能让调度器误判派发失败并另开一轮。
+      try { updateTask(task.id, { title: `[定时] ${job.name}`.slice(0, 60) }); }
+      catch (e) { log(`shift [${job.id}] 更新任务标题失败：${e}`); }
       return { taskId: task.id, mutationId: `dispatch:${task.id}` };
     },
     sendPersistent: async (taskId, job, wrappedPrompt, providedMutationId) => {
@@ -217,6 +220,12 @@ function defaultDeps(root = DATA, runsRoot?: string): Required<Omit<ShiftService
   };
 }
 
+const dispatching = new Set<string>();
+function processAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (e: any) { return e?.code !== "ESRCH"; }
+}
+
 export class ShiftService {
   private readonly deps: Required<Omit<ShiftServiceDeps, "runsRoot" | "onSettled">> & { runsRoot?: string; onSettled?: (taskId: string) => void };
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -224,7 +233,6 @@ export class ShiftService {
   private watchDebounce: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private tickPromise: Promise<number> | null = null;
-  private readonly activeMutations = new Map<string, string>();
   private settledListener: ((taskId: string) => void) | null = null;
 
   constructor(deps: ShiftServiceDeps = {}) {
@@ -265,15 +273,11 @@ export class ShiftService {
     const deleteAfterRun = input.deleteAfterRun ?? (schedule.kind === "at");
     const nowMs = this.deps.now();
     const nowIso = new Date(nowMs).toISOString();
-    const jobs = this.list();
     const customId = optStr(input.id);
     if (customId && !SHIFT_ID_RE.test(customId)) {
       throw new Error("Shift ID 格式不合法（需 3–40 位字母数字、下划线或连字符）");
     }
     const id = customId ?? newShiftId();
-    if (jobs.some((j) => j.id === id)) {
-      throw new Error(`Shift「${id}」已存在`);
-    }
 
     const job: ShiftJob = {
       id,
@@ -298,14 +302,21 @@ export class ShiftService {
       updatedAt: nowIso,
     };
 
-    jobs.push(job);
-    saveShifts(jobs, this.deps.root);
+    mutateShifts(this.dataRoot, (jobs) => {
+      if (jobs.some((j) => j.id === id)) throw new Error(`Shift「${id}」已存在`);
+      return jobs.push(job);
+    });
     if (this.started) this.armTimer();
     return job;
   }
 
   update(id: string, patch: ShiftUpdateInput): ShiftJob {
-    const jobs = this.list();
+    const updated = mutateShifts(this.dataRoot, (jobs) => this.applyUpdate(jobs, id, patch));
+    if (this.started) this.armTimer();
+    return updated;
+  }
+
+  private applyUpdate(jobs: ShiftJob[], id: string, patch: ShiftUpdateInput): ShiftJob {
     const idx = jobs.findIndex((j) => j.id === id);
     if (idx < 0) throw new Error(`找不到 Shift「${id}」`);
     const cur = jobs[idx]!;
@@ -318,7 +329,7 @@ export class ShiftService {
     if (!nextName) throw new Error("Shift 名称不能为空");
     if (!nextPrompt) throw new Error("Shift prompt 不能为空");
 
-    const scheduleChanged = patch.schedule !== undefined || patch.enabled !== undefined;
+    const scheduleChanged = nextEnabled !== cur.enabled || JSON.stringify(nextSchedule) !== JSON.stringify(cur.schedule);
     const nextRunAtMs = !nextEnabled
       ? null
       : (scheduleChanged ? computeNextRunAtMs(nextSchedule, nowMs) : cur.state.nextRunAtMs);
@@ -329,7 +340,9 @@ export class ShiftService {
       prompt: nextPrompt,
       enabled: nextEnabled,
       schedule: nextSchedule,
-      ...(patch.deleteAfterRun !== undefined ? { deleteAfterRun: patch.deleteAfterRun } : {}),
+      // 从一次性改成周期任务时，不能沿用创建时默认的“完成即删”。
+      ...(patch.deleteAfterRun !== undefined ? { deleteAfterRun: patch.deleteAfterRun }
+        : cur.schedule.kind === "at" && nextSchedule.kind !== "at" ? { deleteAfterRun: false } : {}),
       ...(patch.sessionTarget ? { sessionTarget: patch.sessionTarget } : {}),
       ...(patch.delivery ? { delivery: patch.delivery } : {}),
       updatedAt: new Date(nowMs).toISOString(),
@@ -345,30 +358,50 @@ export class ShiftService {
     if (patch.model !== undefined) { if (optStr(patch.model)) updated.model = optStr(patch.model); else delete updated.model; }
     if (patch.effort !== undefined) { if (optStr(patch.effort)) updated.effort = optStr(patch.effort); else delete updated.effort; }
 
+    trackRunEdits(cur, updated, scheduleChanged);
     jobs[idx] = updated;
-    saveShifts(jobs, this.deps.root);
-    if (this.started) this.armTimer();
     return updated;
   }
 
   remove(id: string): boolean {
-    const jobs = this.list();
-    const next = jobs.filter((j) => j.id !== id);
-    if (next.length === jobs.length) return false;
-    this.activeMutations.delete(id);
-    saveShifts(next, this.deps.root);
-    if (this.started) this.armTimer();
-    return true;
+    const removed = mutateShifts(this.dataRoot, (jobs) => {
+      const index = jobs.findIndex((j) => j.id === id);
+      if (index < 0) return;
+      jobs.splice(index, 1);
+      return true;
+    });
+    if (removed && this.started) this.armTimer();
+    return !!removed;
   }
 
   start(): void {
     if (this.started) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    try {
+      mutateShifts(this.dataRoot, (jobs) => this.restoreSchedule(jobs));
+    } catch (e) {
+      if (!(e instanceof RunnerJournalBusyError)) throw e;
+      // 崩溃重启时旧锁还可能在回收宽限期内，不能因此放弃本次启动的全部排班。
+      log("shift: 启动时写锁忙，稍后重试");
+      this.timer = setTimeout(() => {
+        try { this.start(); } catch (error) { log(`shift start error: ${error}`); }
+      }, RUNNER_JOURNAL_LOCK_STALE_MS);
+      this.timer.unref?.();
+      return;
+    }
     this.started = true;
+    this.startFileWatch();
+    this.armTimer();
+    void this.tick();
+  }
+
+  private restoreSchedule(jobs: ShiftJob[]): true | undefined {
     // 启动恢复：对齐漏跑窗口（最多单次补跑 1 次，绝不风暴重放 N 次）
     const nowMs = this.deps.now();
-    const jobs = this.list();
     let dirty = false;
     for (const job of jobs) {
+      if (isRunning(job)) continue;
       if (!job.enabled) {
         if (job.state.nextRunAtMs !== null) { job.state.nextRunAtMs = null; dirty = true; }
         continue;
@@ -387,10 +420,7 @@ export class ShiftService {
         dirty = true;
       }
     }
-    if (dirty) saveShifts(jobs, this.deps.root);
-    this.startFileWatch();
-    this.armTimer();
-    void this.tick();
+    return dirty || undefined;
   }
 
   private startFileWatch(): void {
@@ -454,10 +484,10 @@ export class ShiftService {
       return;
     }
     const nowMs = this.deps.now();
-    const hasRunning = jobs.some((j) => !!j.state.runningTaskId);
+    const hasRunning = jobs.some(isRunning);
     let earliest: number | null = hasRunning ? nowMs + 5_000 : null;
     for (const j of jobs) {
-      if (!j.enabled || j.state.runningTaskId || j.state.nextRunAtMs === null) continue;
+      if (!j.enabled || isRunning(j) || j.state.nextRunAtMs === null) continue;
       if (earliest === null || j.state.nextRunAtMs < earliest) earliest = j.state.nextRunAtMs;
     }
     if (earliest === null) return;
@@ -467,13 +497,13 @@ export class ShiftService {
   }
 
   async runNow(id: string, opts: { manual?: boolean } = {}): Promise<ShiftJob> {
-    const jobs = this.list();
-    const job = jobs.find((j) => j.id === id);
-    if (!job) throw new Error(`找不到 Shift「${id}」`);
-    if (job.state.runningTaskId) throw new Error(`Shift「${job.name}」正在执行中（task=${job.state.runningTaskId}）`);
-    await this.fireJob(job, jobs, opts.manual ?? true);
-    if (this.started) this.armTimer();
-    return this.get(id) ?? job;
+    try {
+      const job = await this.fireJob(id, opts.manual ?? true);
+      if (!job) throw new Error(`找不到可执行的 Shift「${id}」`);
+      return job;
+    } finally {
+      if (this.started) this.armTimer();
+    }
   }
 
   async tick(): Promise<number> {
@@ -483,13 +513,10 @@ export class ShiftService {
       try {
         await this.reconcileRunning();
         const nowMs = this.deps.now();
-        const jobs = this.list();
-        for (const job of [...jobs]) {
-          if (!job.enabled || job.state.runningTaskId || job.state.nextRunAtMs === null) continue;
-          if (job.state.nextRunAtMs <= nowMs) {
-            await this.fireJob(job, jobs, false);
-            fired++;
-          }
+        for (const job of this.list()) {
+          if (!job.enabled || isRunning(job) || job.state.nextRunAtMs === null || job.state.nextRunAtMs > nowMs) continue;
+          // 上一项派发时，后面的排班可能已经停用、删掉或被手动触发。
+          if (await this.fireJob(job.id, false, job.state.nextRunAtMs)) fired++;
         }
       } catch (e) {
         log(`shift tick error: ${e instanceof Error ? e.message : String(e)}`);
@@ -502,161 +529,151 @@ export class ShiftService {
     return this.tickPromise;
   }
 
-  private async fireJob(job: ShiftJob, allJobs: ShiftJob[], manual: boolean): Promise<void> {
+  private async fireJob(id: string, manual: boolean, dueAt?: number): Promise<ShiftJob | undefined> {
     const nowMs = this.deps.now();
-    const scheduledIso = (!manual && job.state.nextRunAtMs) ? new Date(job.state.nextRunAtMs).toISOString() : new Date(nowMs).toISOString();
-    const nextAfterMs = manual ? job.state.nextRunAtMs : computeNextRunAtMs(job.schedule, nowMs);
-    const wrapped = wrapShiftPrompt(job, {
-      manual,
-      scheduledFor: scheduledIso,
-      nextScheduledFor: nextAfterMs ? new Date(nextAfterMs).toISOString() : null,
+    const mutationId = `shift:${id}:${crypto.randomUUID()}`;
+    const job = mutateShifts(this.dataRoot, (jobs) => {
+      const j = jobs.find((x) => x.id === id);
+      if (dueAt !== undefined && (!j || !j.enabled || isRunning(j) || j.state.nextRunAtMs !== dueAt)) return;
+      if (!j) throw new Error(`找不到 Shift「${id}」`);
+      if (isRunning(j)) throw new Error(`Shift「${j.name}」正在执行中`);
+      const prior = j.sessionTarget === "persistent" && j.state.persistentTaskId;
+      const reuse = prior && this.deps.tasks().some((t) => t.id === prior)
+        && this.deps.contextTokensOf(prior) <= PERSISTENT_ROTATE_TOKENS ? prior : null;
+      beginRun(j, nowMs, manual, mutationId, reuse);
+      return j;
     });
-    const stableOccurrence = `${nowMs}-${crypto.randomUUID().slice(0, 6)}`;
-    const preMutationId = `shift:${job.id}:${stableOccurrence}`;
-
-    let handle: ShiftExecutionHandle;
+    if (!job) return;
+    const entry = job.recentRuns.at(-1)!;
+    const wrapped = wrapShiftPrompt(job, {
+      manual, scheduledFor: entry.scheduledFor,
+      nextScheduledFor: job.state.nextRunAtMs === null ? null : new Date(job.state.nextRunAtMs).toISOString(),
+    });
+    const reuse = job.state.runningTaskId;
+    dispatching.add(mutationId);
     try {
-      const existingPersistent = job.sessionTarget === "persistent" ? job.state.persistentTaskId : null;
-      const canReuse = existingPersistent
-        && this.deps.tasks().some((t) => t.id === existingPersistent)
-        && this.deps.contextTokensOf(existingPersistent) <= PERSISTENT_ROTATE_TOKENS;
-
-      if (canReuse && existingPersistent) {
-        // 派发前先持久化稳定 mutationId / scheduledFor，重启对账不退回 dispatch:<taskId>
-        job.state.runningAtMs = nowMs;
-        job.state.runningTaskId = existingPersistent;
-        job.state.runningMutationId = preMutationId;
-        job.state.runningScheduledFor = scheduledIso;
-        job.state.nextRunAtMs = nextAfterMs;
-        saveShifts(allJobs, this.deps.root);
-        handle = await this.deps.sendPersistent(existingPersistent, job, wrapped, preMutationId);
-      } else {
-        handle = await this.deps.launchIsolated(job, wrapped);
-        if (job.sessionTarget === "persistent") {
-          job.state.persistentTaskId = handle.taskId;
+      let handle: ShiftExecutionHandle;
+      try {
+        handle = reuse
+          ? await this.deps.sendPersistent(reuse, job, wrapped, mutationId)
+          : await this.deps.launchIsolated(job, wrapped);
+      } catch (e) {
+        // IPC 回执丢失不代表 Runner 未接受。保留身份，让普通对账按命令事实收敛。
+        if ((e as { outcomeUnknown?: boolean })?.outcomeUnknown) {
+          const recovered = this.dispatchHandle(job);
+          if (recovered) {
+            const running = this.recordHandle(job, recovered);
+            log(`shift [${id}] 未确认回执，按任务 ${recovered.taskId} 对账`);
+            if (manual) throw e;
+            return running ?? job;
+          }
         }
+        const error = e instanceof Error ? e.message : String(e);
+        await this.settleJob(job, { ...entry, endedAt: new Date(this.deps.now()).toISOString(), status: "error", error });
+        if (manual) throw e;
+        return job;
       }
-    } catch (e) {
-      const errMsg = e instanceof Error ? e.message : String(e);
-      await this.settleJob(job, allJobs, {
-        runAt: new Date(nowMs).toISOString(),
-        scheduledFor: scheduledIso,
-        endedAt: new Date(nowMs).toISOString(),
-        ...(manual ? { manual: true } : {}),
-        status: "error",
-        error: errMsg,
-      });
-      return;
+
+      const result = handle.immediateResult;
+      if (!result) {
+        const running = this.recordHandle(job, handle);
+        if (running) return running;
+      } else {
+        const settled = await this.settleJob(job, {
+          ...entry, taskId: handle.taskId, endedAt: new Date(this.deps.now()).toISOString(),
+          status: result.ok ? "ok" : "error",
+          ...(result.summary ? { summary: result.summary } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        });
+        if (settled) return settled;
+      }
+      // 执行期间规则已删除或同 ID 重建，绝不把上一代结果写给新规则。
+      log(`shift [${id}] 已变更，忽略旧派发回执 task=${handle.taskId}`);
+      if (manual) throw new Error(`排班已变更，原任务 ${handle.taskId} 已派发`);
+      return job;
+    } finally {
+      dispatching.delete(mutationId);
     }
+  }
 
-    const runEntry: ShiftRunLog = {
-      runAt: new Date(nowMs).toISOString(),
-      scheduledFor: scheduledIso,
-      ...(manual ? { manual: true } : {}),
-      taskId: handle.taskId,
-      status: "running",
-    };
+  private dispatchHandle(job: ShiftJob): ShiftExecutionHandle | undefined {
+    const { runningTaskId, runningMutationId } = job.state;
+    if (!runningMutationId) return;
+    if (runningTaskId) return { taskId: runningTaskId, mutationId: runningMutationId };
+    const task = this.deps.tasks().find((t) => t.shiftJobId === job.id && t.shiftRunId === runningMutationId);
+    if (task) return { taskId: task.id, mutationId: `dispatch:${task.id}` };
+  }
 
-    if (handle.immediateResult) {
-      await this.settleJob(job, allJobs, {
-        ...runEntry,
-        endedAt: new Date(this.deps.now()).toISOString(),
-        status: handle.immediateResult.ok ? "ok" : "error",
-        ...(handle.immediateResult.summary ? { summary: handle.immediateResult.summary } : {}),
-        ...(handle.immediateResult.error ? { error: handle.immediateResult.error } : {}),
-      });
-      return;
-    }
-
-    job.state.runningAtMs = nowMs;
-    job.state.runningTaskId = handle.taskId;
-    job.state.runningMutationId = handle.mutationId;
-    job.state.runningScheduledFor = scheduledIso;
-    // 先把自然下一次触发推进到 > nowMs，防止休眠补跑或长耗时期间重复连发！
-    job.state.nextRunAtMs = nextAfterMs;
-    job.recentRuns = [...job.recentRuns, runEntry].slice(-MAX_RECENT_RUNS);
-    this.activeMutations.set(job.id, handle.mutationId);
-    saveShifts(allJobs, this.deps.root);
+  private recordHandle(expected: ShiftJob, handle: ShiftExecutionHandle): ShiftJob | undefined {
+    return mutateShifts(this.dataRoot, (jobs) => {
+      const job = currentRun(jobs, expected);
+      if (!job) return;
+      attachRunTask(job, handle.taskId, handle.mutationId);
+      return job;
+    });
   }
 
   async reconcileRunning(): Promise<number> {
-    const jobs = this.list();
     let settledCount = 0;
     const nowMs = this.deps.now();
-    for (const job of [...jobs]) {
+    for (let job of this.list()) {
+      if (!isRunning(job)) continue;
+      const owner = job.state.dispatchingPid;
+      if (owner || !job.state.runningTaskId) {
+        if (owner && (owner === process.pid ? dispatching.has(job.state.runningMutationId!) : processAlive(owner))) continue;
+        const handle = this.dispatchHandle(job);
+        if (!handle) {
+          const start = new Date(job.state.runningAtMs ?? nowMs).toISOString();
+          const entry = job.recentRuns.findLast((r) => r.status === "running");
+          if (await this.settleJob(job, { runAt: start, scheduledFor: job.state.runningScheduledFor ?? start,
+            ...(entry?.manual ? { manual: true } : {}), endedAt: new Date(nowMs).toISOString(),
+            status: "error", error: "派发进程已退出，未找到对应任务" })) settledCount++;
+          continue;
+        }
+        const restored = this.recordHandle(job, handle);
+        if (!restored) continue;
+        job = restored;
+      }
       const taskId = job.state.runningTaskId;
       if (!taskId) continue;
-      const mutationId = job.state.runningMutationId || this.activeMutations.get(job.id) || `dispatch:${taskId}`;
-      const ageMs = Math.max(0, nowMs - (job.state.runningAtMs || nowMs));
-      const res = await this.deps.inspectOutcome(taskId, mutationId, ageMs);
-      if (!res.done) continue;
-      this.activeMutations.delete(job.id);
-      const lastRunning = [...job.recentRuns].reverse().find((r) => r.taskId === taskId && r.status === "running");
-      job.recentRuns = job.recentRuns.filter((r) => r !== lastRunning);
-      await this.settleJob(job, jobs, {
-        runAt: lastRunning?.runAt || new Date(job.state.runningAtMs || nowMs).toISOString(),
-        scheduledFor: job.state.runningScheduledFor || lastRunning?.scheduledFor || new Date(job.state.runningAtMs || nowMs).toISOString(),
+      const mutationId = job.state.runningMutationId || `dispatch:${taskId}`;
+      const start = new Date(job.state.runningAtMs ?? nowMs).toISOString();
+      const ageMs = Math.max(0, nowMs - (job.state.runningAtMs ?? nowMs));
+      const res = await this.deps.inspectOutcome(taskId, mutationId, ageMs).catch((error) => {
+        log(`shift inspect [${job.id}] 结果暂不可读，等待下轮：${error}`);
+        return null;
+      });
+      if (!res?.done) continue;
+      const running = job.recentRuns.findLast((r) => r.taskId === taskId && r.status === "running");
+      if (await this.settleJob(job, {
+        runAt: running?.runAt || start,
+        scheduledFor: job.state.runningScheduledFor || running?.scheduledFor || start,
         endedAt: new Date(nowMs).toISOString(),
-        ...(lastRunning?.manual ? { manual: true } : {}),
+        ...(running?.manual ? { manual: true } : {}),
         taskId,
         status: res.ok ? "ok" : "error",
         ...(res.summary ? { summary: res.summary } : {}),
         ...(res.error ? { error: res.error } : {}),
-      });
-      settledCount++;
+      })) settledCount++;
     }
     return settledCount;
   }
 
-  private async settleJob(job: ShiftJob, allJobs: ShiftJob[], finished: ShiftRunLog): Promise<void> {
-    const nowMs = this.deps.now();
-    job.state.runningAtMs = null;
-    job.state.runningTaskId = null;
-    job.state.runningMutationId = null;
-    job.state.runningScheduledFor = null;
-    job.state.lastRunAtMs = nowMs;
-    job.state.lastStatus = finished.status === "ok" ? "ok" : "error";
-
-    let autoPaused = false;
-    if (finished.status === "ok") {
-      job.state.consecutiveErrors = 0;
-      delete job.state.lastError;
-      if (!finished.manual) {
-        job.state.nextRunAtMs = job.enabled ? computeNextRunAtMs(job.schedule, nowMs) : null;
-        if (job.schedule.kind === "at" && job.state.nextRunAtMs === null) {
-          job.enabled = false;
-        }
-      }
-    } else {
-      job.state.consecutiveErrors = (job.state.consecutiveErrors || 0) + 1;
-      job.state.lastError = finished.error || "执行失败";
-      if (!finished.manual) {
-        if (job.state.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-          job.enabled = false;
-          job.state.nextRunAtMs = null;
-          autoPaused = true;
-        } else {
-          const natural = job.schedule.kind === "at" ? nowMs + 1_000 : computeNextRunAtMs(job.schedule, nowMs);
-          job.state.nextRunAtMs = job.enabled ? applyFailureBackoff(natural, job.state.consecutiveErrors, nowMs) : null;
-        }
-      }
-    }
-
-    job.recentRuns = [...job.recentRuns, finished].slice(-MAX_RECENT_RUNS);
-    job.updatedAt = new Date(nowMs).toISOString();
-
-    if (finished.status === "ok" && job.deleteAfterRun && !finished.manual) {
-      const idx = allJobs.findIndex((x) => x.id === job.id);
-      if (idx >= 0) allJobs.splice(idx, 1);
-    }
-    saveShifts(allJobs, this.deps.root);
+  private async settleJob(expected: ShiftJob, finished: ShiftRunLog): Promise<ShiftJob | undefined> {
+    const settled = mutateShifts(this.dataRoot, (jobs) => {
+      const job = currentRun(jobs, expected);
+      if (!job) return;
+      const config = job.state.runningConfig;
+      return { job, config, autoPaused: finishRun(job, jobs, finished, this.deps.now()) };
+    });
+    if (!settled) return;
     if (finished.taskId) {
       try { this.deps.onSettled?.(finished.taskId); } catch { /* 回调异常不阻塞投递 */ }
       try { this.settledListener?.(finished.taskId); } catch { /* 回调异常不阻塞投递 */ }
     }
-
-    // 三档结果投递（silent / announce / main），连续失败达阈值自动暂停必告警
-    await this.deliverOutcome(job, finished, autoPaused);
+    const { job, config } = settled;
+    await this.deliverOutcome(config ? { ...job, name: config.name, delivery: config.delivery } : job, finished, settled.autoPaused);
+    return settled.job;
   }
 
   private async deliverOutcome(job: ShiftJob, finished: ShiftRunLog, autoPaused = false): Promise<void> {

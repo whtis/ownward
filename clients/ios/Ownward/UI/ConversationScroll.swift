@@ -46,7 +46,15 @@ struct ConversationScroll<FollowKey: Equatable, Content: View>: View {
             // 按职责拆开默认锚点：首次打开落到底部，短内容顶对齐，上翻阅读时底部增长保持顶部锚定不顶跑当前视口
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .alignment)
-            .defaultScrollAnchor(.top, for: .sizeChanges)
+            // 键盘、底部输入栏和懒加载行改变可见高度时，保持原有的阅读方向。
+            .defaultScrollAnchor(scrollState.shouldAutoFollow ? .bottom : .top, for: .sizeChanges)
+            .task {
+                // 首次 LazyVStack 仍在估算行高。布局后对齐一次，线程定位或已开始上翻时不抢焦点。
+                await Task.yield()
+                if !Task.isCancelled, scrollState.shouldAutoFollow, focusId == nil {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
             .scrollDismissesKeyboard(.interactively)
             .onScrollPhaseChange { _, newPhase in
                 let active = newPhase == .interacting || newPhase == .decelerating

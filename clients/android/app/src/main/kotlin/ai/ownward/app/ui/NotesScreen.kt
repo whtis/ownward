@@ -707,6 +707,7 @@ private fun ShareDetailDialog(
     var titleDraft by remember(share.id) { mutableStateOf(share.title) }
     var editingTitle by remember(share.id) { mutableStateOf(false) }
     var showPasscode by remember(share.id) { mutableStateOf(false) }
+    var expiryDateDraft by remember(share.id) { mutableStateOf(defaultCustomExpiryDate(share)) }
     var busy by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var pendingRollback by remember { mutableStateOf<ShareRevisionItem?>(null) }
@@ -724,6 +725,7 @@ private fun ShareDetailDialog(
                 if (res.ok && res.share != null) {
                     item = res.share
                     titleDraft = res.share.title
+                    expiryDateDraft = defaultCustomExpiryDate(res.share)
                     onUpdated(res.share)
                     feedback = if (res.generatedPasscode == true) tr("已更新并生成新访问码", "Updated with new passcode") else tr("已更新", "Updated")
                     onDone()
@@ -740,6 +742,8 @@ private fun ShareDetailDialog(
     }
 
     val valInfo = shareValidityInfo(item)
+    val expDay = formatShareExpiryDate(item.expiresAt)
+    val hasDirectCode = item.visibility == "passcode" && !item.passcode.isNullOrEmpty()
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = {
@@ -769,24 +773,31 @@ private fun ShareDetailDialog(
                 if (item.summary.isNotBlank()) {
                     Text(item.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                val expText = if (expDay.isNotEmpty()) "${valInfo.text} ($expDay)" else valInfo.text
                 Text(
-                    "v${shareRevisionOf(item)} · ${formatShareBytes(shareStorageBytes(item))} · ${valInfo.text}",
+                    "v${shareRevisionOf(item)} · ${formatShareBytes(shareStorageBytes(item))} · $expText",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedButton(onClick = {
-                        val target = if (item.previewPath.isNotBlank()) client.absUrl(item.previewPath) else item.url
+                        val target = if (item.previewPath.isNotBlank()) client.absUrl(item.previewPath) else shareDirectUrl(item)
                         runCatching { uriHandler.openUri(target) }
                     }) { Text(tr("预览", "Preview"), style = MaterialTheme.typography.labelSmall) }
                     OutlinedButton(onClick = {
-                        clipboard.setText(AnnotatedString(item.url))
-                        feedback = tr("已复制链接", "Link copied")
-                    }) { Text(tr("复制链接", "Copy link"), style = MaterialTheme.typography.labelSmall) }
+                        clipboard.setText(AnnotatedString(shareDirectUrl(item)))
+                        feedback = if (hasDirectCode) tr("已复制带码直达链接", "Direct link copied") else tr("已复制链接", "Link copied")
+                    }) { Text(if (hasDirectCode) tr("复制直达链接", "Copy direct link") else tr("复制链接", "Copy link"), style = MaterialTheme.typography.labelSmall) }
                     OutlinedButton(onClick = {
                         clipboard.setText(AnnotatedString(formatShareCopyBundle(item)))
                         feedback = tr("已复制分享文案", "Share bundle copied")
                     }) { Text(tr("复制文案", "Copy bundle"), style = MaterialTheme.typography.labelSmall) }
+                    if (hasDirectCode) {
+                        OutlinedButton(onClick = {
+                            clipboard.setText(AnnotatedString(sharePlainUrl(item)))
+                            feedback = tr("已复制纯链接", "Plain link copied")
+                        }) { Text(tr("纯链", "Plain link"), style = MaterialTheme.typography.labelSmall) }
+                    }
                     item.source?.taskId?.takeIf { it.isNotBlank() }?.let { tid ->
                         OutlinedButton(onClick = { onOpenRoute(AppRoute.Item(tid, "chat")) }) {
                             Text(tr("原会话", "Source"), style = MaterialTheme.typography.labelSmall)
@@ -826,16 +837,51 @@ private fun ShareDetailDialog(
                                 clipboard.setText(AnnotatedString(code))
                                 feedback = tr("已复制访问码", "Passcode copied")
                             }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text(tr("复制", "Copy"), style = MaterialTheme.typography.labelSmall) }
+                        } else {
+                            Text(tr("仅存哈希（重置后可带码）", "Hash only (reset to embed)"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         TextButton(enabled = !busy, onClick = { patch(buildJsonObject { put("resetPasscode", true) }) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
                             Text(tr("重置", "Reset"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
                         }
                     }
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("extendDays", 7) }) }) { Text(tr("+7 天", "+7d"), style = MaterialTheme.typography.labelSmall) }
-                    OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("extendDays", 30) }) }) { Text(tr("+30 天", "+30d"), style = MaterialTheme.typography.labelSmall) }
-                    OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("permanent", true) }) }) { Text(tr("设为永久", "Permanent"), style = MaterialTheme.typography.labelSmall) }
+                Text(tr("有效期", "Validity"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(
+                        1 to tr("1 天", "1d"),
+                        7 to tr("7 天", "7d"),
+                        30 to tr("30 天", "30d"),
+                        90 to tr("90 天", "90d"),
+                    ).forEach { (days, label) ->
+                        OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("expiresDays", days) }) }) {
+                            Text(label, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    OutlinedButton(enabled = !busy && item.expiresAt != null, onClick = { patch(buildJsonObject { put("permanent", true) }) }) {
+                        Text(tr("永久", "Permanent"), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = expiryDateDraft,
+                        onValueChange = { expiryDateDraft = it },
+                        singleLine = true,
+                        enabled = !busy,
+                        placeholder = { Text("YYYY-MM-DD", style = MaterialTheme.typography.labelSmall) },
+                        label = { Text(tr("指定到期日期", "Custom expiry date"), style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        enabled = !busy && expiryDateDraft.trim().isNotEmpty(),
+                        onClick = {
+                            val err = validateShareCustomDate(expiryDateDraft)
+                            if (err != null) {
+                                feedback = err
+                            } else {
+                                patch(buildJsonObject { put("expiresAt", expiryDateDraft.trim()) })
+                            }
+                        },
+                    ) { Text(tr("保存", "Save"), style = MaterialTheme.typography.labelSmall) }
                 }
                 if (item.revisions.isNotEmpty()) {
                     HorizontalDivider()

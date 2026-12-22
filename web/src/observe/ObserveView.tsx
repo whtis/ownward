@@ -49,7 +49,7 @@ function Msg({ m, idx, all }: { m: M; idx: number; all: M[] }) {
     return <div class="nx-cc-tool mono" title={m.text}>{m.name ? <b>{m.name}</b> : null} {String(m.text || "").slice(0, 200)}</div>;
   }
   if (m.role === "system") return <div class="nx-alert" data-kind={m.name === "error" ? "error" : "warning"}>{m.text}</div>;
-  return <div class="nx-msg" data-role="assistant"><div class="nx-msg-who">agent <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><Md text={m.text} class="nx-doc" /><MsgImages urls={m.images} /></div>;
+  return <div class="nx-msg" data-role="assistant"><div class="nx-msg-who">agent <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><Md outputFiles text={m.text} class="nx-doc" /><MsgImages urls={m.images} /></div>;
 }
 
 export function ObserveView({ itemId }: { itemId: string }) {

@@ -5,7 +5,16 @@ import type { SidePaneFileTab, SidePaneShareTab, SidePaneState, SidePaneTab, Sid
 export const MAX_SIDE_TABS = 12;
 
 const SHARE_PATH_RE = /^\/share\/(code|link|private|auth)\/([A-Za-z0-9_-]{8,})(\/.*)?$/;
-const SENSITIVE_SHARE_PARAMS = new Set(["code", "passcode", "token", "password"]);
+const SENSITIVE_SHARE_PARAMS = new Set(["code", "pwd", "passcode", "token", "password"]);
+
+function stripSensitiveShareHash(rawHash: string): string {
+  if (!rawHash || !rawHash.startsWith("#")) return "";
+  const kept = rawHash
+    .slice(1)
+    .split("&")
+    .filter((seg) => seg && !/^(code|pwd|passcode)=/i.test(seg));
+  return kept.length ? `#${kept.join("&")}` : "";
+}
 
 export interface SideUrlContext {
   currentOrigin?: string;
@@ -107,9 +116,10 @@ export function parseOwnwardShareUrl(rawUrl: string, ctx: SideUrlContext = {}, r
     cleanParams.append(k, v);
   }
   cleanParams.set("preview", "1");
-  const hash = u.hash && !/[\s<>"]/g.test(u.hash) ? u.hash : "";
-  const previewPath = `${u.pathname}?${cleanParams.toString()}${hash}`;
-  const cleanExternal = isRel ? u.pathname : `${u.origin}${u.pathname}${hash}`;
+  const externalHash = u.hash && !/[\s<>"]/g.test(u.hash) ? u.hash : "";
+  const previewHash = stripSensitiveShareHash(externalHash);
+  const previewPath = `${u.pathname}?${cleanParams.toString()}${previewHash}`;
+  const cleanExternal = isRel ? `${u.pathname}${externalHash}` : `${u.origin}${u.pathname}${externalHash}`;
   const key = `share:${u.pathname.replace(/\/+$/, "")}`;
   return {
     url: cleanExternal,
@@ -164,7 +174,7 @@ export function classifySideWebUrl(rawUrl: string, ctx: SideUrlContext = {}, raw
 
 export function makeFileTabInput(
   path: string,
-  opts: { label?: string; lineStart?: number; lineEnd?: number } = {},
+  opts: { label?: string; lineStart?: number; lineEnd?: number; output?: boolean } = {},
 ): Omit<SidePaneFileTab, "jumpSeq"> | null {
   const clean = String(path || "").trim();
   if (!clean) return null;
@@ -176,6 +186,7 @@ export function makeFileTabInput(
     id: `file:${clean}`,
     kind: "file",
     path: clean,
+    output: opts.output,
     title,
     ...(lineStart !== undefined ? { lineStart, lineEnd } : {}),
   };
@@ -216,6 +227,7 @@ export function upsertSideTab(
       updated = {
         ...prev,
         title: incoming.title || prev.title,
+        output: incoming.output,
         lineStart: incoming.lineStart,
         lineEnd: incoming.lineEnd,
         jumpSeq: prev.jumpSeq + 1,

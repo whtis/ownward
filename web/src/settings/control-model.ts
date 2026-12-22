@@ -48,10 +48,13 @@ const GROUP_NAMES: Record<string, string> = {
   watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", prerelease: "预发布", connectors: "连接器",
   "claude-code": "Claude Code", codex: "Codex", agy: "Antigravity", pi: "pi", activeEngine: "当前活跃引擎",
-  share: "外部分享", gitHygiene: "Git 清理提醒", labs: "实验室", memory: "记忆提取", dailyExtract: "每日记忆提取",
+  share: "外部分享", gitHygiene: "Git 清理提醒", labs: "实验室", memory: "记忆提取", dailyExtract: "每日记忆提取", autoStatus: "自动项目现状",
 };
 /** 按整段 key 的分组名：同一个末段在不同父节点下意思不同 */
-const GROUP_KEY_NAMES: Record<string, string> = { "assistant/lark": "飞书私聊转给主助手" };
+const GROUP_KEY_NAMES: Record<string, string> = {
+  "assistant/lark": "飞书私聊转给主助手",
+  "engine/compactByProvider": "按引擎覆盖上限（0 沿用默认）",
+};
 const LEAF_LABELS: Record<string, string> = {
   roleMatchModel: "角色匹配模型", enabled: "启用", pollMin: "轮询间隔（分钟）", intervalMin: "间隔（分钟）",
   groupPolicy: "群消息策略", maxBatch: "单次上限", time: "时间", port: "端口", listen: "监听范围", root: "目录", dir: "默认项目目录",
@@ -91,6 +94,8 @@ const POINTER_LABELS: Record<string, string> = {
   "/providers/agy/enabled": "启用 Antigravity",
   "/providers/pi/enabled": "启用 pi",
   "/connectors/lark/enabled": "启用飞书",
+  "/connectors/lark/inboxSync": "飞书夜间私聊与群消息收割",
+  "/connectors/lark/bots": "飞书机器人绑定清单",
   "/connectors/github/enabled": "启用 GitHub",
   "/connectors/github/pollMin": "GitHub 轮询间隔（分钟）",
   "/dashboard/port": "工作台端口",
@@ -117,12 +122,16 @@ const POINTER_LABELS: Record<string, string> = {
   "/vault/projectRoutes": "项目口径（哪类工作归哪个项目）",
   "/memory/dailyExtract/enabled": "启用每日记忆提取",
   "/memory/dailyExtract/time": "每日记忆提取时间（HH:MM）",
+  "/memory/autoStatus/enabled": "启用项目自动现状（status.md）",
+  "/memory/autoStatus/staleDays": "自动现状过时标记天数",
+  "/memory/autoStatus/expireDays": "自动现状退出常驻注入天数",
   "/share/root": "外部分享 HTML 目录",
   "/share/defaultVisibility": "分享链接默认访问方式（凭码 / 免登 / 私密）",
   "/share/defaultExpireDays": "分享链接默认有效天数（0 永久）",
   "/gitHygiene/enabled": "启用 Git 清理提醒",
+  "/gitHygiene/frequency": "Git 清理提醒频率",
+  "/gitHygiene/weekday": "Git 清理提醒星期（每周触发）",
   "/gitHygiene/schedule": "Git 清理提醒时间（HH:MM）",
-  "/gitHygiene/weekdaysOnly": "Git 清理提醒仅工作日触发",
   "/gitHygiene/includeRoots": "Git 清理额外扫描根目录",
   "/gitHygiene/excludePatterns": "Git 清理排除路径关键词",
   "/gitHygiene/ignoreRepos": "Git 清理忽略仓库清单",
@@ -148,7 +157,12 @@ const POINTER_LABELS: Record<string, string> = {
   "/dispatch/autoApprove/protectedBranches": "受保护分支",
   "/approval/precheck/engine": "审批预审引擎",
   "/engine/autoCompact": "自动压缩上下文",
-  "/engine/compactAtTokens": "到多少 token 压缩",
+  "/engine/compactAtTokens": "默认压缩上限（token，0 关闭）",
+  "/engine/compactWindowPercent": "窗口比例上限（%，0 忽略）",
+  "/engine/compactByProvider/claude": "Claude Code 压缩上限（0 沿用默认）",
+  "/engine/compactByProvider/agy": "Antigravity 压缩上限（0 沿用默认）",
+  "/engine/compactByProvider/codex": "Codex 压缩上限（0 沿用默认）",
+  "/engine/compactByProvider/codebuddy": "CodeBuddy 压缩上限（0 沿用默认）",
   "/providers/claude-code/version": "版本",
   "/providers/claude-code/command": "Claude Code 启动命令",
   "/providers/codex/version": "版本",
@@ -214,7 +228,7 @@ export function parseInput(type: Field["type"], raw: string | boolean): { ok: tr
 }
 
 /** 元素是对象的数组（schema 默认可能是空数组，看不出元素类型）：一律留给 JSON 文本框 */
-const OBJECT_ARRAYS = new Set(["/connectors/lark/eventKeys"]);
+const OBJECT_ARRAYS = new Set(["/connectors/lark/eventKeys", "/connectors/lark/bots"]);
 const allStrings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
 /** argv（/providers/<id>/command 这类）：有序、允许重复（`-c a=1 -c b=2`），芯片的增删语义会改坏它——留 JSON 文本框 */
 const isArgv = (pointer: string) => /\/command$/.test(pointer);
@@ -254,6 +268,8 @@ export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
   defaultVisibility: [["passcode", "凭码访问（/share/code/…）"], ["link", "持链免登（/share/link/…）"], ["private", "私密 · 仅本人（/share/private/…）"]],
+  frequency: [["weekly", "每周一次"], ["weekdays", "仅工作日（周一至周五）"], ["daily", "每天"]],
+  weekday: [["mon", "周一"], ["tue", "周二"], ["wed", "周三"], ["thu", "周四"], ["fri", "周五"], ["sat", "周六"], ["sun", "周日"]],
 };
 /** 只能从固定几项里多选的数组字段：一项一个勾选框（按完整 pointer） */
 export const MULTI_OPTIONS: Record<string, [string, string][]> = {};

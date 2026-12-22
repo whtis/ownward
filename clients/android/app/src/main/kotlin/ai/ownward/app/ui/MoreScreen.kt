@@ -19,6 +19,10 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material3.Surface
+import ai.ownward.app.data.ServerRegistrySnapshot
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Description
@@ -55,6 +59,7 @@ fun MoreScreen(
     val app = LocalContext.current.applicationContext as App
     val updateState by app.updater.state.collectAsState()
     val updateDot = updateState.showMoreBadge
+    val registry by app.settings.registry.collectAsState(initial = ServerRegistrySnapshot())
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -83,41 +88,45 @@ fun MoreScreen(
                     )
                 }
             }
-            item(key = "roles") {
-                MoreEntryRow(
-                    icon = Icons.Outlined.Groups,
-                    title = tr("角色与记忆", "Roles & Memory"),
-                    sub = tr("查看进行中会话、历史记录与长期记忆", "Active sessions, history & role memory"),
-                    onClick = onOpenRoles,
-                )
+            item(key = "workspace") {
+                MoreGroup {
+                    MoreEntryRow(Icons.Outlined.Groups, tr("角色与记忆", "Roles & Memory"),
+                        tr("按角色查找历史会话和长期记忆", "Browse chats and memory by role"), onClick = onOpenRoles)
+                    HorizontalDivider(Modifier.padding(start = 64.dp), color = ownwardColors.OutlineFaint)
+                    MoreEntryRow(Icons.Outlined.Description, tr("资料库", "Library"),
+                        tr("笔记、分享和文件传输", "Notes, shares and file transfers"), onClick = onOpenNotes)
+                    HorizontalDivider(Modifier.padding(start = 64.dp), color = ownwardColors.OutlineFaint)
+                    MoreEntryRow(Icons.Outlined.RssFeed, tr("来源", "Sources"),
+                        tr("通知、飞书消息和外部会话", "Notifications, Lark and external sessions"), onClick = onOpenSources)
+                }
             }
-            item(key = "notes") {
-                MoreEntryRow(
-                    icon = Icons.Outlined.Description,
-                    title = tr("资料库", "Library"),
-                    sub = tr("笔记、分享与个人文件传输", "Notes, shares and personal file transfers"),
-                    onClick = onOpenNotes,
-                )
-            }
-            item(key = "sources") {
-                MoreEntryRow(
-                    icon = Icons.Outlined.RssFeed,
-                    title = tr("来源", "Sources"),
-                    sub = tr("通知流、飞书消息与本机外部会话", "Feed, Lark & external CLI sessions"),
-                    onClick = onOpenSources,
-                )
-            }
-            item(key = "sys-div") { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
             item(key = "settings") {
-                MoreEntryRow(
-                    icon = Icons.Outlined.Settings,
-                    title = tr("系统设置", "Settings"),
-                    sub = tr("服务器连接、语言与版本检查", "Server connection, language & updates"),
-                    dot = updateDot,
-                    onClick = onOpenSettings,
-                )
+                registry.activeProfile?.displayName?.takeIf { it.isNotBlank() }?.let { name ->
+                    Row(Modifier.padding(start = 24.dp, top = 22.dp, bottom = 4.dp, end = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Computer, null, Modifier.size(16.dp), tint = ownwardColors.TextSecondary)
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("当前设备 · $name", "Current device · $name"),
+                            style = MaterialTheme.typography.bodySmall, color = ownwardColors.TextSecondary)
+                    }
+                }
+                MoreGroup {
+                    MoreEntryRow(Icons.Outlined.Settings, tr("系统设置", "Settings"),
+                        tr("切换设备、语言和检查更新", "Devices, language and updates"), dot = updateDot, onClick = onOpenSettings)
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun MoreGroup(content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = ownwardColors.Surface1,
+    ) {
+        Column { content() }
     }
 }
 
@@ -133,14 +142,17 @@ private fun MoreEntryRow(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+        Box(
+            Modifier.size(36.dp).background(ownwardColors.Bg, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) { Icon(icon, null, tint = ownwardColors.TextSecondary, modifier = Modifier.size(20.dp)) }
         Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
                 if (dot) Box(Modifier.size(7.dp).background(ownwardColors.Accent, CircleShape))
             }
-            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            Text(sub, style = MaterialTheme.typography.bodySmall, color = ownwardColors.TextSecondary)
         }
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }

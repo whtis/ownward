@@ -147,6 +147,37 @@ describe("拍板：桥接、作答、两边不打架", () => {
     await r.svc.sweep();
     expect(r.svc.get("t1:action:dev:pick:1")).toMatchObject({ state: "expired", outcome: { note: "action-gone" } });
   });
+
+  test("交付放行卡：人不在工作台前立即推飞书卡，在电脑前与非交付拍板仍留给 10 分钟提醒", async () => {
+    const sent: { id: string; reminder: boolean }[] = [];
+    const makeSvc = (active: boolean) => {
+      const root = mkdtempSync(join(tmpdir(), "ownward-signoff-push-"));
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+      return new ApprovalService(root, {
+        sessionOfTask: (id) => `sess-${id}`,
+        onPending: () => {},
+        isWorkbenchActive: () => active,
+        phone: { async send(d, { reminder }) { sent.push({ id: d.id, reminder }); return { ok: true }; } },
+      });
+    };
+
+    const deliverAct = action({ id: "deliver:t1", source: "delivery", title: "可交付放行：测试", options: ["预发布并上线", "暂不发布"] });
+    const otherAct = action({ id: "room-plan:rm1", source: "room", title: "方案待确认", options: ["批准"] });
+
+    // 人不在电脑前：交付放行立推，普通拍板仍不立推
+    const away = makeSvc(false);
+    await away.syncAction(deliverAct);
+    await away.syncAction(otherAct);
+    await Bun.sleep(10);
+    expect(sent).toEqual([{ id: "t1:action:deliver:t1", reminder: false }]);
+
+    // 人正在工作台前：交付放行也不立推，留给 10 分钟提醒
+    sent.length = 0;
+    const atDesk = makeSvc(true);
+    await atDesk.syncAction(deliverAct);
+    await Bun.sleep(10);
+    expect(sent).toEqual([]);
+  });
 });
 
 describe("看板钩子 withSignoffs", () => {

@@ -1,6 +1,5 @@
 // 低调「派发默认引擎」入口：
-// - 宽栏模式（248px 会话侧栏底栏右侧）：安静短标「AGY ▾ / 自动 ▾」，不单占一整行、不喧宾夺主；
-// - 窄轨模式（56px 目录页侧轨）：紧凑短标「AGY / 自动」；
+// 宽栏和窄轨都用同一个派发引擎标注账号额度，切换模型不切换额度来源。
 // 点击统一按需加载轻量无按钮菜单（挂到 document.body 防裁切）。
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -10,6 +9,7 @@ import { t } from "./i18n.ts";
 import { toastImportError } from "./lazy.tsx";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
+import { QuotaBars } from "./work/meters.tsx";
 
 export const ENGINE_SHORT: Record<string, string> = {
   claude: "Claude",
@@ -25,7 +25,8 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [Picker, setPicker] = useState<FunctionComponent<EngineTuplePickerProps> | null>(null);
-  const btnRef = useRef<HTMLButtonElement>(null);
+  // 以整行定位菜单，避免宽栏左侧的短按钮被当成窄轨，弹层向右盖住额度。
+  const rowRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open || Picker) return;
@@ -72,43 +73,26 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
     : t("派发默认引擎：跟随角色（点击切换）");
 
   return (
-    <div class="nx-eng-wrap" data-slim={slim ? "true" : undefined}>
-      {slim ? (
-        <button
-          ref={btnRef}
-          type="button"
-          class="nx-rail-engine"
-          data-active={activeProvider ? "true" : undefined}
-          data-open={open ? "true" : undefined}
-          title={title}
-          aria-label={title}
-          aria-expanded={open ? "true" : "false"}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <span class="nx-rail-engine-dot" data-active={activeProvider ? "true" : undefined} aria-hidden="true" />
-          <span class="nx-rail-engine-val">{shortLabel}</span>
-        </button>
-      ) : (
-        <button
-          ref={btnRef}
-          type="button"
-          class="nx-sb-engine"
-          data-active={activeProvider ? "true" : undefined}
-          data-open={open ? "true" : undefined}
-          title={title}
-          aria-label={title}
-          aria-expanded={open ? "true" : "false"}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <span class="nx-sb-engine-v">{shortLabel}</span>
-          <span class="nx-sb-engine-chev" aria-hidden="true">▾</span>
-        </button>
-      )}
+    <div class="nx-quota" ref={rowRef}>
+      <button
+        type="button"
+        class={slim ? "nx-rail-engine" : "nx-sb-engine"}
+        data-active={activeProvider ? "true" : undefined}
+        data-open={open ? "true" : undefined}
+        title={title}
+        aria-label={title}
+        aria-expanded={open ? "true" : "false"}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span class={slim ? "nx-rail-engine-val" : "nx-sb-engine-v"}>{shortLabel}</span>
+        <span class="nx-sb-engine-chev" aria-hidden="true">▾</span>
+      </button>
+      <QuotaBars provider={activeProvider} />
       {open && Picker && (
         <Picker
           mode="global"
           portal
-          anchor={btnRef.current}
+          anchor={rowRef.current}
           ariaLabel={t("派发默认引擎")}
           value={{ provider: activeProvider, model: raw.model || "", effort: raw.effort || "" }}
           saving={saving}

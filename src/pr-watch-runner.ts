@@ -4,7 +4,8 @@
 // 不再看：任务已归档、PR 关了（没合）、订阅超过 14 天。
 import { log, run as runCmd, type RunResult } from "./util.ts";
 import { loadTasks, updateTask, type WorkTask } from "./dispatch.ts";
-import { ciFailedText, diffPr, feedbackText, fromOwner, parseThreadKey, type PrEvent, type PrSnapshot } from "./pr-watch.ts";
+import { isArchived } from "./archived-sessions.ts";
+import { assertPrCursor, ciFailedText, diffPr, feedbackText, fromOwner, parseThreadKey, PR_FEEDBACK_LIMIT, type PrEvent, type PrSnapshot } from "./pr-watch.ts";
 
 type Run = (args: string[]) => Promise<RunResult>;
 const WATCH_DAYS = 14;
@@ -19,12 +20,15 @@ export function subscribe(taskId: string, key: string | null): void {
 export function unsubscribe(taskId: string, key: string): boolean {
   const t = loadTasks().find((x) => x.id === taskId);
   if (!t?.subscriptions?.includes(key)) return false;
-  updateTask(taskId, { subscriptions: t.subscriptions.filter((k) => k !== key) });
+  // 人工退订同时撤销未送出的自动追加。以后重新订阅时重新建立基线。
+  const threadSeen = { ...t.threadSeen };
+  delete threadSeen[key];
+  updateTask(taskId, { subscriptions: t.subscriptions.filter((k) => k !== key), threadSeen });
   return true;
 }
 /** 还在看的：没归档、订阅不到 14 天 */
 export function watching(t: WorkTask, key: string, now = Date.now()): boolean {
-  if ((t as any).archived) return false;
+  if ((t as any).archived || isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0)) return false;
   const at = Date.parse(t.subscribedAt?.[key] ?? t.startedAt) || 0;
   return now - at < WATCH_DAYS * 86_400_000;
 }
@@ -40,13 +44,26 @@ export async function fetchPr(key: string, run: Run): Promise<PrSnapshot | null>
   if (v.code !== 0) throw new Error(`gh pr view ${key}: ${(v.stderr || v.stdout).slice(0, 200)}`);
   const d = JSON.parse(v.stdout);
   // 评论 / 评审走 REST：gh pr view 给的作者把 [bot] 后缀去掉了、也不带账号类型，Copilot 这类机器人评审会被当成人（2026-11-03 实测）
-  const rest = async (path: string, jq: string) => { const r = await run(["gh", "api", `repos/${k.repo}/${path}?per_page=100`, "--jq", jq]); return r.code === 0 ? JSON.parse(r.stdout || "[]") : []; };
+  // 首次快照若把查询失败当空列表，下一次就会把历史评论当作新指令。
+  const rest = async (path: string, jq: string) => {
+    const all = [];
+    for (let page = 1; ; page++) {
+      const r = await run(["gh", "api", `repos/${k.repo}/${path}?per_page=100&page=${page}`, "--jq", jq]);
+      if (r.code !== 0) throw new Error(`gh api ${key} ${path} failed (${r.code})`);
+      const rows = JSON.parse(r.stdout);
+      if (!Array.isArray(rows) || rows.some(row => !row?.id)) throw new Error(`gh api ${key} ${path} 数据无效`);
+      if (all.length + rows.length > PR_FEEDBACK_LIMIT) throw new Error(`PR 反馈超过 ${PR_FEEDBACK_LIMIT} 条，跳过整份快照`);
+      all.push(...rows);
+      if (rows.length < 100) return all;
+    }
+  };
   const author = "author: {login: .user.login, is_bot: (.user.type == \"Bot\")}";
   const [comments, reviews, inline] = await Promise.all([
     rest(`issues/${k.number}/comments`, `[.[] | {id: (.id|tostring), ${author}, body, createdAt: .created_at, url: .html_url}]`),
     rest(`pulls/${k.number}/reviews`, `[.[] | {id: (.id|tostring), ${author}, body, state, submittedAt: .submitted_at}]`),
-    rest(`pulls/${k.number}/comments`, "[.[] | {id, user: .user.login, userType: .user.type, path, line, body, createdAt: .created_at, url: .html_url}]"),
+    rest(`pulls/${k.number}/comments`, "[.[] | {id, reviewId: .pull_request_review_id, user: .user.login, userType: .user.type, path, line, body, createdAt: .created_at, url: .html_url}]"),
   ]);
+  if (comments.length + reviews.length + inline.length > PR_FEEDBACK_LIMIT) throw new Error(`PR 反馈超过 ${PR_FEEDBACK_LIMIT} 条，跳过整份快照`);
   return { state: d.state, url: d.url, headRefOid: d.headRefOid, baseRefName: d.baseRefName, comments, reviews, inline, checks: d.statusCheckRollup ?? [] };
 }
 
@@ -62,30 +79,80 @@ export interface WatchIO {
 
 /** 一个任务的一个 PR 看一遍：返回路由了几件事（测试用） */
 export async function watchOne(t: WorkTask, key: string, io: WatchIO): Promise<number> {
-  const snap = await io.fetch(key);
-  if (!snap) return 0;
-  const fresh = io.task(t.id) ?? t;
-  const { events, seen } = diffPr(snap, fresh.threadSeen?.[key]);
-  const patch: Partial<WorkTask> = { threadSeen: { ...(fresh.threadSeen ?? {}), [key]: { ...seen, at: new Date(io.now()).toISOString() } } };
-  // PR 关了（没合）：不再看
-  if (snap.state === "CLOSED") patch.subscriptions = (fresh.subscriptions ?? []).filter((k) => k !== key);
-  io.patch(t.id, patch);
+  const active = () => {
+    const task = io.task(t.id);
+    if (!task?.subscriptions?.includes(key) || !watching(task, key, io.now())) return;
+    assertPrCursor(task.threadSeen?.[key]);
+    return task;
+  };
+  // 同一 PR 同时只允许一个待投递批次。失败或回包丢失时，下轮优先重试原批次。
+  const deliver = async (login: string, close: boolean) => {
+    const task = active(), pending = task?.threadSeen?.[key]?.pendingOwner;
+    if (!task || !pending) return false;
+    if (!login || pending.login !== login) {
+      log(`thread [${t.id}] GitHub 身份不可用或已变更，保留待投递评论`);
+      return false;
+    }
+    try { await io.send(task, pending.text, pending.mutationId); }
+    catch (e) { log(`thread [${t.id}] 追加失败，保留下轮重试：${e instanceof Error ? e.message : e}`); return false; }
+    const latest = io.task(t.id), row = latest?.threadSeen?.[key];
+    if (latest && row?.pendingOwner?.mutationId === pending.mutationId) {
+      const { pendingOwner, ...done } = row;
+      io.patch(t.id, {
+        threadSeen: { ...latest.threadSeen, [key]: done },
+        ...(close ? { subscriptions: latest.subscriptions?.filter(k => k !== key) } : {}),
+      });
+    }
+    return true;
+  };
   let n = 0;
-  const self = await io.self().catch(() => "");
+  const start = active();
+  if (!start) return 0;
+  if (start.threadSeen?.[key]?.pendingOwner) {
+    if (!await deliver(await io.self(), false)) return 0;
+    n++;
+  }
+  const snap = await io.fetch(key);
+  const fresh = active();
+  if (!snap || !fresh) return n;
+  const { events, seen } = diffPr(snap, fresh.threadSeen?.[key], Date.parse(fresh.subscribedAt?.[key] ?? fresh.startedAt));
+  const feedback = events.find(ev => ev.kind === "feedback");
+  const self = feedback ? await io.self() : "";
+  if (feedback && !self) { log(`thread [${t.id}] 未确认 GitHub 身份，下轮重试`); return n; }
+  const cur = feedback ? active() : fresh; // 查询身份期间，用户可能已退订或消费过旧的上下文。
+  if (!cur || cur.subscribedAt?.[key] !== start.subscribedAt?.[key]) return n;
+  const at = new Date(io.now()).toISOString(), close = snap.state === "CLOSED";
+  const context: NonNullable<WorkTask["threadInbox"]> = [];
   for (const ev of events) {
     if (ev.kind === "ci-green") continue;
-    const text = ev.kind === "feedback" ? feedbackText(key, ev.items) : ciFailedText(key, ev);
-    if (ev.kind === "feedback" && fromOwner(ev.items, self)) {
-      try { await io.send(fresh, `【PR 上你的新评论】\n${text}`, `thread:${key}:${hash(text)}`); n++; } catch (e) { log(`thread [${t.id}] 没发出去：${e instanceof Error ? e.message : e}`); }
-    } else {
-      const cur = io.task(t.id);
-      io.patch(t.id, { threadInbox: [...(cur?.threadInbox ?? []), { at: new Date(io.now()).toISOString(), key, kind: ev.kind, text }].slice(-20) });
-      n++;
+    if (ev.kind === "ci-failed") {
+      context.push({ at, key, kind: ev.kind, text: ciFailedText(key, ev) });
+      continue;
+    }
+    const mine: typeof ev.items = [], others: typeof ev.items = [];
+    for (const item of ev.items) (fromOwner([item], self) ? mine : others).push(item);
+    if (others.length) context.push({ at, key, kind: ev.kind, text: feedbackText(key, others) });
+    if (mine.length) {
+      // 原始 thread key 含 / 和 #，不能直接用作 Kernel 的 clientMutationId。
+      const identity = JSON.stringify([key, mine.map(item => item.id)]);
+      seen.pendingOwner = {
+        login: self, text: `【PR 上你的新评论】\n${feedbackText(key, mine)}`,
+        mutationId: `thread:${new Bun.CryptoHasher("sha256").update(identity).digest("hex")}`,
+      };
     }
   }
+  // 游标和两类消息同一次落盘。关闭时等 Kernel 确认收到或持久排队，再自动退订。
+  const inbox = [...(cur.threadInbox ?? []), ...context];
+  io.patch(t.id, {
+    threadSeen: { ...cur.threadSeen, [key]: { ...seen, baselineAt: seen.baselineAt ?? at, at } },
+    ...(context.length ? { threadInbox: inbox.slice(-20) } : {}),
+    ...(close && !seen.pendingOwner ? { subscriptions: cur.subscriptions!.filter(k => k !== key) } : {}),
+  });
+  if (context.length && inbox.length > 20) log(`thread [${t.id}] 上下文超过 20 条，移除最早 ${inbox.length - 20} 条`);
+  n += context.length;
+  if (seen.pendingOwner && await deliver(self, close)) n++;
   return n;
 }
-const hash = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex").slice(0, 12);
 
 let sweeping = false;
 export async function sweepPrWatch(io?: WatchIO): Promise<number> {
@@ -100,8 +167,9 @@ export async function sweepPrWatch(io?: WatchIO): Promise<number> {
   return n;
 }
 
-let selfLogin: string | null = null;
 function realIO(): WatchIO {
+  // 只在本轮巡检复用，避免长期缓存登录失败或换账号前的身份。
+  let selfLogin: string | null = null;
   const run: Run = (args) => runCmd(args, { timeoutMs: 30_000 });
   return {
     fetch: (key) => fetchPr(key, run),
@@ -113,12 +181,6 @@ function realIO(): WatchIO {
   };
 }
 
-/** 普通任务：人下次说话时把攒着的 PR 动静带上（只是上下文），带完清掉 */
-export function takeThreadInbox(taskId: string): string {
-  const pending = peekThreadInbox(taskId);
-  acknowledgeThreadInbox(taskId, pending.keys);
-  return pending.text;
-}
 const inboxKey = (entry: NonNullable<WorkTask["threadInbox"]>[number]) => new Bun.CryptoHasher("sha256").update(JSON.stringify(entry)).digest("hex");
 export function peekThreadInbox(taskId: string): { text: string; keys: string[] } {
   const t = loadTasks().find((x) => x.id === taskId);

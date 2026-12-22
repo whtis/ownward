@@ -57,6 +57,8 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
   if (p === "/api/dev/messages") {
     const id = url.searchParams.get("id") || "";
     const { parseMessageTail, tailMessages } = await import("../kernel/sessions/message-tail.ts");
+    const around = parseMessageTail(url.searchParams.get("around"));
+    if (around === null) return json({ ok: false, msg: "around 要非负整数" }, 400);
     const tail = parseMessageTail(url.searchParams.get("tail"));
     if (tail === null) return json({ ok: false, msg: "tail 要非负整数" }, 400);
     try {
@@ -82,6 +84,14 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
         const receipts = projectSessionReceipts({ taskIds, sessionIds, dataRoot: DATA });
         if (receipts.length) shown = { ...shown, messages: mergeReceiptsIntoMessages(shown.messages ?? [], receipts) };
       } catch { /* 回执投影容错 */ }
+      // 搜索只读附近窗口，不扩大全局轮询。接力、回执合并后须核对原文，不能直接使用旧序号。
+      if (around !== undefined) {
+        const { sessionIndex } = await import("../session-index.ts");
+        const index = sessionIndex().locateMessage(id, url.searchParams.get("indexKey") || "", around, shown.messages || [], state.lineage);
+        if (index < 0) return json({ ok: false, msg: "未找到这条消息" }, 404);
+        const omitted = Math.max(0, index - 24);
+        return json({ messages: shown.messages.slice(omitted, index + 25), omitted, matchedOrd: index });
+      }
       if (task?.subscriptions?.length || task?.threadInbox?.length) shown = { ...shown, threads: { keys: task.subscriptions ?? [], inbox: (task.threadInbox ?? []).length } };
       const breaker = state.control === "ownward" && state.operability !== "read-only"
         ? (await import("../heartbeat-breaker.ts")).getBreakerIncident()
@@ -112,23 +122,25 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
   if (p === "/api/system/session-command") {
     const commandId = url.searchParams.get("id") || "";
     if (!commandId) return json({ ok: false, msg: "缺 commandId" }, 400);
-    const { RunnerCommandJournal, RunnerEventJournal } = await import("../runner/journals.ts");
-    let command: any, events: any[];
+    const { RunnerCommandJournal } = await import("../runner/journals.ts");
+    const { runnerCommandEvents } = await import("../kernel/sessions/runner-consumer.ts");
+    let command;
     try {
       command = new RunnerCommandJournal(DATA).readStrict().find((c) => c.commandId === commandId);
-      events = new RunnerEventJournal(DATA).readStrict().filter((e) => e.commandId === commandId);
     } catch { return sessionError(Object.assign(new Error("Runner journal 无法验证"), { code: "SESSION_RUNNER_JOURNAL_INVALID" })); }
     if (!command) return json({ ok: false, msg: "command 不存在" }, 404);
-    let runnerReachable = false, client: any;
+    // IPC query-command 默认只返回头 100 条。仅用 ping 判断在线状态，再按原命令完整身份读取持久事件（含归档）。
+    let runnerReachable = false, client: import("../runner/client.ts").RunnerClient | undefined;
     try {
       const { RunnerClient } = await import("../runner/client.ts");
       client = new RunnerClient(DATA, 1_000);
-      const reply = await client.queryCommand(commandId);
-      if (Array.isArray(reply.body.events)) events = reply.body.events;
+      await client.request("ping", {});
       runnerReachable = true;
     } catch { /* 本地 durable journal 仍是真相 */ }
     finally { client?.close(); }
-    const last = events.at(-1);
+    let last;
+    try { last = runnerCommandEvents(DATA, command).at(-1); }
+    catch { return sessionError(Object.assign(new Error("Runner journal 无法验证"), { code: "SESSION_RUNNER_JOURNAL_INVALID" })); }
     return json({ ok: true, commandId, terminal: !!last && ["completed", "failed", "interrupted", "unknown-outcome"].includes(last.type), outcome: last?.type ?? "accepted", errorCode: last?.reason, stale: !runnerReachable });
   }
   if (req.method === "POST" && p === "/api/system/session-drain") {
@@ -203,27 +215,30 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
     }
     try {
       const service = (await sessionService(body.id)).service;
-      let outgoing = (body.text || "") + uploadTrailerText, sent = () => {};
-      const ordinary = loadTasks().find((t) => t.id === body.id && t.engine && t.roleId && !t.kind && !t.verticalId);
-      let inboxKeys: string[] = [];
-      if (!/^\/\S/.test(String(body.text || "").trim()) && loadTasks().some((t) => t.id === body.id && t.threadInbox?.length)) {
-        const inbox = await import("../pr-watch-runner.ts");
-        if (ordinary) { const pending = inbox.peekThreadInbox(body.id); outgoing = pending.text + outgoing; inboxKeys = pending.keys; }
-        else outgoing = inbox.takeThreadInbox(body.id) + outgoing;
-      }
-      let collaborationSent = () => {};
+      const text = (body.text || "") + uploadTrailerText;
+      const task = loadTasks().find((t) => t.id === body.id);
+      const ordinary = task?.engine && task.roleId && !task.kind && !task.verticalId;
       if (ordinary) {
         const { SessionRepository } = await import("../sessions/repository.ts"), { grantAgentTools } = await import("../agent-mcp.ts"), { loadAgentTools } = await import("../agent-tool-registry.ts");
-        const session = new SessionRepository(DATA).getByTaskId(ordinary.id);
-        if (session && (session.providerId === "claude" || session.providerId === "agy" || session.providerId === "codex")) { await loadAgentTools(); grantAgentTools(session.id, DATA, false, { kind: ordinary.roomId ? "room-member" : "task" }); }
+        const session = new SessionRepository(DATA).getByTaskId(task.id);
+        if (session && (session.providerId === "claude" || session.providerId === "agy" || session.providerId === "codex")) { await loadAgentTools(); grantAgentTools(session.id, DATA, false, { kind: task.roomId ? "room-member" : "task" }); }
+      }
+      let outgoing = text;
+      let sent: (() => void) | undefined;
+      // 两种任务都在持久排队或 Runner 接收后才确认，重试按原请求号复用当时的上下文。
+      if (task && (ordinary || task.subscriptions || task.threadInbox || task.threadSeen) && !/^\/\S/.test(text.trim())) {
+        const { peekThreadInbox, acknowledgeThreadInbox } = await import("../pr-watch-runner.ts");
+        const { delegationOutgoing } = await import("../delegation.ts");
+        const inbox = peekThreadInbox(task.id);
         const identity = JSON.stringify({ text: body.text, images: body.images ?? [], uploadScope: body.uploadScope ?? "", reopen: !!body.reopen });
-        const out = (await import("../delegation.ts")).delegationOutgoing(ordinary, outgoing, DATA, body.clientMutationId, identity, inboxKeys);
-        outgoing = out.text; collaborationSent = () => { out.commit(); inboxKeys = out.inboxKeys; };
+        const out = ordinary
+          ? delegationOutgoing(task, inbox.text + text, DATA, body.clientMutationId, identity, inbox.keys)
+          : delegationOutgoing(task, inbox.text, DATA, body.clientMutationId, identity, inbox.keys, "thread");
+        outgoing = ordinary ? out.text : out.text + text;
+        sent = () => { out.commit(); acknowledgeThreadInbox(task.id, out.inboxKeys); };
       }
       const r = await service.send(body.id, { text: outgoing, images: body.images || [], ...(ordinary ? { solo: true } : {}), ...(body.clientMutationId ? { clientMutationId: body.clientMutationId } : {}) });
-      if (!r?.queued) sent();
-      collaborationSent();
-      if (ordinary) (await import("../pr-watch-runner.ts")).acknowledgeThreadInbox(ordinary.id, inboxKeys);
+      sent?.();
       (await import("../work-items.ts")).clearManualUnread([body.id]);
       const { archivedSessions, restoreSession } = await import("../archived-sessions.ts");
       const wasArchived = body.id in archivedSessions();

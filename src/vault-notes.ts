@@ -3,9 +3,12 @@
 // 借鉴 SilverBullet / Obsidian / NoteDiscovery 的几件事：打开就回到上次那篇、边写边存、
 // [[双链]] 能点、能看到谁链到了这篇。所有函数都显式传 root，方便拿临时目录测试；
 // 越界判断一律走 path-within（带分隔符的前缀判断，AGENTS.md 红线 3）。
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "fs";
 import { basename, dirname, extname, join, normalize, relative, sep } from "path";
+import { writeFileAtomic } from "./fs-durable.ts";
 import { isStrictlyWithin } from "./path-within.ts";
+import { isManagedStatusFile } from "./project-status-doc.ts";
+import { resolveSafeVaultPath } from "./vault-path-guard.ts";
 
 /** 将 stat.mtimeMs 规整为整数毫秒：APFS / Linux 的 mtimeMs 常带纳秒小数（如 1796375571557.461），
  *  直接序列化进 JSON 会让强类型客户端（Kotlin Long / Swift Int64）解析失败或落默认值。 */
@@ -237,21 +240,46 @@ export function resolveVaultAsset(root: string, assets: Map<string, string[]>, r
 export type SaveResult =
   | { ok: true; mtime: number }
   | { ok: false; code: "VAULT_CONFLICT"; mtime: number }
-  | { ok: false; code: "VAULT_GONE" };
+  | { ok: false; code: "VAULT_GONE" }
+  | { ok: false; code: "VAULT_READONLY"; readmePath: string }
+  | { ok: false; code: "VAULT_FORBIDDEN"; msg: string };
 
 /** 保存一篇笔记。带 baseMtime 时是「我是基于这个版本改的」：磁盘上的文件在这之后被别处改过
  *  （daemon 收割追加、Obsidian、另一台设备的工作台）就拒绝，不静默覆盖别人的改动；
- *  不带 baseMtime 是用户明确选了「用我的覆盖」，照写。 */
-export function saveVaultNote(full: string, content: string, baseMtime?: number): SaveResult {
+ *  不带 baseMtime 是用户明确选了「用我的覆盖」，照写。
+ *  系统托管的项目自动现状文件（projects/<slug>/status.md 且 managed: true）与软链/越界路径一律在服务端拦截。 */
+export function saveVaultNote(full: string, content: string, baseMtime?: number, vaultRoot?: string): SaveResult {
+  let target = full;
+  if (vaultRoot) {
+    const safe = resolveSafeVaultPath(vaultRoot, full, { rejectSymlink: true, mustBeMarkdown: true });
+    if (!safe.ok) return { ok: false, code: "VAULT_FORBIDDEN", msg: safe.msg };
+    target = safe.physical;
+  } else {
+    try {
+      const lst = lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        if (isManagedStatusFile(full)) return { ok: false, code: "VAULT_READONLY", readmePath: join(dirname(realpathSync(full)), "README.md") };
+        return { ok: false, code: "VAULT_FORBIDDEN", msg: "拒绝通过符号链接写入笔记" };
+      }
+      if (lst.isFile() && lst.nlink > 1) {
+        return { ok: false, code: "VAULT_FORBIDDEN", msg: "目标文件存在硬链接（共享 inode），拒绝写入" };
+      }
+    } catch { /* 文件尚不存在 */ }
+  }
+  if (isManagedStatusFile(target)) {
+    let realTarget = target;
+    try { realTarget = (realpathSync.native ?? realpathSync)(target); } catch { /* 沿用原路径 */ }
+    return { ok: false, code: "VAULT_READONLY", readmePath: join(dirname(realTarget), "README.md") };
+  }
   if (typeof baseMtime === "number") {
-    if (!existsSync(full)) return { ok: false, code: "VAULT_GONE" };
-    const cur = intMtimeMs(statSync(full).mtimeMs);
+    if (!existsSync(target)) return { ok: false, code: "VAULT_GONE" };
+    const cur = intMtimeMs(statSync(target).mtimeMs);
     // 兼容升级过渡期已打开页面带回的浮点 baseMtime：统一向下取整到整数毫秒再比对
     if (!Number.isFinite(baseMtime) || cur !== intMtimeMs(baseMtime)) return { ok: false, code: "VAULT_CONFLICT", mtime: cur };
   }
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content);
-  return { ok: true, mtime: intMtimeMs(statSync(full).mtimeMs) };
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileAtomic(target, content);
+  return { ok: true, mtime: intMtimeMs(statSync(target).mtimeMs) };
 }
 
 /** 「最近打开 / 收藏 / 资料库页签顺序」：存 vault 相对路径与页签序列，落 data/，手机和电脑共用一份 */

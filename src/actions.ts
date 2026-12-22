@@ -133,7 +133,7 @@ function applyActionState(a: Action, state: "snoozed" | "dismissed" | "resolved"
 export function setActionState(id: string, state: "snoozed" | "dismissed" | "resolved", snoozeMin = 120): boolean {
   const list = load();
   const a = list.find((x) => x.id === id);
-  if (!a) return false;
+  if (!a || (a.state !== "open" && a.state !== "snoozed")) return false;
   applyActionState(a, state, snoozeMin);
   save();
   emit(a, state === "snoozed" ? "update" : "settle");
@@ -147,7 +147,7 @@ export function setActionStates(ids: readonly string[], state: "snoozed" | "dism
   if (!wanted.size) return 0;
   const list = load();
   const hit: Action[] = [];
-  for (const a of list) { if (!wanted.has(a.id)) continue; applyActionState(a, state, snoozeMin); hit.push(a); }
+  for (const a of list) { if (!wanted.has(a.id) || (a.state !== "open" && a.state !== "snoozed")) continue; applyActionState(a, state, snoozeMin); hit.push(a); }
   if (hit.length) { save(); log(`action ${state} (batch): ×${hit.length}`); for (const a of hit) emit(a, state === "snoozed" ? "update" : "settle"); }
   return hit.length;
 }

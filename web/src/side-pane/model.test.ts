@@ -40,6 +40,24 @@ describe("parseOwnwardShareUrl", () => {
       title: "share/tok12345",
       key: "share:/share/code/tok123456789",
     });
+
+    // 带 #code= 直达链接：站内预览剥离 #code=（免码 iframe），外开与复制保留 #code=；同时剥离 ?pwd=
+    expect(
+      parseOwnwardShareUrl("https://own.example.com/share/code/tok123456789#code=Z5PZ43", ctx, "季度报告"),
+    ).toEqual({
+      url: "https://own.example.com/share/code/tok123456789#code=Z5PZ43",
+      previewPath: "/share/code/tok123456789?preview=1",
+      title: "季度报告",
+      key: "share:/share/code/tok123456789",
+    });
+    expect(
+      parseOwnwardShareUrl("https://own.example.com/share/code/tok123456789?pwd=Z5PZ43#code=Z5PZ43&section-2", ctx, "季度报告"),
+    ).toEqual({
+      url: "https://own.example.com/share/code/tok123456789#code=Z5PZ43&section-2",
+      previewPath: "/share/code/tok123456789?preview=1#section-2",
+      title: "季度报告",
+      key: "share:/share/code/tok123456789",
+    });
   });
 
   test("拒绝外部源、非 share 路径、路径穿越与非 http(s) 协议", () => {

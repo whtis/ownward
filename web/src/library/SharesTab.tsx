@@ -10,20 +10,26 @@ import { navigate, route } from "../router.ts";
 import { ListSkeleton } from "../skeleton.tsx";
 import { effectivePaneWidth } from "../state/panes.ts";
 import { toast } from "../state/toast.ts";
-import { formatTime } from "../time.ts";
+import { currentTimeZone, formatTime } from "../time.ts";
 import { relAge } from "../work/list-model.ts";
 import {
   calcCleanupBytes,
   defaultCleanupTokenIds,
+  defaultCustomExpiryDate,
   filterShares,
   findDuplicateShareGroups,
   formatShareBytes,
   formatShareCopyBundle,
+  formatShareExpiryDate,
+  shareDirectUrl,
+  shareMinDateInput,
+  sharePlainUrl,
   shareRevisionOf,
   shareSourceLabel,
   shareSourceRoute,
   shareStorageBytes,
   shareValidityInfo,
+  validateCustomExpiryDate,
   type ShareAdminItem,
   type ShareDuplicateGroup,
   type ShareRevisionItem,
@@ -314,6 +320,8 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
   const [titleDraft, setTitleDraft] = useState(item.title);
   const [editingCode, setEditingCode] = useState(false);
   const [codeDraft, setCodeDraft] = useState("");
+  const [editingExpiry, setEditingExpiry] = useState(false);
+  const [expiryDateDraft, setExpiryDateDraft] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -326,6 +334,8 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     setTitleDraft(item.title);
     setEditingCode(false);
     setCodeDraft("");
+    setEditingExpiry(false);
+    setExpiryDateDraft("");
     setFullscreen(false);
     setConfirmDelete(false);
     setRollbackTarget(null);
@@ -340,9 +350,14 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     return () => removeEventListener("keydown", onKey);
   }, [fullscreen]);
 
+  const tz = currentTimeZone();
   const rev = shareRevisionOf(item);
   const revisions = item.revisions ?? [];
   const validity = shareValidityInfo(item, Date.now(), t);
+  const directUrl = shareDirectUrl(item);
+  const plainUrl = sharePlainUrl(item);
+  const expDateText = formatShareExpiryDate(item.expiresAt, tz);
+  const minDateStr = shareMinDateInput(Date.now(), tz);
   const srcRoute = shareSourceRoute(item.source);
   const srcName = shareSourceLabel(item.source, t);
   const previewSrc = `${item.previewPath}${item.previewPath.includes("?") ? "&" : "?"}_r=${reloadKey}&_v=${item.passcodeVersion}&_rev=${rev}`;
@@ -404,13 +419,41 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     toast(r.share.passcode ? t("访问码已重置为 {0}，所有旧访客会话已立即失效", r.share.passcode) : t("访问码已重置"));
   };
 
-  const updateExpiry = async (patch: { extendDays?: number; permanent?: boolean; expiresDays?: number }, okMsg: string) => {
+  const setExpiryPreset = async (days: number) => {
     if (busy) return;
     setBusy(true);
-    const r = await updateShareItem(item.token, patch);
+    const r = await updateShareItem(item.token, { expiresDays: days });
     setBusy(false);
     if (!r.ok) { toast(r.msg, "bad"); return; }
-    toast(okMsg);
+    setEditingExpiry(false);
+    const nextDate = formatShareExpiryDate(r.share.expiresAt, tz);
+    toast(nextDate ? t("有效期已修改为 {0} 天（至 {1}）", days, nextDate) : t("有效期已修改为 {0} 天", days));
+  };
+
+  const setExpiryPermanent = async () => {
+    if (busy || item.expiresAt === null) return;
+    setBusy(true);
+    const r = await updateShareItem(item.token, { permanent: true });
+    setBusy(false);
+    if (!r.ok) { toast(r.msg, "bad"); return; }
+    setEditingExpiry(false);
+    toast(t("已设为永久有效"));
+  };
+
+  const saveCustomExpiry = async () => {
+    if (busy) return;
+    const check = validateCustomExpiryDate(expiryDateDraft, Date.now(), tz);
+    if (!check.ok) {
+      toast(check.reason === "past" ? t("到期时间不能早于当前时间") : t("请选择有效的到期日期"), "bad");
+      return;
+    }
+    setBusy(true);
+    const r = await updateShareItem(item.token, { expiresAt: check.date });
+    setBusy(false);
+    if (!r.ok) { toast(r.msg, "bad"); return; }
+    setEditingExpiry(false);
+    const nextDate = formatShareExpiryDate(r.share.expiresAt, tz) || check.date;
+    toast(t("有效期已修改至 {0}", nextDate));
   };
 
   const doDelete = async () => {
@@ -487,25 +530,49 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
                   type="button"
                   class="nx-btn sm primary"
                   disabled={!item.passcode}
-                  onClick={() => void copyText(formatShareCopyBundle(item, t), t("已复制链接和访问码"))}
+                  title={!item.passcode ? t("历史记录仅存哈希，重置访问码后可使用带码直达分享") : t("复制带码直达链接与访问码文案（点链免手输）")}
+                  onClick={() => void copyText(formatShareCopyBundle(item, t, tz), t("已复制链接和访问码"))}
                 >
                   <Ic d={IC_COPY} size={13} />
                   <span>{t("复制链接和访问码")}</span>
                 </button>
-                <button
-                  type="button"
-                  class="nx-btn sm"
-                  onClick={() => void copyText(item.url, t("已复制分享链接"))}
-                >
-                  {t("复制链接")}
-                </button>
+                {item.passcode ? (
+                  <>
+                    <button
+                      type="button"
+                      class="nx-btn sm"
+                      data-copy-direct="true"
+                      title={t("复制带 #code= 的直达链接，对方点开自动解锁")}
+                      onClick={() => void copyText(directUrl, t("已复制带码直达链接"))}
+                    >
+                      {t("复制直达链接")}
+                    </button>
+                    <button
+                      type="button"
+                      class="nx-btn sm ghost"
+                      data-copy-plain="true"
+                      title={t("仅复制不含访问码的纯链接，打开时需手动输入访问码")}
+                      onClick={() => void copyText(plainUrl, t("已复制纯链接"))}
+                    >
+                      {t("复制纯链")}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    class="nx-btn sm"
+                    onClick={() => void copyText(plainUrl, t("已复制分享链接"))}
+                  >
+                    {t("复制链接")}
+                  </button>
+                )}
               </>
             )}
             {item.visibility === "link" && (
               <button
                 type="button"
                 class="nx-btn sm primary"
-                onClick={() => void copyText(item.url, t("已复制免登链接"))}
+                onClick={() => void copyText(plainUrl, t("已复制免登链接"))}
               >
                 <Ic d={IC_COPY} size={13} />
                 <span>{t("复制链接")}</span>
@@ -513,7 +580,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
             )}
             {item.visibility === "private" && (
               <>
-                <a class="nx-btn sm primary" href={safeUrl(item.url)} target="_blank" rel="noopener noreferrer">
+                <a class="nx-btn sm primary" href={safeUrl(plainUrl)} target="_blank" rel="noopener noreferrer">
                   <Ic d={IC_EXT} size={13} />
                   <span>{t("新标签打开")}</span>
                 </a>
@@ -571,15 +638,17 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
           <span class="lib-sh-meta-sep">·</span>
           <span class="lib-sh-meta-item lib-validity" data-tone={validity.tone}>
             {validity.text}
-            {item.expiresAt && !item.expired ? ` (${item.expiresAt.slice(0, 10)})` : ""}
+            {expDateText ? ` (${expDateText})` : ""}
           </span>
           <button
             type="button"
             class="lib-sh-url mono"
-            title={item.url}
-            onClick={() => void copyText(item.url, t("已复制分享链接"))}
+            title={directUrl}
+            onClick={() => void copyText(directUrl, item.visibility === "passcode" && item.passcode ? t("已复制带码直达链接") : t("已复制分享链接"))}
           >
-            {item.path}
+            {item.visibility === "passcode" && item.passcode
+              ? `${item.path}#code=${showCode ? item.passcode : "••••••"}`
+              : item.path}
           </button>
         </div>
 
@@ -627,7 +696,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
               ) : (
                 <div class="lib-code-bar">
                   <code class="lib-code-val mono" data-revealed={showCode ? "true" : undefined}>
-                    {item.passcode ? (showCode ? item.passcode : "••••••") : t("不可查看")}
+                    {item.passcode ? (showCode ? item.passcode : "••••••") : t("仅存哈希（重置后可带码）")}
                   </code>
                   {item.passcode && (
                     <button
@@ -662,15 +731,63 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
             </div>
           )}
 
-          <div class="lib-ctrl-group">
+          <div class="lib-ctrl-group lib-exp-group">
             <span class="lib-ctrl-lbl">{t("有效期")}</span>
             <div class="lib-exp-acts">
-              <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void updateExpiry({ extendDays: 7 }, t("已续期 7 天"))}>+7 {t("天")}</button>
-              <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void updateExpiry({ extendDays: 30 }, t("已续期 30 天"))}>+30 {t("天")}</button>
-              {item.expiresAt !== null ? (
-                <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void updateExpiry({ permanent: true }, t("已设为永久有效"))}>{t("设为永久")}</button>
+              {([1, 7, 30, 90] as const).map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  class="nx-btn sm ghost"
+                  data-exp-days={days}
+                  disabled={busy}
+                  title={t("从当前起直接修改为 {0} 天有效", days)}
+                  onClick={() => void setExpiryPreset(days)}
+                >
+                  {t("{0} 天", days)}
+                </button>
+              ))}
+              <button
+                type="button"
+                class="nx-btn sm ghost"
+                data-exp-permanent="true"
+                data-on={item.expiresAt === null ? "true" : undefined}
+                aria-pressed={item.expiresAt === null}
+                disabled={busy || item.expiresAt === null}
+                onClick={() => void setExpiryPermanent()}
+              >
+                {t("永久")}
+              </button>
+              {editingExpiry ? (
+                <form class="lib-exp-form" noValidate onSubmit={(e) => { e.preventDefault(); void saveCustomExpiry(); }}>
+                  <input
+                    type="date"
+                    class="lib-inline-in lib-exp-date-in mono"
+                    value={expiryDateDraft}
+                    min={minDateStr}
+                    disabled={busy}
+                    aria-label={t("自定义到期日期")}
+                    onInput={(e) => setExpiryDateDraft((e.currentTarget as HTMLInputElement).value)}
+                    onChange={(e) => setExpiryDateDraft((e.currentTarget as HTMLInputElement).value)}
+                    onKeyDown={(e) => { if (e.key === "Escape") setEditingExpiry(false); }}
+                  />
+                  <button type="submit" class="nx-btn sm primary" disabled={busy || !expiryDateDraft}>{t("保存")}</button>
+                  <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => setEditingExpiry(false)}>{t("取消")}</button>
+                </form>
               ) : (
-                <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void updateExpiry({ expiresDays: 30 }, t("已改为 30 天有效"))}>{t("改为 30 天")}</button>
+                <button
+                  type="button"
+                  class="nx-btn sm ghost"
+                  data-exp-custom="true"
+                  disabled={busy}
+                  title={expDateText ? t("当前到期日：{0}，点击修改为指定日期", expDateText) : t("指定具体到期日期")}
+                  onClick={() => {
+                    setExpiryDateDraft(defaultCustomExpiryDate(item, Date.now(), tz));
+                    setEditingExpiry(true);
+                  }}
+                >
+                  {t("指定日期")}
+                </button>
               )}
             </div>
           </div>
@@ -740,7 +857,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
               <Ic d={fullscreen ? IC_SHRINK : IC_EXPAND} size={13} />
               <span>{fullscreen ? t("退出全屏") : t("全屏")}</span>
             </button>
-            <a class="nx-btn sm ghost" href={safeUrl(item.url)} target="_blank" rel="noopener noreferrer">
+            <a class="nx-btn sm ghost" data-open-ext="true" href={safeUrl(directUrl)} target="_blank" rel="noopener noreferrer">
               <Ic d={IC_EXT} size={13} />
               <span>{t("新标签打开")}</span>
             </a>
@@ -749,16 +866,24 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
         <div class="lib-sh-frame-wrap">
           {item.expired ? (
             <div class="nx-state lib-sh-expired-box">
-              <p>{t("该分享已过期，外链访问已拦截。可点击上方续期或设为永久恢复访问。")}</p>
-              <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void updateExpiry({ expiresDays: 30 }, t("已续期 30 天"))}>
-                {t("续期 30 天")}
-              </button>
+              <p>{t("该分享已过期，外链访问已拦截。可在上方修改有效期或设为永久以重新生效。")}</p>
+              <div class="lib-exp-recover-acts">
+                <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void setExpiryPreset(7)}>
+                  {t("设为 7 天")}
+                </button>
+                <button type="button" class="nx-btn sm" disabled={busy} onClick={() => void setExpiryPreset(30)}>
+                  {t("设为 30 天")}
+                </button>
+                <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void setExpiryPermanent()}>
+                  {t("设为永久")}
+                </button>
+              </div>
             </div>
           ) : (
             <iframe
               key={`${item.token}:${item.visibility}:${rev}:${reloadKey}`}
               class="lib-sh-iframe"
-              sandbox="allow-scripts allow-popups allow-downloads"
+              sandbox="allow-scripts allow-popups allow-downloads allow-modals"
               referrerpolicy="no-referrer"
               src={previewSrc}
               title={item.title}

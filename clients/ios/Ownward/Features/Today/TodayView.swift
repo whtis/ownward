@@ -17,6 +17,7 @@ final class TodayStore {
     var attention: [AttentionItem] = []
     var goals: GoalsSummary?
     var stewards: [StewardInfo] = []
+    private let workOrder = WorkSnapshotOrder(polling: true)
     var workItems: [WorkItem] = []
     var shifts: [ShiftJobItem] = []
     var reportDrafts: [ReportDraftSummary] = []
@@ -33,7 +34,7 @@ final class TodayStore {
     var visibleActions: [ActionItem] { todayActions(actions) }
     var activeShifts: [ShiftJobItem] { shifts.filter { $0.enabled } }
     var pendingCount: Int { todayPendingCount(actions: actions, attention: attention, pendingDrafts: reportDrafts.filter { $0.status == "pending" }.count) }
-    var failed: Bool { errors["actions"] != nil || errors["attention"] != nil }
+    var failed: Bool { !errors.isEmpty }
     var isEmpty: Bool {
         loadedOnce && !failed && visibleActions.isEmpty && attention.isEmpty && reportDrafts.isEmpty && activeShifts.isEmpty
     }
@@ -41,6 +42,7 @@ final class TodayStore {
     func refresh() async {
         seq += 1
         let my = seq
+        let request = workOrder.beginRequest()
         if timezone == nil, let s = try? await client.state() { timezone = s.timezone }
         async let a = attempt { try await client.actions() }
         async let at = attempt { try await client.attention() }
@@ -50,16 +52,17 @@ final class TodayStore {
         async let sh = try? await client.shifts()
         async let dr = try? await client.reportDrafts()
         let (ra, rat, rg, rst, rwi, rsh, rdr) = await (a, at, g, st, wi, sh, dr)
-        guard my == seq else { return }   // 期间又发了一次：以后到的为准，别拿旧快照盖回去
+        if let rwi, !Task.isCancelled, workOrder.receive(rwi, request: request) == .apply { workItems = rwi.items }
+        guard my == seq else { return }   // 其他接口没有版本号，仍按本地请求顺序
         var errs: [String: String] = [:]
         switch ra { case .success(let v): actions = v; case .failure(let e): actions = []; errs["actions"] = e.userMessage }
         switch rat { case .success(let v): attention = v; case .failure(let e): attention = []; errs["attention"] = e.userMessage }
-        // 目标、项目健康、定时任务、待审草稿是锦上添花：取不到就安静地不显示
+        // 待审草稿计入待办，加载失败不能把零项当成处理完毕。
         goals = rg.flatMap { $0.goals.isEmpty ? nil : $0 }
         stewards = rst ?? []
-        if let rwi { workItems = rwi.items }
         if let rsh, rsh.ok { shifts = rsh.shifts }
         if let rdr, rdr.ok { reportDrafts = rdr.drafts }
+        else { errs["drafts"] = tr("待审草稿加载失败，下拉重试", "Drafts couldn't be loaded. Pull to retry.") }
         errors = errs
         loadedOnce = true
     }
@@ -136,6 +139,7 @@ struct TodayView: View {
     @State private var prsExpanded = false
     @State private var dismissingPrIds: Set<String> = []
     @State private var activeDraft: ReportDraftDetail?
+    @State private var writingDraftIds: Set<String> = []
     @Environment(AppSettings.self) private var settings
     @Environment(ApprovalCenter.self) private var approvalCenter
     @Environment(\.openURL) private var openURL
@@ -148,10 +152,6 @@ struct TodayView: View {
     private var quietPrs: [WorkItem] {
         quietPrItems(store.workItems).filter { !dismissingPrIds.contains($0.id) }
     }
-    private var isEmpty: Bool {
-        store.loadedOnce && !store.failed && visibleActions.isEmpty && store.attention.isEmpty && store.reportDrafts.isEmpty && store.activeShifts.isEmpty && quietPrs.isEmpty
-    }
-
     init(
         client: OwnwardClient,
         openRoute: @escaping (Route) -> Void,
@@ -181,6 +181,29 @@ struct TodayView: View {
         }
     }
 
+    private func approveDraft(jobId: String, date: String) {
+        let key = "\(jobId):\(date)"
+        guard !writingDraftIds.contains(key) else { return }
+        writingDraftIds.insert(key)
+        Task {
+            defer { writingDraftIds.remove(key) }
+            do {
+                let r = try await client.approveReportDraft(jobId: jobId, date: date)
+                if r.ok {
+                    Haptics.success()
+                    toast = r.msg.isEmpty ? tr("已开始写入飞书，完成后自动收口", "Writing to Feishu; will auto-complete when done") : r.msg
+                    await store.refresh()
+                } else {
+                    Haptics.error()
+                    toast = r.msg.isEmpty ? tr("派发失败", "Dispatch failed") : r.msg
+                }
+            } catch {
+                Haptics.error()
+                toast = error.userMessage
+            }
+        }
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -189,7 +212,7 @@ struct TodayView: View {
 
                 // agent 状态：卡住的进对话，待收尾的进结论
                 if !store.attention.isEmpty || store.errors["attention"] != nil {
-                    SectionHeader(text: tr("agent 状态", "Agent status"))
+                    SectionHeader(text: tr("需要关注", "Needs attention"))
                     if let err = store.errors["attention"] { SectionErrorRow(text: err) }
                     ForEach(store.attention) { item in
                         AttentionRow(item: item) {
@@ -199,14 +222,18 @@ struct TodayView: View {
                 }
 
                 // 待你审的草稿（如日会周表草稿：预览、编辑、确认写入）
+                if let err = store.errors["drafts"] { SectionErrorRow(text: err) }
                 if !store.reportDrafts.isEmpty {
                     HStack {
-                        SectionHeader(text: tr("待你审的草稿", "Drafts to review"))
+                        SectionHeader(text: tr("待审草稿", "Drafts to review"))
                         Spacer()
                         Text(String(store.reportDrafts.count)).font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 16)
                     }
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(store.reportDrafts) { d in
+                            let draftKey = "\(d.jobId):\(d.date)"
+                            let draftBusy = writingDraftIds.contains(draftKey)
+                            let hasErr = !(d.lastError ?? "").isEmpty
                             VStack(alignment: .leading, spacing: 6) {
                                 Button {
                                     Haptics.tap()
@@ -214,11 +241,14 @@ struct TodayView: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 8) {
-                                            StatusDot(color: d.status == "writing" ? OW.accent : OW.warn)
+                                            StatusDot(color: d.status == "writing" ? OW.accent : (hasErr ? OW.danger : OW.warn))
                                             Text(d.title).font(.owBodyS.weight(.semibold)).foregroundStyle(OW.text).lineLimit(1)
                                             Spacer(minLength: 4)
-                                            Text(d.status == "writing" ? tr("写入中…", "Writing…") : tr("待审", "Pending"))
-                                                .font(.owLabelS).foregroundStyle(d.status == "writing" ? OW.accent : OW.warn)
+                                            Text(d.status == "writing" ? tr("写入中…", "Writing…") : (hasErr ? tr("写入失败", "Write failed") : tr("待审", "Pending")))
+                                                .font(.owLabelS).foregroundStyle(d.status == "writing" ? OW.accent : (hasErr ? OW.danger : OW.warn))
+                                        }
+                                        if let err = d.lastError, !err.isEmpty {
+                                            Text(err).font(.owLabelS).foregroundStyle(OW.danger).padding(.leading, 14)
                                         }
                                         if !d.diffSummary.isEmpty {
                                             Text(d.diffSummary).font(.owLabelS).foregroundStyle(OW.textDim).padding(.leading, 14)
@@ -234,12 +264,23 @@ struct TodayView: View {
 
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 14) {
+                                        if d.status != "writing" {
+                                            Button(draftBusy ? tr("写入中…", "Writing…") : (hasErr ? tr("重试写入飞书", "Retry Feishu write") : tr("写入飞书", "Write to Feishu"))) {
+                                                Haptics.tap()
+                                                approveDraft(jobId: d.jobId, date: d.date)
+                                            }
+                                            .font(.owLabel.weight(.semibold))
+                                            .foregroundStyle(OW.accent)
+                                            .disabled(draftBusy)
+                                            .tapTarget()
+                                        }
+
                                         Button(tr("看草稿", "View draft")) {
                                             Haptics.tap()
                                             openDraft(jobId: d.jobId, date: d.date)
                                         }
-                                        .font(.owLabel.weight(.semibold))
-                                        .foregroundStyle(OW.accent)
+                                        .font(.owLabel.weight(d.status == "writing" ? .semibold : .regular))
+                                        .foregroundStyle(d.status == "writing" ? OW.accent : OW.textDim)
                                         .tapTarget()
 
                                         if let s = d.docUrl, s.hasPrefix("http"), let u = URL(string: s) {
@@ -252,7 +293,7 @@ struct TodayView: View {
                                             .tapTarget()
                                         }
 
-                                        if d.status == "writing", let wid = d.writeTaskId, !wid.isEmpty {
+                                        if let wid = d.writeTaskId, !wid.isEmpty, d.status == "writing" || hasErr {
                                             Button(tr("查看写入任务", "View write task")) {
                                                 Haptics.tap()
                                                 openTask(wid)
@@ -282,6 +323,19 @@ struct TodayView: View {
                     .padding(.horizontal, 12).padding(.vertical, 3)
                 }
 
+                // 行动卡
+                let actions = visibleActions
+                if !actions.isEmpty || store.errors["actions"] != nil {
+                    SectionHeader(text: tr("待处理", "To do"))
+                    if let err = store.errors["actions"] { SectionErrorRow(text: err) }
+                    ForEach(actions) { a in
+                        TodayActionCard(action: a, client: client, openTask: openTask,
+                                        onState: { st in Task { if let m = await store.act(a, state: st) { toast = m } } },
+                                        onToast: { toast = $0 },
+                                        onChanged: { Task { await store.refresh() } })
+                    }
+                }
+
                 // 定时任务（仅展示当前生效 enabled=true 的 Shift，附完成状态并可点击进入最近一次运行记录）
                 let activeShifts = store.activeShifts
                 if !activeShifts.isEmpty {
@@ -290,7 +344,7 @@ struct TodayView: View {
                         Spacer()
                         Text(String(activeShifts.count)).font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 16)
                     }
-                    let shownShifts = shiftsExpanded ? activeShifts : Array(activeShifts.prefix(5))
+                    let shownShifts = shiftsExpanded ? activeShifts : Array(activeShifts.prefix(3))
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(shownShifts) { sh in
                             let latestTaskId = (sh.state.runningTaskId?.isEmpty == false ? sh.state.runningTaskId : nil)
@@ -314,8 +368,8 @@ struct TodayView: View {
                                 }
                             )
                         }
-                        if activeShifts.count > 5 {
-                            Button(shiftsExpanded ? tr("收起", "Collapse") : tr("展开其余 \(String(activeShifts.count - 5)) 项", "Show \(String(activeShifts.count - 5)) more")) {
+                        if activeShifts.count > 3 {
+                            Button(shiftsExpanded ? tr("收起", "Collapse") : tr("展开其余 \(String(activeShifts.count - 3)) 项", "Show \(String(activeShifts.count - 3)) more")) {
                                 Haptics.tap()
                                 withOWAnimation(.snappy) { shiftsExpanded.toggle() }
                             }
@@ -325,19 +379,6 @@ struct TodayView: View {
                     .padding(.vertical, 4)
                     .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
                     .padding(.horizontal, 12).padding(.vertical, 3)
-                }
-
-                // 行动卡
-                let actions = visibleActions
-                if !actions.isEmpty || store.errors["actions"] != nil {
-                    SectionHeader(text: tr("行动卡", "Action cards"))
-                    if let err = store.errors["actions"] { SectionErrorRow(text: err) }
-                    ForEach(actions) { a in
-                        TodayActionCard(action: a, client: client, openTask: openTask,
-                                        onState: { st in Task { if let m = await store.act(a, state: st) { toast = m } } },
-                                        onToast: { toast = $0 },
-                                        onChanged: { Task { await store.refresh() } })
-                    }
                 }
 
                 // 本周目标
@@ -453,7 +494,6 @@ struct TodayView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                 }
 
-                if isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }
                 Spacer(minLength: 24)
             }
             .padding(.top, 4)
@@ -512,16 +552,16 @@ struct TodayView: View {
     /// 页头：问候（daemon 时区的钟点）+ 「N 件待办」+ 日期
     private var header: some View {
         let now = Date()
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(TimeFormat.dayLabel(now, timezone: store.timezone)).font(.owBodyS).foregroundStyle(OW.textSecondary)
             if store.loadedOnce {
                 Text(todayHeadline(hour: TimeFormat.hour(now, timezone: store.timezone), count: pendingCount, failed: store.failed))
-                    .font(.owTitleM).foregroundStyle(pendingCount > 0 ? OW.text : (store.failed ? OW.warn : OW.textDim))
+                    .font(.owTitle).foregroundStyle(OW.text)
             } else {
                 Text(tr("正在整理今天的工作台…", "Putting today together…")).font(.owTitleM).foregroundStyle(OW.textDim)
             }
-            Text(TimeFormat.dayLabel(now, timezone: store.timezone)).caption()
         }
-        .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 6)
+        .padding(.horizontal, 18).padding(.vertical, 12)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
@@ -677,7 +717,6 @@ private struct ReportDraftSheet: View {
     @State private var text: String
     @State private var savedText: String
     @State private var busy = false
-    @State private var confirmWrite = false
     @State private var feedback: String?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -688,7 +727,30 @@ private struct ReportDraftSheet: View {
         _savedText = State(initialValue: draft.content)
     }
 
+    private func writeNow() {
+        guard !busy else { return }
+        Task {
+            busy = true
+            defer { busy = false }
+            if text != savedText {
+                guard let saved = try? await client.saveReportDraft(jobId: draft.jobId, date: draft.date, content: text), saved.ok else {
+                    feedback = tr("保存失败，未派发写入", "Save failed")
+                    return
+                }
+                savedText = text
+            }
+            if let r = try? await client.approveReportDraft(jobId: draft.jobId, date: draft.date), r.ok {
+                Haptics.success()
+                onChanged(r.msg.isEmpty ? tr("已开始写入飞书，完成后自动收口", "Writing to Feishu; will auto-complete when done") : r.msg)
+            } else {
+                Haptics.error()
+                feedback = tr("派发失败", "Dispatch failed")
+            }
+        }
+    }
+
     var body: some View {
+        let hasErr = !(draft.lastError ?? "").isEmpty
         NavigationStack {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("", selection: $editMode) {
@@ -698,7 +760,7 @@ private struct ReportDraftSheet: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
 
-                if !draft.diffSummary.isEmpty || (draft.docUrl?.hasPrefix("http") == true) || !(draft.sourceTaskId ?? "").isEmpty {
+                if !draft.diffSummary.isEmpty || (draft.docUrl?.hasPrefix("http") == true) || !(draft.sourceTaskId ?? "").isEmpty || !(draft.writeTaskId ?? "").isEmpty {
                     HStack(spacing: 12) {
                         if !draft.diffSummary.isEmpty {
                             Text(draft.diffSummary).font(.owLabelS).foregroundStyle(OW.textDim)
@@ -710,6 +772,12 @@ private struct ReportDraftSheet: View {
                                 .foregroundStyle(OW.accent)
                                 .buttonStyle(.plain)
                         }
+                        if let wid = draft.writeTaskId, !wid.isEmpty, draft.status == "writing" || hasErr {
+                            Button(tr("查看写入任务", "View write task")) { openTask(wid) }
+                                .font(.owLabelS)
+                                .foregroundStyle(OW.textDim)
+                                .buttonStyle(.plain)
+                        }
                         if let sid = draft.sourceTaskId, !sid.isEmpty {
                             Button(tr("生成记录", "Source run")) { openTask(sid) }
                                 .font(.owLabelS)
@@ -718,6 +786,9 @@ private struct ReportDraftSheet: View {
                         }
                     }
                     .padding(.horizontal)
+                }
+                if let err = draft.lastError, !err.isEmpty {
+                    Text(err).font(.owLabelS).foregroundStyle(OW.danger).padding(.horizontal)
                 }
                 if let feedback {
                     Text(feedback).font(.owLabelS).foregroundStyle(OW.warn).padding(.horizontal)
@@ -748,7 +819,7 @@ private struct ReportDraftSheet: View {
                             }
                         }
                     }
-                    .disabled(busy)
+                    .disabled(busy || draft.status == "writing")
 
                     Spacer()
 
@@ -768,13 +839,20 @@ private struct ReportDraftSheet: View {
                         .disabled(busy)
                     }
 
-                    if draft.status == "writing", let wid = draft.writeTaskId, !wid.isEmpty {
-                        Button(tr("查看写入任务", "View write task")) { openTask(wid) }
-                            .buttonStyle(.borderedProminent)
+                    if draft.status == "writing" {
+                        Text(tr("正在写入飞书，完成后自动收口", "Writing to Feishu; will auto-complete when done"))
+                            .font(.owLabelS)
+                            .foregroundStyle(OW.accent)
+                    } else if draft.status == "written" && text == savedText {
+                        Text(tr("已写入飞书", "Written to Feishu"))
+                            .font(.owLabelS)
+                            .foregroundStyle(OW.success)
                     } else {
-                        Button(tr("确认写入飞书文档", "Approve & write")) { confirmWrite = true }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(busy)
+                        Button(busy ? tr("写入中…", "Writing…") : (hasErr ? tr("重试写入飞书", "Retry Feishu write") : tr("写入飞书", "Write to Feishu"))) {
+                            writeNow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy)
                     }
                 }
                 .padding()
@@ -785,30 +863,6 @@ private struct ReportDraftSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(tr("关闭", "Close")) { dismiss() }
                 }
-            }
-            .confirmationDialog(tr("确认写入飞书文档？", "Write to Feishu doc?"), isPresented: $confirmWrite, titleVisibility: .visible) {
-                Button(tr("确定写入", "Confirm")) {
-                    Task {
-                        busy = true
-                        defer { busy = false }
-                        if text != savedText {
-                            guard let saved = try? await client.saveReportDraft(jobId: draft.jobId, date: draft.date, content: text), saved.ok else {
-                                feedback = tr("保存失败，未派发写入", "Save failed")
-                                return
-                            }
-                            savedText = text
-                        }
-                        if let r = try? await client.approveReportDraft(jobId: draft.jobId, date: draft.date), r.ok {
-                            onChanged(r.msg.isEmpty ? tr("已派发写入任务", "Write task dispatched") : r.msg)
-                            if let tid = r.taskId, !tid.isEmpty { openTask(tid) }
-                        } else {
-                            feedback = tr("派发失败", "Dispatch failed")
-                        }
-                    }
-                }
-                Button(tr("取消", "Cancel"), role: .cancel) {}
-            } message: {
-                Text(tr("将派发任务把这份已审阅草稿局部写入对应单元格并回读核验。", "This will dispatch a task to write the reviewed draft into the target cells and verify."))
             }
         }
     }

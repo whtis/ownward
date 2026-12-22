@@ -1,6 +1,7 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { readRunnerAttachment } from "../../runner/attachments.ts";
+import { stripCodexStdinHint } from "../../runner/codex-stderr.ts";
 import { AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, normalizeCodexContentImages } from "../../runner/agent-images.ts";
 import type { RunnerCommandRecord, RunnerReasonCode } from "../../runner/journals.ts";
 import type { ProviderEventInput, RunnerProvider } from "../../runner/server.ts";
@@ -11,6 +12,8 @@ import { forkCodexRollout } from "./fork.ts";
 import { readCodexAgentTools } from "../../agent-tools.ts";
 import { signalProcessTree } from "../../process-tree.ts";
 import { resolveSpawnCommand } from "../../spawn-command.ts";
+import { compactThresholdFor, type CompactConf } from "../../compact-policy.ts";
+import { BUILTIN_CODEX_CATALOG, codexCatalogFile, readCodexCatalog } from "../../codex-catalog.ts";
 
 type Event = ProviderEventInput;
 type Turn = { command: RunnerCommandRecord; proc?: Bun.Subprocess; queue: Queue; terminal: boolean; completion: Promise<void>; complete: () => void; interrupted: boolean; interrupting: boolean; timedOut: boolean; failure?: { reason: RunnerReasonCode; message: string }; temp?: string; started: boolean; outputDone?: Promise<void>; stderrDone?: Promise<void>; stderrTail: string; stderrEmitted: boolean; lastActivityAt: number; watchdog?: ReturnType<typeof setInterval>; snapshots: Map<string, string>; pendingDeltaId?: string; pendingDelta: string; pendingDeltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout> };
@@ -23,36 +26,88 @@ const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 const token = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v as number : 0;
 const nativeRefPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const now = () => new Date().toISOString();
-/** codex exec 见 stdin 不是终端就先在 stderr 说这一句（我们给的是 /dev/null，读到 EOF 立刻往下跑）：每轮都有，什么也不说明。
- *  留着它，本轮一失败它就成了唯一的「解释」，真正的退出原因被顶掉（2026-10-17 实撞：exit 143 只剩这一句） */
-const BENIGN_STDERR = /^Reading additional input from stdin\.\.\.[ \t]*\r?(?:\n|$)/gm;
 /** codex 工具路由被策略/沙箱拒单或执行出错时往 stderr 打的 Rust tracing 行：工具结果已交回模型继续处理；
  *  本轮最终 turn.completed 时绝不能在最终答复之后倒灌成 stderr 失败红框，否则连主助手都会误判成「没办成」（2026-12-06 20261206-ijqt 实撞）。 */
 const CODEX_TOOL_ROUTER_STDERR = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(?:ERROR|WARN|INFO)\s+codex_core::tools::router:.*(?:\r?\n|$)/gm;
 
 const PROJECT_DOC_BUDGET = 128 * 1024;
 
-function projectDocBudgetArgs(codexHome: string): string[] {
+type CodexTomlRead = { ok: boolean; data: Record<string, unknown>; missing: boolean };
+
+function readCodexConfigToml(codexHome: string): CodexTomlRead {
   try {
-    const config = Bun.TOML.parse(readFileSync(join(codexHome, "config.toml"), "utf8")) as Record<string, unknown>;
-    const budget = config.project_doc_max_bytes;
-    if (typeof budget === "number" && budget >= PROJECT_DOC_BUDGET) return [];
+    const parsed = Bun.TOML.parse(readFileSync(join(codexHome, "config.toml"), "utf8"));
+    return { ok: true, data: plain(parsed) ? parsed : {}, missing: false };
   } catch (error) {
-    // 不可读或解析失败时交给 CLI 处理原配置，避免误盖更大的值。
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+    return { ok: false, data: {}, missing: (error as NodeJS.ErrnoException).code === "ENOENT" };
   }
+}
+
+function projectDocBudgetArgs(toml: CodexTomlRead): string[] {
+  if (!toml.ok) {
+    // 不可读或解析失败时交给 CLI 处理原配置，避免误盖更大的值。
+    if (!toml.missing) return [];
+    return ["--config", `project_doc_max_bytes=${PROJECT_DOC_BUDGET}`];
+  }
+  const budget = toml.data.project_doc_max_bytes;
+  if (typeof budget === "number" && budget >= PROJECT_DOC_BUDGET) return [];
   return ["--config", `project_doc_max_bytes=${PROJECT_DOC_BUDGET}`];
 }
 
-export type CodexProviderOptions = { dataRoot?: string; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
+function positiveInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function codexEffectiveTomlField(data: Record<string, unknown>, key: string): unknown {
+  const profileName = typeof data.profile === "string" ? data.profile.trim() : "";
+  if (profileName && plain(data.profiles) && plain(data.profiles[profileName]) && key in data.profiles[profileName]) {
+    return data.profiles[profileName][key];
+  }
+  return data[key];
+}
+
+function lookupCodexContextWindow(codexHome: string, modelSlug: string | undefined, catalogJson: unknown): number {
+  if (!modelSlug) return 0;
+  const trimmed = modelSlug.trim();
+  const bare = trimmed.startsWith("codex/") ? trimmed.slice("codex/".length) : trimmed;
+  const hasCatalog = existsSync(codexCatalogFile(codexHome)) || (typeof catalogJson === "string" && !!catalogJson.trim());
+  const models = hasCatalog ? readCodexCatalog({ home: codexHome }).models : BUILTIN_CODEX_CATALOG;
+  const hit = models.find((m) => m.slug === trimmed) ?? models.find((m) => m.slug === bare);
+  return positiveInt(hit?.contextWindow);
+}
+
+/** Codex 走无状态 exec，无法轮间发 /compact；改为启动时按 Ownward 压缩策略透传原生 `model_auto_compact_token_limit`。
+ *  若用户已在 config.toml 配置了更严格的上限则尊重用户配置，绝不放宽。 */
+function codexAutoCompactArgs(
+  codexHome: string,
+  toml: CodexTomlRead,
+  optionModel: string | undefined,
+  kind: string | undefined,
+  conf: CompactConf | undefined,
+): string[] {
+  if (!conf || !conf.enabled) return [];
+  if (!toml.ok && !toml.missing) return [];
+  const data = toml.ok ? toml.data : {};
+  const configuredLimit = positiveInt(codexEffectiveTomlField(data, "model_auto_compact_token_limit"));
+  const configuredWindow = positiveInt(codexEffectiveTomlField(data, "model_context_window"));
+  const configuredModel = codexEffectiveTomlField(data, "model");
+  const effectiveModel = optionModel || (typeof configuredModel === "string" ? configuredModel : undefined);
+  const ctxWindow = configuredWindow || lookupCodexContextWindow(codexHome, effectiveModel, codexEffectiveTomlField(data, "model_catalog_json"));
+  const limit = compactThresholdFor({ providerId: "codex", kind, ctxWindow }, conf);
+  if (limit <= 0) return [];
+  if (configuredLimit > 0 && configuredLimit <= limit) return [];
+  return ["--config", `model_auto_compact_token_limit=${limit}`];
+}
+
+export type CodexProviderOptions = { dataRoot?: string; compactConfig?: () => CompactConf; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
 export class CodexRunnerProvider implements RunnerProvider {
   readonly id = CODEX_PROVIDER_ID; readonly version = "1.0.0"; readonly capabilities = CODEX_PROVIDER_CAPABILITIES;
   readonly metrics = { invalidLines: 0, droppedFrames: 0, notices: 0, aggregatedDeltas: 0 };
   private sessions = new Map<string, Session>(); private sequences = new Map<string, number>(); private closing = false;
-  private options: Required<Omit<CodexProviderOptions, "dataRoot">> & { dataRoot?: string };
+  private options: Required<Omit<CodexProviderOptions, "dataRoot" | "compactConfig">> & { dataRoot?: string; compactConfig?: () => CompactConf };
   constructor(private command: readonly string[] = ["codex"], private env: Record<string, string | undefined> = process.env, options: CodexProviderOptions = {}) {
     if (!command.length || command.some((x) => !x)) throw new Error("Codex command 非法");
-    this.options = { maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, processExitGraceMs: options.processExitGraceMs ?? 5_000, idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60_000, interruptGraceMs: options.interruptGraceMs ?? 5_000, deltaFlushMs: options.deltaFlushMs ?? 250, deltaMaxBytes: options.deltaMaxBytes ?? 512, dataRoot: options.dataRoot };
+    this.options = { maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, processExitGraceMs: options.processExitGraceMs ?? 5_000, idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60_000, interruptGraceMs: options.interruptGraceMs ?? 5_000, deltaFlushMs: options.deltaFlushMs ?? 250, deltaMaxBytes: options.deltaMaxBytes ?? 512, dataRoot: options.dataRoot, compactConfig: options.compactConfig };
   }
   readHistory(input: { nativeRef: string; providerHome?: string }) { return readCodexTranscriptAsync(input.nativeRef, input.providerHome, this.env.HOME); }
   async close() { await this.shutdown(); }
@@ -117,7 +172,14 @@ export class CodexRunnerProvider implements RunnerProvider {
       else delete env.CODEX_HOME;
       const agentTools = readCodexAgentTools(this.options.dataRoot, s.id);
       if (agentTools) Object.assign(env, agentTools.env);
-      const configArgs = [...projectDocBudgetArgs(this.codexHome(s.options)), ...(agentTools?.args ?? [])];
+      const codexHome = this.codexHome(s.options);
+      const toml = readCodexConfigToml(codexHome);
+      const compactConf = this.options.compactConfig?.();
+      const configArgs = [
+        ...projectDocBudgetArgs(toml),
+        ...codexAutoCompactArgs(codexHome, toml, s.options.model, agentTools?.kind, compactConf),
+        ...(agentTools?.args ?? []),
+      ];
       const args = resolveSpawnCommand(buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, configArgs, agentTools?.noShell), { env });
       let proc: Bun.Subprocess;
       try { proc = Bun.spawn(args, { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32" }); }
@@ -205,7 +267,7 @@ export class CodexRunnerProvider implements RunnerProvider {
     }
     this.metrics.droppedFrames++; this.logDrop(t, `unknown-item:${kind}`);
   }
-  private flushStderr(t: Turn, completed = false): void { const tail = t.stderrTail.replace(BENIGN_STDERR, ""); if (!tail.trim() || t.stderrEmitted || t.terminal) return; t.stderrEmitted = true;
+  private flushStderr(t: Turn, completed = false): void { const tail = stripCodexStdinHint(t.stderrTail); if (!tail.trim() || t.stderrEmitted || t.terminal) return; t.stderrEmitted = true;
     // 锁冲突要排在最前：它的 stderr 里带 "thread/resume failed"，被裸 `resume` 一匹配就成了
     // resume_not_found，而两者的处置完全相反（找不到→新开会话；被占用→先释放持有者）。
     const category = /already has an active writer|thread-store conflict/i.test(tail) ? "lock_conflict" : /auth|login|credential|token expired/i.test(tail) ? "auth_expired" : /rate.?limit|429/i.test(tail) ? "rate_limited" : /thread.*not found|rollout.*not found|resume.*not found/i.test(tail) ? "resume_not_found" : "stderr";

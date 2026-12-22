@@ -8,9 +8,8 @@ import type { DevImage } from "./types.ts";
 // btw=true 表示 /btw 补充——不打断当前轮，仅作为下一轮的前置背景。
 // id 是这条排队消息的稳定身份。客户端手里的队列是轮询快照，撤回只能按 id 认人：
 // 按下标撤会在快照过期时删掉另一条，而且神不知鬼不觉（SELF.md 规则 11）。
-// clientMutationId 只用来防重复入队（客户端重试同一条消息），不带进下发的 turn——
-// 一次 flush 会把多条合并成一帧，多个 id 无法对应到同一个 command。例外 solo：独占一帧，id 跟着带下去。
-export interface QueuedItem { id: string; text: string; images: DevImage[]; btw: boolean; clientMutationId?: string; solo?: boolean; }
+// solo 独占一帧，id 原样进 bridge。合并帧只在 bridge 里保留每条原始输入和 id 的联合散列供重试。
+export interface QueuedItem { id: string; taskId?: string; text: string; images: DevImage[]; btw: boolean; btwPrefix?: string; clientMutationId?: string; solo?: boolean; }
 // 回传客户端的精简视图（不含 base64 图片体，只给张数）
 export interface QueuedView { id: string; text: string; btw: boolean; images: number; }
 
@@ -20,18 +19,27 @@ export function newQueuedId(): string { return `q${Date.now().toString(36)}-${(q
 
 /** 忙时消息进队列的统一处理：识别 /btw 前缀（去前缀 + 打标记），并发一个稳定 id */
 export function parseQueued(text: string, images: DevImage[] = [], clientMutationId?: string, solo?: boolean): QueuedItem {
-  const btw = /^\/btw\s+/i.test(text);
-  return { id: newQueuedId(), text: btw ? text.replace(/^\/btw\s+/i, "") : text, images, btw, ...(clientMutationId ? { clientMutationId } : {}), ...(solo ? { solo: true } : {}) };
+  const prefix = /^\/btw\s+/i.exec(text)?.[0] ?? "";
+  return { id: newQueuedId(), text: text.slice(prefix.length), images, btw: !!prefix,
+    ...(prefix && clientMutationId ? { btwPrefix: prefix } : {}), ...(clientMutationId ? { clientMutationId } : {}), ...(solo ? { solo: true } : {}) };
+}
+
+/** 重试按用户原文和附件比对。旧队列没有存 /btw 的大小写和空白，按标准写法恢复。 */
+export function serializedQueuedInput(item: QueuedItem): string {
+  const prefix = item.btw ? item.btwPrefix ?? "/btw " : "";
+  return JSON.stringify({ text: prefix + item.text, images: item.images });
 }
 
 /** 从队列头切出「这一轮要发的一段」。
  *  斜杠命令必须独占一帧——CC 只在整条消息就是命令时才解释它，混进合并文本里就退化成普通文字。
  *  切法：队首是命令就只发它；否则发到下一条命令之前为止。剩下的留在队列里，下一轮继续发。 */
-export function sliceQueue(items: QueuedItem[]): { batch: QueuedItem[]; rest: QueuedItem[] } {
+export function sliceQueue(items: QueuedItem[], legacyTaskId?: string): { batch: QueuedItem[]; rest: QueuedItem[] } {
   const isCmd = (i: QueuedItem) => i.solo === true || (!i.btw && /^\/\S/.test(i.text.trim()));
   if (!items.length) return { batch: [], rest: [] };
   if (isCmd(items[0])) return { batch: [items[0]], rest: items.slice(1) };
-  const n = items.findIndex(isCmd);
+  // 一个原生会话可绑定多个任务。回执与快照属于单个任务，不跨任务合并或重排。
+  const taskId = items[0].taskId ?? legacyTaskId;
+  const n = items.findIndex((item) => isCmd(item) || (item.taskId ?? legacyTaskId) !== taskId);
   return n < 0 ? { batch: items, rest: [] } : { batch: items.slice(0, n), rest: items.slice(n) };
 }
 
@@ -76,6 +84,8 @@ export class SessionInputQueueStore {
       if (!q || typeof q.sessionId !== "string" || !q.sessionId || !Array.isArray(q.items)) throw new Error("session input queue 条目非法");
       if (q.pendingBatch !== undefined && (!q.pendingBatch || typeof q.pendingBatch.commandId !== "string" || !q.pendingBatch.commandId || !Number.isSafeInteger(q.pendingBatch.ownerPid) || q.pendingBatch.ownerPid <= 0 || !Array.isArray(q.pendingBatch.items) || !q.pendingBatch.items.length)) throw new Error("session input queue 批次非法");
       for (const i of [...q.items, ...(q.pendingBatch?.items ?? [])]) if (!i || typeof i.id !== "string" || !i.id || typeof i.text !== "string" || typeof i.btw !== "boolean"
+        || (i.taskId !== undefined && (typeof i.taskId !== "string" || !i.taskId))
+        || (i.btwPrefix !== undefined && (!i.btw || typeof i.btwPrefix !== "string" || !/^\/btw\s+$/i.test(i.btwPrefix)))
         || (i.clientMutationId !== undefined && (typeof i.clientMutationId !== "string" || !i.clientMutationId))
         || (i.solo !== undefined && typeof i.solo !== "boolean")
         || !Array.isArray(i.images) || i.images.some((im: any) => !im || typeof im.media_type !== "string" || typeof im.data !== "string")) throw new Error("session input queue 消息非法");
@@ -109,21 +119,33 @@ export class SessionInputQueueStore {
     return this.empty() ? undefined : this.read().queues.find((q) => q.sessionId === sessionId)?.pendingBatch;
   }
   sessions(): string[] { return this.empty() ? [] : this.read().queues.map((q) => q.sessionId); }
-  push(sessionId: string, item: QueuedItem): void {
+  push(sessionId: string, item: QueuedItem, legacyTaskId = sessionId): void {
     return this.mutate(() => {
       const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId) ?? (store.queues.push({ sessionId, items: [] }), store.queues.at(-1)!);
       // 客户端重试同一条消息不该排两遍（bridge 那边对已下发的 turn 也是按 clientMutationId 去重）
-      if (item.clientMutationId && [...queue.items, ...(queue.pendingBatch?.items ?? [])].some((i) => i.clientMutationId === item.clientMutationId)) return;
+      if (item.clientMutationId) {
+        const prior = [...queue.items, ...(queue.pendingBatch?.items ?? [])].find((i) =>
+          i.clientMutationId === item.clientMutationId && (i.taskId ?? legacyTaskId) === (item.taskId ?? legacyTaskId));
+        if (prior) {
+          if (serializedQueuedInput(prior) !== serializedQueuedInput(item)) {
+            throw Object.assign(new Error("请求号已用于内容不同的排队消息，请刷新后重试"), { code: "SESSION_MUTATION_CONFLICT" });
+          }
+          return;
+        }
+      }
       if (queue.items.length + (queue.pendingBatch?.items.length ?? 0) >= QUEUE_MAX_ITEMS) throw Object.assign(new Error(`排队消息已达上限 ${QUEUE_MAX_ITEMS} 条`), { code: "SESSION_QUEUE_FULL" });
       queue.items.push(item); this.write(store);
     });
   }
   /** Claim one batch before IPC; only proof of rejection lets us restore it. */
-  beginBatch(sessionId: string, commandId: string): QueuedItem[] {
+  beginBatch(sessionId: string, commandId: string, taskIds?: readonly string[]): QueuedItem[] {
     return this.mutate(() => {
       const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
       if (!queue?.items.length || queue.pendingBatch) return [];
-      const { batch, rest } = sliceQueue(queue.items);
+      // 旧队列沿用原先的第一个任务；已记录归属的输入若遇到解绑，留在原位供用户撤回。
+      const taskId = queue.items[0].taskId;
+      if (taskId && taskIds && !taskIds.includes(taskId)) throw new Error("排队消息所属任务已不在当前会话");
+      const { batch, rest } = sliceQueue(queue.items, taskIds?.[0] ?? sessionId);
       queue.items = rest;
       queue.pendingBatch = { commandId, ownerPid: process.pid, items: batch };
       this.write(store);

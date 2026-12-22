@@ -1,6 +1,6 @@
-// 两个读数：上下文占用（ctx）与订阅额度。ctx 贴着输入框底栏；额度（W6 起）画在左轨底部两条 3px 的条（QuotaBars），抽屉任务页仍有文字版。
-// 额度 60s 拉一次（/api/usage 要打外网读窗口），拿不到就不画：空着比错数字好。
-// ctx 窗口：优先 provider 回报的 ctxWindow；没有时按模型名估（haiku 200k，其余 1M）——同旧 web ctxWindowOf；codex 不换算百分比。
+// 上下文占用贴着输入框。账号额度按引擎读取，侧栏跟随派发默认值，任务抽屉跟随该会话。
+// ctx 窗口：优先使用 provider 回报的真实 ctxWindow（Claude / Antigravity / CodeBuddy / pi 均支持）；
+// 未回报窗口时仅 Claude 按模型名估算（haiku 200k，其余 1M），其余引擎只展示绝对 token 不硬猜百分比。
 import { signal } from "@preact/signals";
 import { getJSON } from "../api.ts";
 import { afterFirstScreen } from "../first-screen.ts";
@@ -8,11 +8,19 @@ import { t } from "../i18n.ts";
 import { formatTime } from "../time.ts";
 import type { DevMessages, UsageResponse, UsageWindow } from "../types.ts";
 
-export const usage = signal<UsageResponse | null>(null);
+// undefined 表示首次加载，null 表示本次获取失败，不沿用上次的读数。
+export const usage = signal<UsageResponse | null | undefined>(undefined);
 let usageTimer: ReturnType<typeof setInterval> | undefined;
 export function startUsage() {
   if (usageTimer) return;
-  const load = () => { if (!document.hidden) getJSON<UsageResponse>("/api/usage").then((u) => { usage.value = u; }, () => { /* 拿不到就不画 */ }); };
+  const load = async () => {
+    if (document.hidden) return;
+    try {
+      usage.value = await getJSON<UsageResponse>("/api/usage", { signal: AbortSignal.timeout(30_000) });
+    } catch {
+      usage.value = null;
+    }
+  };
   // /api/usage 要打外网读窗口，慢：等首屏主数据先走（first-screen.ts）
   afterFirstScreen(load);
   usageTimer = setInterval(load, 60_000);
@@ -21,10 +29,13 @@ export function startUsage() {
 export function ctxInfo(dev: Pick<DevMessages, "ctxTokens" | "ctxWindow" | "model" | "backend">): { text: string; tone: "" | "warn" | "bad"; title: string } | null {
   if (!dev?.ctxTokens) return null;
   const kb = `ctx ${(dev.ctxTokens / 1000).toFixed(0)}k`;
-  if (dev.backend && dev.backend !== "claude") return { text: kb, tone: "", title: "上下文占用（codex 窗口不换算）" };
-  const win = dev.ctxWindow && dev.ctxWindow > 0 ? dev.ctxWindow : /haiku/i.test(dev.model || "") ? 200_000 : 1_000_000;
+  const reportedWin = dev.ctxWindow && dev.ctxWindow > 0 ? dev.ctxWindow : 0;
+  if (!reportedWin && dev.backend && dev.backend !== "claude") {
+    return { text: kb, tone: "", title: "上下文占用（当前引擎未回报窗口大小）" };
+  }
+  const win = reportedWin || (/haiku/i.test(dev.model || "") ? 200_000 : 1_000_000);
   const pct = Math.round((dev.ctxTokens / win) * 100);
-  return { text: `${kb} · ${pct}%`, tone: pct >= 90 ? "bad" : pct >= 70 ? "warn" : "", title: t("上下文占用（窗口 {0}k{1}，超阈值会自动压缩）", win / 1000, dev.ctxWindow ? "" : t("，按模型估算")) };
+  return { text: `${kb} · ${pct}%`, tone: pct >= 90 ? "bad" : pct >= 70 ? "warn" : "", title: t("上下文占用（窗口 {0}k{1}，超阈值会自动压缩）", Math.round(win / 1000), reportedWin ? "" : t("，按模型估算")) };
 }
 
 export function CtxPill({ dev, quiet }: { dev: DevMessages; quiet?: boolean }) {
@@ -39,29 +50,54 @@ function eta(iso?: string): string {
   const m = Math.round(ms / 60000), d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
   return d ? `${d}d${h ? `${h}h` : ""}` : h ? `${h}h${mm ? `${mm}m` : ""}` : `${mm}m`;
 }
-/** quiet：拿不到就什么都不画（输入框底栏）；抽屉里画一个「—」表示「没有读数」 */
-export function UsagePill({ provider, quiet }: { provider: string; quiet?: boolean }) {
-  const u = provider === "claude" || provider === "codex" ? usage.value?.[provider] : null;
-  if (!u?.windows?.length) return quiet ? null : <span class="nx-dim">—</span>;
-  const worst = Math.max(...u.windows.map((w) => Number(w.percent) || 0));
-  const text = u.windows.map((w) => { const e = eta(w.resetsAt); return `${w.label} ${Math.round(w.percent)}%${e ? `(${e})` : ""}`; }).join(" · ");
-  const title = u.windows.map((w) => `${w.label} ${Math.round(w.percent)}%${w.resetsAt ? ` · ${formatTime(w.resetsAt, "short")}` : ""}`).join("；");
-  return <span class="nx-meter mono" data-tone={worst >= 90 ? "bad" : worst >= 70 ? "warn" : undefined} title={title}>{t("额度")} {text}</span>;
+
+function hasAccountQuota(provider: string): provider is "claude" | "codex" {
+  return provider === "claude" || provider === "codex";
 }
 
-/** 轨底那两条额度条取哪家的窗口：有 Claude 读数用 Claude（5h / 周），否则 Codex；最多两条 */
-export function quotaWindows(u: UsageResponse | null | undefined): UsageWindow[] {
-  const p = u?.claude?.windows?.length ? u.claude : u?.codex?.windows?.length ? u.codex : null;
-  return (p?.windows || []).slice(0, 2);
+/** /api/usage 只有两家账号的已用比例。自动、未接入或无数据时不借用另一家的窗口。 */
+export function quotaWindows(u: UsageResponse | null | undefined, provider: string): UsageWindow[] {
+  if (!u || u.ok === false || !hasAccountQuota(provider)) return [];
+  const windows = u[provider]?.windows;
+  if (!Array.isArray(windows)) return [];
+  return windows.filter((w) => typeof w?.label === "string" && w.label.trim()
+    && Number.isFinite(w.percent) && w.percent >= 0 && w.percent <= 100).slice(0, 2);
 }
-/** 左轨底部两条 3px 额度条（DESIGN §6 轨）：`--text-tertiary` 填充、不上色不报警，详情在 title 里；拿不到读数就什么都不画 */
-export function QuotaBars() {
-  const ws = quotaWindows(usage.value);
-  if (!ws.length) return null;
-  const title = ws.map((w) => { const e = eta(w.resetsAt); return `${w.label} ${Math.round(w.percent)}%${e ? `（${e}）` : ""}`; }).join(" · ");
+
+function windowLabel(label: string) {
+  const days = /^(\d+)天$/.exec(label);
+  return days ? t("{0}天", days[1]) : t(label);
+}
+
+export function UsagePill({ provider, quiet }: { provider: string; quiet?: boolean }) {
+  const ws = quotaWindows(usage.value, provider);
+  if (!ws.length) return quiet ? null : <span class="nx-dim">—</span>;
+  const worst = Math.max(...ws.map((w) => w.percent));
+  const text = ws.map((w) => { const e = eta(w.resetsAt); return `${windowLabel(w.label)} ${w.percent}%${e ? `(${e})` : ""}`; }).join(" · ");
+  const title = ws.map((w) => `${windowLabel(w.label)} ${w.percent}%${w.resetsAt ? ` · ${formatTime(w.resetsAt, "short")}` : ""}`).join("；");
+  return <span class="nx-meter mono" data-tone={worst >= 90 ? "bad" : worst >= 70 ? "warn" : undefined} title={title}>{t("已用")} {text}</span>;
+}
+
+export function QuotaBars({ provider }: { provider: string }) {
+  if (!provider) return <span>{t("跟随角色")}</span>;
+  if (!hasAccountQuota(provider)) return <span>{t("暂无额度数据")}</span>;
+  const u = usage.value;
+  const ws = quotaWindows(u, provider);
   return (
-    <div class="nx-quota" title={t("额度：{0}", title)} aria-label={t("额度：{0}", title)} role="img">
-      {ws.map((w) => <div key={w.label} class="nx-quota-bar"><i style={`width:${Math.max(0, Math.min(100, Math.round(Number(w.percent) || 0)))}%`} /></div>)}
-    </div>
+    <>
+      <span class="nx-quota-label">{t("账号额度")}{ws.length > 0 && <span>{t("已用")}</span>}</span>
+      {!ws.length ? <span>{u === undefined ? t("加载中…") : t("暂无数据")}</span> :
+        <span class="nx-quota-values">
+          {ws.map((w) => {
+            const reset = formatTime(w.resetsAt, "short");
+            return (
+              <span key={w.label} class="nx-quota-window" title={reset ? t("{0} 重置", reset) : undefined}>
+                <span>{windowLabel(w.label)}</span> <b>{w.percent}%</b>
+                <span class="nx-quota-bar" aria-hidden="true"><i style={{ width: `${w.percent}%` }} /></span>
+              </span>
+            );
+          })}
+        </span>}
+    </>
   );
 }

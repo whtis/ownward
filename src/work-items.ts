@@ -10,6 +10,7 @@
 // 线程：只有角色主会话按人的每一问切成 thread 卡（splitThreads），只有最后一条线程跟着会话状态走，更早的一律「有结论」；
 // V3 之前就有的主会话（startedAt 早于 work-items.json 的 since）不上看板。
 // 派出去的任务不切：人在里面追问 / 纠正多少轮都是同一件事，一张卡，标题留派发原话、结论取最后一问的答复（2026-11-06 用户定）。
+import { WorkSnapshots, type WorkVersion } from "./work/snapshots.ts";
 import { threadParents } from "./assistant-thread-parents.ts";
 import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
 import { dirname, join } from "path";
@@ -61,6 +62,8 @@ export interface WorkItem {
   decisionIds?: string[];
   nodes: WorkNode[];
   /** 一句结论：角色带回的结论优先；人自己说的最后一句不当结论 */
+  shiftAlert?: boolean;
+  prState?: string;
   conclusion: string;
   lastAt: number;
   startedAt?: string;
@@ -97,13 +100,13 @@ export interface WorkItem {
   };
 }
 export interface WorkColumns { "needs-you": number; running: number; done: number }
-export interface WorkItemsPayload { items: WorkItem[]; columns: WorkColumns; generatedAt: string; pinned?: import("./pinned-sessions.ts").PinnedSession[]; archivedCount?: number; deskActiveCount?: number }
+export interface WorkItemsPayload extends Partial<WorkVersion> { items: WorkItem[]; columns: WorkColumns; generatedAt: string; pinned?: import("./pinned-sessions.ts").PinnedSession[]; archivedCount?: number; deskActiveCount?: number }
 /** SSE `work` 帧：仍带整份 items；since = 上一帧广播的 generatedAt（连上时的首帧为 null）。
  *  客户端手里那份的 generatedAt 等于 since 才能只合并增量，对不上就整份替换 */
 export interface WorkItemsFrame extends WorkItemsPayload { since: string | null }
 /** GET /api/work/items?since=<generatedAt>：since 那一刻之后变了 / 新出现的卡 + 消失的 id + 当前三列计数。
  *  reset=true：服务端已经没有 since 那一刻的记录（太久 / daemon 重启过），items 是整份，客户端整份替换、不合并 */
-export interface WorkItemsDelta { items: WorkItem[]; removed: string[]; columns: WorkColumns; generatedAt: string; since: string; reset: boolean }
+export interface WorkItemsDelta extends Partial<WorkVersion> { items: WorkItem[]; removed: string[]; columns: WorkColumns; generatedAt: string; since: string; reset: boolean }
 
 /** 会话里的一条消息（来自会话索引；ord = 它在会话消息列表里的序号，稳定） */
 export interface ConvoMsg { ord: number; role: string; text: string; ts: string }
@@ -769,7 +772,7 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       const isAsArchived = !!archivedIso && (!lastAt || lastAt <= archivedMs);
       // 已归档的主助手事卡移出活跃看板（与已归档任务同口径）；在跑、等你决策或仍有未归档子任务时恢复显示
       if (isAsArchived && state.key !== "run" && state.key !== "ask" && childCards.length === 0) continue;
-      const reply = [...g.items].reverse().find((m) => !m.error && m.text);
+      const reply = [...g.items].reverse().find((m) => (state.key === "warn" ? m.shift?.status === "alert" : !m.error) && m.text);
       const pendingAsk = g.items.some((m) => m.ask && !resolved.has(m.id));
       const wm = watermarkOf(id);
       // 多派发父卡下的各子任务已在子行单独计未读，不把派发回执与回传报告重复叠进父卡数字角标
@@ -788,7 +791,7 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       const seenIt = !manual && seenAt(id, ownLastAt);
       if (state.key === "run") Object.assign(it, { column: "running", reason: state.label, acts: [] });
       else if (state.key === "ask") Object.assign(it, { column: "needs-you", reason: state.label, acts: [pendingAsk ? "choose" : "assistant"] });
-      else if (state.key === "warn" && !seenIt) Object.assign(it, { column: "needs-you", reason: state.label, acts: ["assistant", "seen"] });
+      else if (state.key === "warn" && !seenIt) Object.assign(it, { shiftAlert: true, column: "needs-you", reason: state.label, acts: ["assistant", "seen"] });
       else if (state.key === "bad" && !seenIt) Object.assign(it, { ...failedCard(ownLastAt), reason: state.label, acts: ["assistant", "seen"] });
       finish(it, false);
     }
@@ -802,7 +805,7 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
     if (!reason) continue;
     const id = `pr:${p.repo}#${p.number}`, lastAt = Date.parse(p.updatedAt) || 0, dismissed = store.dismissed?.[id]?.reason === reason;
     const column: WorkColumn = "done";
-    out.push({ id, kind: "pr", column, title: oneLine(p.title, 90), headline: workHeadline("pr", p.title), who: { roleName: "", project: p.repo }, pending: 0,
+    out.push({ id, kind: "pr", column, prState: p.bucket === "review" ? "review" : p.state, title: oneLine(p.title, 90), headline: workHeadline("pr", p.title), who: { roleName: "", project: p.repo }, pending: 0,
       lastAt, nodes: [], reason, conclusion: "", links: { sessionId: "", url }, seen: dismissed, fresh: false, acts: ["prLink", "seen"],
       ...(!dismissed ? { aged: "pr" as const } : {}) });
   }
@@ -1274,7 +1277,7 @@ export async function workItemsDelta(sinceRaw: string, role = ""): Promise<WorkI
   if (!Number.isFinite(since)) return null;
   const snap = await workItemsSnapshot();
   const prev = historyAt(since), scoped = filterByRole(snap.items, role);
-  const base = { columns: workColumns(scoped), generatedAt: snap.generatedAt, since: sinceRaw };
+  const base = { instanceId: snap.instanceId, revision: snap.revision, columns: workColumns(scoped), generatedAt: snap.generatedAt, since: sinceRaw };
   if (!prev) {
     // 规则 9：不知道这段时间消失了什么，就明说 reset，给整份，不假装是增量
     log(`work-items: ?since=${sinceRaw} 早于保留的投影记录，回整份（reset）`);
@@ -1285,54 +1288,46 @@ export async function workItemsDelta(sinceRaw: string, role = ""): Promise<WorkI
   const removed = role ? [...d.removed, ...d.changed.filter((it) => !inRole.has(it.id)).map((it) => it.id)] : d.removed;
   return { items: out, removed, ...base, reset: false };
 }
-/** 测试用：清掉投影历史与缓存 */
-export function resetWorkHistoryForTest(): void { history.length = 0; cache = null; }
+const snapshots = new WorkSnapshots(projectSnapshot, remember);
+/** 清空缓存不改变当前 daemon 的实例号和版本序列。 */
+export function resetWorkHistoryForTest(): void { history.length = 0; snapshots.invalidate(); }
 
-let cache: { at: number; started: number; value: WorkItemsPayload } | null = null, inflight: Promise<WorkItemsPayload> | null = null;
-/** 当前整份投影。1s 内重复调用合并（多端同时拉、SSE 节流都落在这里）；fresh = 不用缓存、也不搭还在算的那一趟
- *  （那一趟可能开始于刚才的变化之前——SSE 首帧搭它，实测少了 PR 卡），自己从头算一份。晚开始的结果才许覆盖缓存 */
-export async function workItemsSnapshot(opts: { fresh?: boolean; maxAgeMs?: number } = {}): Promise<WorkItemsPayload> {
-  const now = Date.now();
-  if (!opts.fresh && cache && now - cache.at < (opts.maxAgeMs ?? 1_000)) return cache.value;
-  if (!opts.fresh && inflight) return inflight;
-  const run: Promise<WorkItemsPayload> = (async () => {
-    const s = await sources(now);
-    const { withCollaboration } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts"), { loadTasks } = await import("./dispatch.ts");
-    const tasksAll = loadTasks();
-    const pendingList = await pendingSignoffs();
-    const base = await withDiffstat(withRoleColors(withSignoffs(projectWorkItems(s.recent, s.st, s.prs, s.store, now), pendingList), await roleColors(now)));
-    const collab = withAssistantCollaboration(withCollaboration(base, tasksAll, readLedger(), s.store), s.st, s.store, now);
-    const items = (await withRoomItems(collab, pendingList, s.store)).sort((x, y) => y.lastAt - x.lastAt);
-    const { listPinned } = await import("./pinned-sessions.ts");
-    const { archivedSessions } = await import("./archived-sessions.ts");
-    const { listRoomSummaries } = await import("./rooms/store.ts");
-    const archived = archivedSessions();
-    const deskActiveCount = computeDeskActiveCount(items, s.st, s.recent, archived);
-    const taskLastAt = new Map(s.rows.map((r) => [r.id, r.lastAt]));
-    const archivedRoomIds = new Set(
-      isRoomsLabEnabled()
-        ? listRoomSummaries({ includeArchived: true, dataRoot: DATA }).filter((r) => r.archived).map((r) => r.id)
-        : [],
-    );
-    let rawPinned: Awaited<ReturnType<typeof listPinned>> = [];
-    try {
-      rawPinned = listPinned();
-    } catch (e) {
-      log(`pinned-sessions read failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
-    const pinned = rawPinned.filter((p) => {
-      if (p.kind === "room") return !archivedRoomIds.has(p.ref);
-      if (p.kind !== "task") return true;
-      const archAt = archived[p.ref];
-      return archAt === undefined || (taskLastAt.get(p.ref) ?? p.pinnedAt) > archAt;
-    });
-    const value: WorkItemsPayload = { items, columns: workColumns(items), generatedAt: new Date(now).toISOString(), pinned, archivedCount: s.archivedCount, deskActiveCount };
-    if (!cache || cache.started <= now) cache = { at: Date.now(), started: now, value };
-    remember(value);
-    return value;
-  })().finally(() => { if (inflight === run) inflight = null; });
-  inflight = run;
-  return run;
+export function workItemsSnapshot(opts: { fresh?: boolean; maxAgeMs?: number } = {}) {
+  return snapshots.read(opts);
+}
+
+async function projectSnapshot(now: number) {
+  const s = await sources(now);
+  const { withCollaboration } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts"), { loadTasks } = await import("./dispatch.ts");
+  const tasksAll = loadTasks();
+  const pendingList = await pendingSignoffs();
+  const base = await withDiffstat(withRoleColors(withSignoffs(projectWorkItems(s.recent, s.st, s.prs, s.store, now), pendingList), await roleColors(now)));
+  const collab = withAssistantCollaboration(withCollaboration(base, tasksAll, readLedger(), s.store), s.st, s.store, now);
+  const items = (await withRoomItems(collab, pendingList, s.store)).sort((x, y) => y.lastAt - x.lastAt);
+  const { listPinned } = await import("./pinned-sessions.ts");
+  const { archivedSessions } = await import("./archived-sessions.ts");
+  const { listRoomSummaries } = await import("./rooms/store.ts");
+  const archived = archivedSessions();
+  const deskActiveCount = computeDeskActiveCount(items, s.st, s.recent, archived);
+  const taskLastAt = new Map(s.rows.map((r) => [r.id, r.lastAt]));
+  const archivedRoomIds = new Set(
+    isRoomsLabEnabled()
+      ? listRoomSummaries({ includeArchived: true, dataRoot: DATA }).filter((r) => r.archived).map((r) => r.id)
+      : [],
+  );
+  let rawPinned: Awaited<ReturnType<typeof listPinned>> = [];
+  try {
+    rawPinned = listPinned();
+  } catch (e) {
+    log(`pinned-sessions read failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const pinned = rawPinned.filter((p) => {
+    if (p.kind === "room") return !archivedRoomIds.has(p.ref);
+    if (p.kind !== "task") return true;
+    const archAt = archived[p.ref];
+    return archAt === undefined || (taskLastAt.get(p.ref) ?? p.pinnedAt) > archAt;
+  });
+  return { items, columns: workColumns(items), pinned, archivedCount: s.archivedCount, deskActiveCount };
 }
 
 /** task 卡带上 diffstat（work-diffstat.ts：按任务缓存、最多 3 个并发、在跑的 30s 复用、结束的只在 lastAt 变了才重算）。
@@ -1514,7 +1509,7 @@ async function withRoomItems(items: WorkItem[], signoffs: readonly PendingSignof
 
 /** 配置热更新（例如切换实验室开关）后主动清空内存缓存，让下一次快照与 SSE 立即反映新状态。 */
 export function invalidateWorkItemsCache(): void {
-  cache = null;
+  snapshots.invalidate();
 }
 
 /** POST /api/work/items/seen：仅记录已读水位，绝不顺手归档主助手事卡（读态与生命周期彻底解耦） */
@@ -1522,7 +1517,7 @@ export async function markWorkItemsSeen(ids: string[]): Promise<{ marked: string
   const snap = await workItemsSnapshot({ fresh: true }), now = Date.now();
   const r = markSeen(loadSeenStore(DATA, now), snap.items, ids, now);
   saveSeenStore(r.store);
-  cache = null;
+  snapshots.invalidate();
   notifyWorkChanged("seen");
   return { marked: r.marked, missing: r.missing };
 }
@@ -1565,7 +1560,7 @@ export async function markWorkItemsUnread(ids: string[]): Promise<{ marked: stri
       for (const k of askKeys) setThreadArchived(k, false, DATA);
     } catch (e) { log(`work-items: 取消归档主助手卡片失败（${e instanceof Error ? e.message : e}）`); }
   }
-  cache = null;
+  snapshots.invalidate();
   notifyWorkChanged("unread");
   return { marked: r.marked, missing: r.missing };
 }
@@ -1576,7 +1571,7 @@ export async function markAllWorkItemsSeen(opts: { ids?: readonly string[]; incl
   const r = markSeenAll(loadSeenStore(DATA, now), snap.items, now, opts);
   if (r.marked.length > 0) {
     saveSeenStore(r.store);
-    cache = null;
+    snapshots.invalidate();
     notifyWorkChanged("seen-all");
   }
   return { marked: r.marked, preservedActionCount: r.preservedActionCount };
@@ -1595,7 +1590,7 @@ export function clearManualUnread(ids: readonly string[], root = DATA): boolean 
   if (!changed) return false;
   saveSeenStore({ ...store, ...(Object.keys(unread).length ? { unread } : { unread: undefined }) }, root);
   if (root === DATA) {
-    cache = null;
+    snapshots.invalidate();
     notifyWorkChanged("unread-cleared");
   }
   return true;

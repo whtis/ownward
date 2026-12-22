@@ -39,12 +39,39 @@ export const ROLE_TEMPLATES = [
 ] as const;
 
 export const TARGET_LABEL: Record<string, string> = { principles: "原则", decisions: "决策", backlog: "待办" };
-export const PROJ_TARGET_LABEL: Record<string, string> = { README: "项目现状", decisions: "项目决策", operations: "部署与排障" };
+export const PROJ_TARGET_LABEL: Record<string, string> = {
+  decisions: "项目决策",
+  operations: "部署与排障",
+  pitfalls: "已知陷阱",
+  README: "项目现状（旧）",
+};
+export const CAND_KIND_LABEL: Record<string, string> = {
+  decision: "决策",
+  operations: "排障",
+  pitfall: "陷阱",
+  note: "备忘",
+};
+export const CAND_SOURCE_TYPE_LABEL: Record<string, string> = {
+  daily_extract: "每日提取",
+  collaboration: "协作来源",
+  chat: "对话",
+  manual: "手动",
+  onboarding: "引导导入",
+};
+/** 晋升实际落盘位置（前端确认弹层直接展示真实文件与章节，不模糊成 {target}.md） */
+export function projectTargetDest(slug: string, target: string): string {
+  if (target === "pitfalls") return `${slug}/README.md（## 已知陷阱）`;
+  if (target === "README") return `${slug}/README.md（## 现状）`;
+  return `${slug}/${target}.md`;
+}
 export const ROLE_DOCS = [
   { key: "principles", file: "principles.md", title: "原则" }, { key: "decisions", file: "decisions.md", title: "决策" }, { key: "backlog", file: "backlog.md", title: "待办" },
 ] as const;
 export const PROJ_DOCS = [
-  { key: "README", file: "README.md", title: "项目现状" }, { key: "decisions", file: "decisions.md", title: "项目决策" }, { key: "operations", file: "operations.md", title: "部署与排障" },
+  { key: "README", file: "README.md", title: "项目说明" },
+  { key: "status", file: "status.md", title: "自动现状" },
+  { key: "decisions", file: "decisions.md", title: "项目决策" },
+  { key: "operations", file: "operations.md", title: "部署与排障" },
 ] as const;
 export const scopeLabel = (s?: string) => (s === "work" ? "工作" : s === "private" ? "私人" : "");
 /** 旧 role.json 没有 type = lead */

@@ -64,8 +64,20 @@ class PayloadDecodeTest {
         assertEquals("none", one.rememberLimit)
     }
 
+    @Test fun workSnapshotsShareOrder() {
+        val http = decode<WorkItemsPayload>("work_items")
+        val sse = frame<WorkItemsPayload>("work")
+        val order = WorkSnapshotOrder()
+        val request = order.beginRequest()
+        assertEquals(WorkSnapshotOrder.Result.APPLY, order.receive(sse))
+        assertEquals(WorkSnapshotOrder.Result.IGNORE, order.receive(http, request))
+        assertEquals(WorkSnapshotOrder.Result.CONFIRMED, order.receive(sse))
+    }
+
     @Test fun `work items：column 与 who color，线程卡带 threadIndex`() {
         val p = decode<WorkItemsPayload>("work_items")
+        assertEquals("daemon-fixture-a", p.instanceId)
+        assertEquals(42L, p.revision)
         assertTrue(p.items.isNotEmpty())
         assertEquals(setOf("needs-you", "running", "done"), p.items.map { it.column }.toSet())
         val task = p.items.single { it.id == "20261104-ctrt" }
@@ -134,6 +146,15 @@ class PayloadDecodeTest {
         assertTrue(msgs.all { ai.ownward.app.ui.larkTsMs(it.ts) > 0 })
     }
 
+    @Test fun `归档摘要保留话题键、时间和末句`() {
+        val hit = decode<SearchResponse>("assistant_history").hits.single()
+        assertEquals("as:first", hit.taskId)
+        assertEquals("周五的评审", hit.title)
+        assertEquals("上午十点开始", hit.snippet)
+        assertEquals(1793782804000L, hit.lastAt)
+        assertTrue(hit.archived)
+    }
+
     @Test fun `角色与主助手`() {
         val roles = decode<RolesResponse>("roles")
         assertTrue(roles.roles.any { it.id == "fixture" })
@@ -168,7 +189,10 @@ class PayloadDecodeTest {
         frame<FeedEntry>("feed").let { assertEquals("lark", it.source); assertEquals(listOf("macos", "lark"), it.channels) }
         assertTrue(frame<List<WorkTask>>("tasks").any { it.id == "20261104-ctrt" && it.roleName == "fixture" })
         assertTrue(sse()["inbox"]!!.jsonObject["rev"]!!.jsonPrimitive.long > 0)
-        assertTrue(frame<WorkItemsPayload>("work").items.any { it.column == "needs-you" })
+        val board = frame<WorkItemsPayload>("work")
+        assertTrue(board.items.any { it.column == "needs-you" })
+        assertEquals("daemon-fixture-a", board.instanceId)
+        assertEquals(43L, board.revision)
         frame<Decision>("decision").let {
             assertEquals("pending", it.state)
             assertEquals("20261104-ctse:approval-sse", it.id)

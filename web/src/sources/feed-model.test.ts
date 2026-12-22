@@ -40,6 +40,11 @@ describe("新事件缓冲", () => {
     const merged = mergeFeed(list, [e("5", "lark", "log"), list[0]], 3);
     expect(merged.map((x) => x.ts)).toEqual(["5", "3", "2"]);
   });
+  test("同毫秒同文案的不同通知以 id 区分；补拉重复推送不重复展示", () => {
+    const a = { ...list[0]!, id: "a" }, b = { ...a, id: "b" };
+    expect(mergeFeed([a], [b, a]).map((x) => x.id)).toEqual(["b", "a"]);
+    expect(mergeFeed([a], [b], 0)).toEqual([]);
+  });
 });
 
 describe("一行怎么读（W8-B1）", () => {

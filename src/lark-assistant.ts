@@ -13,6 +13,7 @@
 import type { AssistantMsg, AssistantOrigin } from "./assistant.ts";
 import { assistantNew, assistantSend, isNewConversationCommand } from "./assistant.ts";
 import { REPORT_MAX_CHARS } from "./command-report.ts";
+import { resolveAssistantLarkBot, resolveBotForEvent } from "./lark-bots.ts";
 import { buildAssistantAskCard, buildNoticeCard, sendCardToChat, sendMarkdownToChat, sendTextToChat, type ChatSendResult } from "./lark-cards.ts";
 import { cfg, log, taskLink } from "./util.ts";
 
@@ -27,12 +28,12 @@ export function messageText(content: unknown): string {
 
 export const larkAssistantEnabled = () => cfg.assistant?.lark?.enabled === true;
 
-/** sendText / sendMarkdown / sendCard 的第三个参数是要引用回复的那条消息（om_）：回话都引用你那句原话，手机上和替你转话的 agent 都能对上 */
+/** sendText / sendMarkdown / sendCard 的第三个参数是要引用回复的那条消息（om_），第四个参数为多机器人 profile */
 export interface LarkAssistantDeps {
   send: (text: string, cid: string, origin: AssistantOrigin) => { ok: boolean; id?: string; msg: string };
-  sendText: (chatId: string, text: string, replyTo?: string) => Promise<ChatSendResult>;
-  sendMarkdown: (chatId: string, md: string, replyTo?: string) => Promise<ChatSendResult>;
-  sendCard: (chatId: string, card: object, replyTo?: string) => Promise<ChatSendResult>;
+  sendText: (chatId: string, text: string, replyTo?: string, profile?: string) => Promise<ChatSendResult>;
+  sendMarkdown: (chatId: string, md: string, replyTo?: string, profile?: string) => Promise<ChatSendResult>;
+  sendCard: (chatId: string, card: object, replyTo?: string, profile?: string) => Promise<ChatSendResult>;
   /** 私聊里打 /new、/clear：主助手开新对话（重放同一条消息时它自己认得「已经是新对话了」） */
   newConversation?: (origin: AssistantOrigin) => Promise<{ ok: boolean; msg: string }>;
 }
@@ -42,12 +43,19 @@ export function useLarkAssistantForTest(patch: Partial<LarkAssistantDeps> | null
 
 const MESSAGE_ID = /^om_[\w-]+$/;
 
-/** 这条飞书消息是不是给主助手的：开着 + 私聊 + 你本人 + 不是排查助手的。projectOne 用它接管，triage 用它跳过同一条消息 */
+/** 这条飞书消息是不是给主助手的：开着 + 私聊 + 你本人 + 不是排查助手的。支持多机器人按绑定目标与各自 ownerOpenId 校验。 */
 export function isAssistantMessage(p: any): boolean {
-  if (!larkAssistantEnabled() || p?.chat_type !== "p2p") return false;
+  if (p?.chat_type !== "p2p") return false;
+  if (!MESSAGE_ID.test(String(p?.message_id || p?.id || ""))) return false;
+  if (p?._botId || p?._profile) {
+    const bot = resolveBotForEvent(p);
+    if (!bot || !bot.enabled || bot.target.kind !== "assistant") return false;
+    return Boolean(bot.ownerOpenId) && senderOpenId(p) === bot.ownerOpenId;
+  }
+  if (!larkAssistantEnabled()) return false;
   const owner = String(cfg.notify?.larkUserId || "");
   if (!owner || senderOpenId(p) !== owner) return false;
-  return MESSAGE_ID.test(String(p?.message_id || p?.id || ""));
+  return true;
 }
 
 /** 富文本（post）里的文字：{title, content: [[{tag:"text"|"a"|"at"|"img"…}]]}，老接口还套一层语言键 {zh_cn: {…}}。
@@ -73,39 +81,41 @@ export function postText(content: unknown): string {
 export async function handleAssistantIntake(p: any): Promise<boolean> {
   if (!isAssistantMessage(p)) return false;
   const messageId = String(p.message_id || p.id), chatId = String(p.chat_id || "");
-  const origin: AssistantOrigin = { kind: "lark", chatId, messageId };
+  const botId = typeof p._botId === "string" && p._botId ? p._botId : undefined;
+  const profile = typeof p._profile === "string" && p._profile ? p._profile : undefined;
+  const origin: AssistantOrigin = { kind: "lark", chatId, messageId, ...(botId ? { botId } : {}), ...(profile ? { profile } : {}) };
   const type = String(p.message_type || "text");
   if (type !== "text" && type !== "post") {
     log(`lark-assistant: ${messageId} 是 ${type} 消息，主助手只收文字`);
-    sayOnce(messageId, chatId, "主助手只收文字。图片 / 文件请到工作台直接发给角色。");
+    sayOnce(messageId, chatId, "主助手只收文字。图片 / 文件请到工作台直接发给角色。", profile);
     return true;
   }
   const said = type === "post" ? postText(p.content) : messageText(p.content);
   if (isNewConversationCommand(said) && deps.newConversation) {
-    void deps.newConversation(origin).then((r) => { if (!r.ok) sayOnce(messageId, chatId, r.msg); }).catch((e) => sayOnce(messageId, chatId, `没开成新对话：${String(e?.message ?? e)}`));
+    void deps.newConversation(origin).then((r) => { if (!r.ok) sayOnce(messageId, chatId, r.msg, profile); }).catch((e) => sayOnce(messageId, chatId, `没开成新对话：${String(e?.message ?? e)}`, profile));
     return true;
   }
   try {
     const { handlePluginLarkIntake } = await import("./plugins/loader.ts");
     if (await handlePluginLarkIntake(p, {
-      sendText: (cId, txt, replyTo) => deps.sendText(cId, txt, replyTo),
-      sendMarkdown: (cId, md, replyTo) => deps.sendMarkdown(cId, md, replyTo),
-      sendCard: (cId, card, replyTo) => deps.sendCard(cId, card, replyTo),
+      sendText: (cId, txt, replyTo) => deps.sendText(cId, txt, replyTo, profile),
+      sendMarkdown: (cId, md, replyTo) => deps.sendMarkdown(cId, md, replyTo, profile),
+      sendCard: (cId, card, replyTo) => deps.sendCard(cId, card, replyTo, profile),
     })) {
       return true;
     }
   } catch (e) { log(`lark-assistant plugin hook error: ${String((e as Error)?.message || e)}`); }
   const r = deps.send(said, `lark:${messageId}`, origin);
-  if (!r.ok) sayOnce(messageId, chatId, r.msg);   // 「内容为空」「太长了」这类当场拒掉的也要让手机上看到为什么
+  if (!r.ok) sayOnce(messageId, chatId, r.msg, profile);   // 「内容为空」「太长了」这类当场拒掉的也要让手机上看到为什么
   return true;
 }
 /** 当场回话每条消息只说一次（同一条消息被重放 / 重试时不刷屏）；进程内记忆就够——重放主要发生在同一进程里 */
 const answered = new Set<string>();
-function sayOnce(messageId: string, chatId: string, text: string) {
+function sayOnce(messageId: string, chatId: string, text: string, profile?: string) {
   if (answered.has(messageId)) return;
   answered.add(messageId);
   if (answered.size > 500) answered.delete(answered.values().next().value!);
-  void deps.sendText(chatId, text, messageId).then((r) => { if (!r.ok) log(`lark-assistant: 没发到飞书：${r.error}`); }, (e) => log(`lark-assistant: 没发到飞书：${e}`));
+  void deps.sendText(chatId, text, messageId, profile).then((r) => { if (!r.ok) log(`lark-assistant: 没发到飞书：${r.error}`); }, (e) => log(`lark-assistant: 没发到飞书：${e}`));
 }
 
 // ---- 回话的形状 ----
@@ -148,11 +158,17 @@ export function outboundFor(m: AssistantMsg): LarkOutbound {
 /** assistant.ts sendOut 调：把一条回话发回它来的那个私聊、引用你那句原话（origin.messageId），回「发到了没」。
  *  开关关着就只记日志（预发布的安全覆盖会关掉它，别从 dev 往真飞书发） */
 export async function deliverToLark(origin: AssistantOrigin, m: AssistantMsg): Promise<boolean> {
-  if (!larkAssistantEnabled()) { log(`lark-assistant: assistant.lark 关着，回话 ${m.id} 不发回飞书`); return false; }
+  if (cfg.prerelease?.enabled === true) { log(`lark-assistant: 预发布模式跳过发回飞书（${m.id}）`); return false; }
+  const explicitBot = origin.botId || origin.profile
+    ? resolveBotForEvent({ _botId: origin.botId, _profile: origin.profile })
+    : resolveAssistantLarkBot();
+  const allowed = larkAssistantEnabled() || Boolean(origin.botId && explicitBot?.enabled && explicitBot.target.kind === "assistant");
+  if (!allowed) { log(`lark-assistant: assistant.lark 关着，回话 ${m.id} 不发回飞书`); return false; }
+  const profile = origin.profile || explicitBot?.profile || undefined;
   const out = outboundFor(m);
-  const r = out.kind === "card" ? await deps.sendCard(origin.chatId, out.card, origin.messageId)
-    : out.markdown ? await deps.sendMarkdown(origin.chatId, out.text, origin.messageId)
-    : await deps.sendText(origin.chatId, out.text, origin.messageId);
+  const r = out.kind === "card" ? await deps.sendCard(origin.chatId, out.card, origin.messageId, profile)
+    : out.markdown ? await deps.sendMarkdown(origin.chatId, out.text, origin.messageId, profile)
+    : await deps.sendText(origin.chatId, out.text, origin.messageId, profile);
   if (!r.ok) log(`lark-assistant: 回话 ${m.id} 没发到飞书：${r.error}`);
   return r.ok;
 }

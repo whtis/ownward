@@ -24,7 +24,7 @@ export function ConclusionView({ item, data, loading, error }: { item: WorkItem;
     <div class="nx-concl">
       <div class="nx-final">
         <div class="nx-concl-k">{t("你问 {0} 的", assistantName())}</div><div class="nx-concl-title">{data?.ask || item.title}</div>
-        {item.conclusion ? <Md text={item.conclusion} class="nx-doc" /> : <div class="nx-dim">{t(item.reason || "还没有安排")}</div>}
+        {item.conclusion ? <Md outputFiles text={item.conclusion} class="nx-doc" /> : <div class="nx-dim">{t(item.reason || "还没有安排")}</div>}
         <div class="nx-dim">{t("在下面的输入框补一句会发给 {0}；要交给哪个角色，", assistantName())}<button type="button" class="nx-link" onClick={() => navigate({ item: "assistant" })}>{t("在主助手对话里选")}</button></div>
       </div>
     </div>
@@ -37,14 +37,14 @@ export function ConclusionView({ item, data, loading, error }: { item: WorkItem;
     return (
       <div class="nx-concl">
         <div class="nx-q"><div class="nx-msg-who">{t("我")} <span class="mono">{formatTime(th.startedAt, "short")}</span></div><UserText text={th.ask} /></div>
-        {answer ? <div class="nx-final"><Md text={answer.text} class="nx-doc" /></div> : <div class="nx-state">{t(item.column === "running" ? "还在办，办完结论会出现在这里" : "这一问还没有回答")}</div>}
+        {answer ? <div class="nx-final"><Md outputFiles text={answer.text} class="nx-doc" /></div> : <div class="nx-state">{t(item.column === "running" ? "还在办，办完结论会出现在这里" : "这一问还没有回答")}</div>}
       </div>
     );
   }
   const text = data.report || it.final;
   return (
     <div class="nx-concl">
-      {text ? <div class="nx-final"><Md text={text} class="nx-doc" /></div> : <div class="nx-state">{t(it.turn === "running" ? "还在办，办完结论会出现在这里" : "还没有结论")}</div>}
+      {text ? <div class="nx-final"><Md outputFiles text={text} class="nx-doc" /></div> : <div class="nx-state">{t(it.turn === "running" ? "还在办，办完结论会出现在这里" : "还没有结论")}</div>}
     </div>
   );
 }

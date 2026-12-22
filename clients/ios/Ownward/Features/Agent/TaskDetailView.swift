@@ -77,6 +77,7 @@ final class TaskSessionStore {
     var archiving = false
     var timezone: String?
     let detailId: String
+    private let workOrder = WorkSnapshotOrder()
     /// 深链要优先展示的那张审批卡（requestId）
     var focusRequestId: String?
     /// 任务抽屉「审批」一节
@@ -547,18 +548,21 @@ final class TaskSessionStore {
     func listenDecisions() async {
         while !Task.isCancelled {
             do {
+                var source: WorkSnapshotOrder.Stream?
                 for try await ev in client.events() {
                     if Task.isCancelled { break }
+                    if source == nil { source = workOrder.beginStream() }
                     if ev.event == "decision", decisionConcerns(ev.data, taskId: taskId) {
                         applyDecisionEvent(ev.data)
                         await refresh(force: true)
                     }
                     if ev.event == "work" {
+                        guard let payload = try? JSONDecoder().decode(WorkItemsPayload.self, from: Data(ev.data.utf8)),
+                              workOrder.receive(payload, stream: source) == .apply else { continue }
                         if state?.hasActiveDeliveryReceipt == true {
                             await refresh(force: true)
                         }
-                        if let payload = try? JSONDecoder().decode(WorkItemsPayload.self, from: Data(ev.data.utf8)),
-                           let card = payload.items.first(where: { $0.id == detailId }) {
+                        if let card = payload.items.first(where: { $0.id == detailId }) {
                             let cur = detail?.card
                             if cur == nil || card.lastAt != cur?.lastAt || card.column != cur?.column || card.pending != cur?.pending || card.collaboration != cur?.collaboration || card.seen != cur?.seen || card.manualUnread != cur?.manualUnread {
                                 await refreshDetail()
@@ -640,55 +644,6 @@ struct TaskDetailView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if let card = store.detail?.card {
-                    if canQuickMarkSeen(card) {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button {
-                                Haptics.tap()
-                                Task { await store.markSeen() }
-                            } label: {
-                                Image(systemName: "envelope.open").foregroundStyle(OW.accent)
-                            }
-                            .disabled(store.markingSeen)
-                            .accessibilityLabel(tr("标为已读", "Mark as read"))
-                        }
-                    } else if canMarkUnread(card) {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button {
-                                Haptics.tap()
-                                Task { await store.markUnread() }
-                            } label: {
-                                Image(systemName: "envelope.badge").foregroundStyle(OW.textDim)
-                            }
-                            .disabled(store.markingUnread)
-                            .accessibilityLabel(tr("标为未读", "Mark as unread"))
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Haptics.tap()
-                        Task { await store.togglePin() }
-                    } label: {
-                        Image(systemName: store.isPinned ? "pin.fill" : "pin")
-                            .foregroundStyle(store.isPinned ? OW.accent : OW.textDim)
-                    }
-                    .disabled(store.pinning)
-                    .accessibilityLabel(store.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin"))
-                }
-                if store.isArchived || (!running && pendingList.isEmpty && (store.detail?.card.map(canArchiveMobileItem) ?? true)) {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            Haptics.tap()
-                            Task { await store.toggleArchive() }
-                        } label: {
-                            Image(systemName: store.isArchived ? "tray.and.arrow.up" : "archivebox")
-                                .foregroundStyle(store.isArchived ? OW.accent : OW.textDim)
-                        }
-                        .disabled(store.archiving)
-                        .accessibilityLabel(store.isArchived ? tr("恢复到工作中", "Restore to active") : tr("归档", "Archive"))
-                    }
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Haptics.tap()
@@ -706,14 +661,34 @@ struct TaskDetailView: View {
                     .accessibilityLabel(tr("过程与改动", "Process & Changes"))
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Haptics.tap()
-                        sheetTab = .task
-                    } label: {
-                        Image(systemName: "info.circle")
-                    }
-                    .disabled(state == nil)
-                    .accessibilityLabel(tr("任务详情", "Task details"))
+                    Menu {
+                        Button(tr("任务详情", "Task details"), systemImage: "info.circle") {
+                            sheetTab = .task
+                        }
+                        .disabled(state == nil)
+                        if let card = store.detail?.card {
+                            if canQuickMarkSeen(card) {
+                                Button(tr("标为已读", "Mark as read"), systemImage: "envelope.open") {
+                                    Task { await store.markSeen() }
+                                }.disabled(store.markingSeen)
+                            } else if canMarkUnread(card) {
+                                Button(tr("标为未读", "Mark as unread"), systemImage: "envelope.badge") {
+                                    Task { await store.markUnread() }
+                                }.disabled(store.markingUnread)
+                            }
+                        }
+                        Button(store.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin"),
+                               systemImage: store.isPinned ? "pin.slash" : "pin") {
+                            Task { await store.togglePin() }
+                        }.disabled(store.pinning)
+                        if store.isArchived || (state != nil && !running && pendingList.isEmpty && (store.detail?.card.map(canArchiveMobileItem) ?? true)) {
+                            Button(store.isArchived ? tr("恢复会话", "Restore chat") : tr("归档会话", "Archive chat"),
+                                   systemImage: store.isArchived ? "tray.and.arrow.up" : "archivebox") {
+                                Task { await store.toggleArchive() }
+                            }.disabled(store.archiving)
+                        }
+                    } label: { Image(systemName: "ellipsis") }
+                    .accessibilityLabel(tr("会话操作", "Chat actions"))
                 }
             }
             .sheet(item: Binding(
@@ -781,14 +756,14 @@ struct TaskDetailView: View {
     private var statusDotColor: Color {
         guard let state else { return OW.textDim }
         if !pendingList.isEmpty { return OW.warn }
-        if running { return OW.success }
+        if running { return OW.accent }
         return state.alive ? OW.accent : OW.textDim
     }
 
     private var headerTitle: String {
         let card = store.detail?.card
         let item = store.detail?.item
-        if let t = [card?.title, item?.title, store.detail?.thread?.ask].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+        if let t = [card?.headline, card?.title, store.detail?.thread?.ask, item?.title].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
             return t
         }
         if running { return tr("运行中", "Running") }

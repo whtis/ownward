@@ -541,6 +541,8 @@ data class WorkItemsPayload(
     val generatedAt: String = "",
     val pinned: List<PinnedSession>? = null,
     val archivedCount: Int? = null,
+    val instanceId: String? = null,
+    val revision: Long? = null,
 )
 
 @Serializable
@@ -1640,6 +1642,7 @@ data class ShareAdminItem(
     val visibility: String = "private",   // private | passcode | link
     val visibilityLabel: String = "",
     val url: String = "",
+    val plainUrl: String? = null,
     val path: String = "",
     val previewPath: String = "",
     val isDir: Boolean = false,

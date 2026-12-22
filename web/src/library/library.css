@@ -859,6 +859,31 @@ html[data-wp] .lib-sh-side {
   gap: 2px;
   flex-wrap: wrap;
 }
+.lib-exp-acts .nx-btn[data-on="true"] {
+  background: var(--surface-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.lib-exp-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.lib-exp-date-in {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 12px;
+  width: 132px;
+}
+.lib-exp-recover-acts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
 .lib-sh-del-btn {
   margin-left: auto;
   display: inline-flex;

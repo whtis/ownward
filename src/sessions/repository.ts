@@ -25,6 +25,8 @@ export interface SessionRecord {
   previousRefs?: string[];
   cwd: string;
   control: "ownward" | "observing" | "external";
+  /** 输入权每次变更都换版本，避免释放后又接管时把先前的在途请求误判为仍获授权。旧 V1 记录缺省。 */
+  controlVersion?: string;
   taskIds: string[];
   recoverable: boolean;
   source: "legacy" | "native" | "adopted";
@@ -100,6 +102,7 @@ function normalizeRecord(raw: unknown, index: number): SessionRecord {
   if(r.providerId==="codex"&&((r.nativeRef!==null&&!codexRef(r.nativeRef))||(r.previousRefs??[]).some((ref:unknown)=>!codexRef(ref))))throw new SessionRepositoryError(`session ${r.id} Codex nativeRef 非法`);
   if (typeof r.cwd !== "string" || !isAbsolute(r.cwd)) throw new SessionRepositoryError(`session ${r.id} cwd 必须是绝对路径`);
   if (r.control !== "ownward" && r.control !== "observing" && r.control !== "external") throw new SessionRepositoryError(`session ${r.id} control 非法`);
+  if (r.controlVersion !== undefined && !validOptionText(r.controlVersion, 64)) throw new SessionRepositoryError(`session ${r.id} controlVersion 非法`);
   if (!Array.isArray(r.taskIds) || r.taskIds.some((x: unknown) => typeof x !== "string" || !x)) throw new SessionRepositoryError(`session ${r.id} taskIds 非法`);
   const createdAt = iso(r.createdAt), updatedAt = iso(r.updatedAt);
   if (!createdAt || !updatedAt) throw new SessionRepositoryError(`session ${r.id} 时间非法`);
@@ -277,16 +280,23 @@ export class SessionRepository {
   }
   getDiagnostics(): MigrationConflict[] { this.snapshot(); return structuredClone(this.diagnostics); }
 
-  setControl(id: string, control: SessionRecord["control"]): SessionRecord {
+  /** 与所有 Session 写入共享同一把锁。临界区只能同步读取当前记录、校验并发起写入，不等 IPC 回包。 */
+  withLockedSession(taskId: string, apply: (session: SessionRecord | null) => number): number {
+    return withSessionWriteLock(this.dataRoot, () => apply(this.getByTaskId(taskId) ?? this.getById(taskId)));
+  }
+
+  setControl(id: string, control: SessionRecord["control"], expectedVersion?: string | null): SessionRecord {
     if (control !== "ownward" && control !== "observing" && control !== "external") throw new SessionRepositoryError("control 非法");
     const file = fileFor(this.dataRoot), expected = existsSync(file) ? readFileSync(file, "utf8") : null;
     const view = mutableView(this.dataRoot), store = view.store; assertNotIsolated(view, id);
     const target = store.sessions.find((s) => s.id === id || s.taskIds.includes(id));
     if (!target) throw new SessionRepositoryError(`Session 不存在: ${id}`);
     assertMutable(target);
+    if (expectedVersion !== undefined && (target.controlVersion ?? null) !== expectedVersion) throw new SessionRepositoryError("SESSION_CONTROL_CHANGED");
     if (target.control === control) return structuredClone(target);
-    target.control = control; target.updatedAt = new Date().toISOString(); atomicWrite(this.dataRoot, mutationPayload(view, store), expected);
-    return new SessionRepository(this.dataRoot).getById(target.id)!;
+    target.control = control; target.controlVersion = crypto.randomUUID(); target.updatedAt = new Date().toISOString(); atomicWrite(this.dataRoot, mutationPayload(view, store), expected);
+    // 返回自己提交的版本，后续补偿不能覆盖并发接管者的新租约。
+    return structuredClone(target);
   }
 
   updateGrants(id: string, patch: { access?: SessionRecord["access"]; addDirectory?: string; approvalMode?: "never" | null }): SessionRecord {
@@ -364,7 +374,7 @@ export class SessionRepository {
       ...(input.access ? { access: input.access } : {}),
       ...(input.extraDirs?.length ? { extraDirs: [...new Set(input.extraDirs)].sort() } : {}),
       ...(model ? { model } : {}), ...(input.effort ? { effort: input.effort } : {}),
-      control: input.control ?? "ownward", taskIds: [input.taskId], recoverable: false, source: "native", createdAt: stamp, updatedAt: stamp });
+      control: input.control ?? "ownward", controlVersion: crypto.randomUUID(), taskIds: [input.taskId], recoverable: false, source: "native", createdAt: stamp, updatedAt: stamp });
     atomicWrite(this.dataRoot, mutationPayload(view, store), expected);
     return new SessionRepository(this.dataRoot).getByTaskId(input.taskId)!;
   }
@@ -413,7 +423,7 @@ export class SessionRepository {
       if (!same(target.taskIds, taskIds)) { target.taskIds = taskIds; changed = true; }
       // Provider meta 已成功落盘，cwd/control/home 的最新值应覆盖 repository；相同则保持零写。
       if (target.cwd !== input.cwd) { target.cwd = input.cwd; changed = true; }
-      if (input.control && target.control !== input.control) { target.control = input.control; changed = true; }
+      if (input.control && target.control !== input.control) { target.control = input.control; target.controlVersion = crypto.randomUUID(); changed = true; }
       if (input.providerId === "codex" && input.providerHome && target.providerHome !== input.providerHome) {
         target.providerHome = input.providerHome; changed = true;
       }
@@ -422,7 +432,7 @@ export class SessionRepository {
     } else {
       persisted.sessions.push({ id: input.taskId, providerId: input.providerId, nativeRef: input.nativeRef, previousRefs: [],
         ...(input.providerId === "codex" && input.providerHome ? { providerHome: input.providerHome } : {}),
-        cwd: input.cwd, control: input.control ?? "ownward", taskIds: [input.taskId], recoverable: true,
+        cwd: input.cwd, control: input.control ?? "ownward", controlVersion: crypto.randomUUID(), taskIds: [input.taskId], recoverable: true,
         source: input.source ?? "native", createdAt: stamp, updatedAt: stamp });
       changed = true;
     }
@@ -438,17 +448,68 @@ export class SessionRepository {
   resetHistory(id:string,commandId:string):SessionRecord{if(!commandId)throw new SessionRepositoryError("history reset command 非法");const file=fileFor(this.dataRoot),expected=existsSync(file)?readFileSync(file,"utf8"):null,view=mutableView(this.dataRoot),store=view.store;assertNotIsolated(view,id);const target=store.sessions.find((s)=>s.id===id||s.taskIds.includes(id));if(!target)throw new SessionRepositoryError(`Session 不存在: ${id}`);assertMutable(target);if(target.nativeRef)target.previousRefs=[...new Set([...(target.previousRefs??[]),target.nativeRef])].sort();target.nativeRef=null;target.recoverable=false;target.historyResetCommandId=commandId;settleFork(target);target.updatedAt=new Date().toISOString();atomicWrite(this.dataRoot,mutationPayload(view,store),expected);return new SessionRepository(this.dataRoot).getById(target.id)!;}
   beginHistoryReset(id:string,commandId:string):SessionRecord{if(!commandId)throw new SessionRepositoryError("history reset command 非法");const file=fileFor(this.dataRoot),expected=existsSync(file)?readFileSync(file,"utf8"):null,view=mutableView(this.dataRoot),target=view.store.sessions.find((s)=>s.id===id||s.taskIds.includes(id));assertNotIsolated(view,id);if(!target)throw new SessionRepositoryError(`Session 不存在: ${id}`);assertMutable(target);if(target.pendingHistoryReset&&target.pendingHistoryReset.commandId!==commandId)throw new SessionRepositoryError("SESSION_HISTORY_RESET_PENDING");if(!target.pendingHistoryReset)target.pendingHistoryReset={commandId,previousNativeRef:target.nativeRef,startedAt:new Date().toISOString()};atomicWrite(this.dataRoot,mutationPayload(view,view.store),expected);return new SessionRepository(this.dataRoot).getById(target.id)!;}
   finishHistoryReset(id:string,commandId:string,completed:boolean):SessionRecord{const file=fileFor(this.dataRoot),expected=existsSync(file)?readFileSync(file,"utf8"):null,view=mutableView(this.dataRoot),target=view.store.sessions.find((s)=>s.id===id||s.taskIds.includes(id));assertNotIsolated(view,id);if(!target)throw new SessionRepositoryError(`Session 不存在: ${id}`);assertMutable(target);const pending=target.pendingHistoryReset;if(!pending){if(completed&&target.historyResetCommandId===commandId)return structuredClone(target);throw new SessionRepositoryError("SESSION_HISTORY_RESET_NOT_PENDING");}if(pending.commandId!==commandId)throw new SessionRepositoryError("SESSION_HISTORY_RESET_COMMAND_DRIFT");if(completed){if(pending.previousNativeRef)target.previousRefs=[...new Set([...(target.previousRefs??[]),pending.previousNativeRef])].sort();target.nativeRef=null;target.recoverable=false;target.historyResetCommandId=commandId;settleFork(target);}else if(target.nativeRef!==pending.previousNativeRef)throw new SessionRepositoryError("SESSION_HISTORY_RESET_REF_DRIFT");delete target.pendingHistoryReset;target.updatedAt=new Date().toISOString();atomicWrite(this.dataRoot,mutationPayload(view,view.store),expected);return new SessionRepository(this.dataRoot).getById(target.id)!;}
-  handoff(input:{taskId:string;expectedSessionId:string;providerId:SessionProviderId;model?:string;effort?:string;reason?:string}):{previous:SessionRecord;current:SessionRecord}{
+  handoff(input:{taskId:string;expectedSessionId:string;expectedControlVersion?:string|null;expectedResetId?:string|null;providerId:SessionProviderId;model?:string;effort?:string;reason?:string}):{previous:SessionRecord;current:SessionRecord}{
     if(!input.taskId||!validOptionText(input.expectedSessionId,256)||input.model!==undefined&&!validOptionText(input.model,128)||input.effort!==undefined&&!validOptionText(input.effort,64)||input.reason!==undefined&&!validOptionText(input.reason,512))throw new SessionRepositoryError("handoff 参数非法");
     const file=fileFor(this.dataRoot),expected=existsSync(file)?readFileSync(file,"utf8"):null,view=mutableView(this.dataRoot),store=view.store;assertNotIsolated(view,input.taskId);const previous=store.sessions.find(s=>s.taskIds.includes(input.taskId));if(!previous)throw new SessionRepositoryError(`Session 不存在: ${input.taskId}`);assertMutable(previous);
-    if(previous.id!==input.expectedSessionId)throw new SessionRepositoryError("SESSION_HANDOFF_STALE");
+    if (previous.id !== input.expectedSessionId || previous.control !== "ownward" || previous.pendingHistoryReset
+      || (input.expectedResetId !== undefined && (previous.historyResetCommandId ?? null) !== input.expectedResetId)
+      || (input.expectedControlVersion !== undefined && (previous.controlVersion ?? null) !== input.expectedControlVersion)) {
+      throw new SessionRepositoryError("SESSION_HANDOFF_STALE");
+    }
     const sameProvider=previous.providerId===input.providerId,requestedModel=input.model??(sameProvider?previous.model:undefined),effort=input.effort??(sameProvider?previous.effort:undefined);
     if(sameProvider&&requestedModel===previous.model&&effort===previous.effort)throw new SessionRepositoryError("SESSION_HANDOFF_SAME_PROVIDER");
     const model=requestedModel??(input.providerId==="codex"?defaultCodexModel():undefined);
-    const at=new Date().toISOString(),id=`${input.taskId}:handoff:${crypto.randomUUID()}`;previous.taskIds=previous.taskIds.filter(x=>x!==input.taskId);previous.updatedAt=at;previous.handoff={...(previous.handoff?.predecessorId?{predecessorId:previous.handoff.predecessorId}:{}),successorId:id,at,...(input.reason?{reason:input.reason}:{}),status:"superseded"};store.sessions.push({id,providerId:input.providerId,nativeRef:null,previousRefs:[],cwd:previous.cwd,control:previous.control,taskIds:[input.taskId],recoverable:false,source:"native",createdAt:at,updatedAt:at,...(sameProvider&&previous.providerHome?{providerHome:previous.providerHome}:{}),...(previous.access?{access:previous.access}:{}),...(previous.extraDirs?.length?{extraDirs:[...previous.extraDirs]}:{}),...(model?{model}:{}),...(effort?{effort}:{}),handoff:{predecessorId:previous.id,at,...(input.reason?{reason:input.reason}:{}),status:"active"}});atomicWrite(this.dataRoot,mutationPayload(view,store),expected);const repo=new SessionRepository(this.dataRoot);return{previous:repo.getById(previous.id)!,current:repo.getByTaskId(input.taskId)!};
+    const at = new Date().toISOString(), id = `${input.taskId}:handoff:${crypto.randomUUID()}`;
+    previous.taskIds = previous.taskIds.filter(x => x !== input.taskId);
+    previous.controlVersion = crypto.randomUUID();
+    previous.updatedAt = at;
+    previous.handoff = {
+      ...(previous.handoff?.predecessorId ? { predecessorId: previous.handoff.predecessorId } : {}),
+      successorId: id, at, ...(input.reason ? { reason: input.reason } : {}), status: "superseded",
+    };
+    const current: SessionRecord = {
+      id, providerId: input.providerId, nativeRef: null, previousRefs: [], cwd: previous.cwd,
+      control: previous.control, controlVersion: crypto.randomUUID(), taskIds: [input.taskId],
+      recoverable: false, source: "native", createdAt: at, updatedAt: at,
+      ...(sameProvider && previous.providerHome ? { providerHome: previous.providerHome } : {}),
+      ...(previous.access ? { access: previous.access } : {}),
+      ...(previous.extraDirs?.length ? { extraDirs: [...previous.extraDirs] } : {}),
+      ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+      handoff: { predecessorId: previous.id, at, ...(input.reason ? { reason: input.reason } : {}), status: "active" },
+    };
+    store.sessions.push(current);
+    atomicWrite(this.dataRoot, mutationPayload(view, store), expected);
+    // 不能再读一次磁盘，否则会把稍后发生的释放和接管当成本次提交的授权。
+    return { previous, current };
   }
   confirmHandoffUnknown(id:string,runId:string):SessionRecord{if(!runId)throw new SessionRepositoryError("unknown run id 非法");const file=fileFor(this.dataRoot),expected=existsSync(file)?readFileSync(file,"utf8"):null,view=mutableView(this.dataRoot),target=view.store.sessions.find(s=>s.id===id||s.taskIds.includes(id));if(!target)throw new SessionRepositoryError(`Session 不存在: ${id}`);assertMutable(target);target.confirmedUnknownRunId=runId;target.updatedAt=new Date().toISOString();atomicWrite(this.dataRoot,mutationPayload(view,view.store),expected);return new SessionRepository(this.dataRoot).getById(target.id)!;}
-  rollbackHandoff(id:string):SessionRecord{const file=fileFor(this.dataRoot),expected=existsSync(file)?readFileSync(file,"utf8"):null,view=mutableView(this.dataRoot),store=view.store,current=store.sessions.find(s=>s.id===id),predecessor=current?.handoff?.predecessorId?store.sessions.find(s=>s.id===current.handoff!.predecessorId):undefined;if(!current||!predecessor||current.handoff?.status!=="active")throw new SessionRepositoryError("SESSION_HANDOFF_NOT_ACTIVE");const taskIds=[...current.taskIds],at=new Date().toISOString(),ancestor=predecessor.handoff?.predecessorId?store.sessions.find(s=>s.id===predecessor.handoff!.predecessorId):undefined;current.taskIds=[];current.handoff={...current.handoff,status:"failed"};current.updatedAt=at;predecessor.taskIds=[...new Set([...predecessor.taskIds,...taskIds])].sort();if(ancestor?.handoff?.successorId===predecessor.id)predecessor.handoff={predecessorId:ancestor.id,at:ancestor.handoff.at,...(ancestor.handoff.reason?{reason:ancestor.handoff.reason}:{}),status:"active"};else delete predecessor.handoff;predecessor.updatedAt=at;atomicWrite(this.dataRoot,mutationPayload(view,store),expected);return new SessionRepository(this.dataRoot).getById(predecessor.id)!;}
+  rollbackHandoff(id: string): SessionRecord {
+    const file = fileFor(this.dataRoot), expected = existsSync(file) ? readFileSync(file, "utf8") : null;
+    const view = mutableView(this.dataRoot), store = view.store;
+    const current = store.sessions.find(s => s.id === id);
+    const predecessor = store.sessions.find(s => s.id === current?.handoff?.predecessorId);
+    if (!current || !predecessor || current.handoff?.status !== "active" || predecessor.handoff?.successorId !== current.id) {
+      throw new SessionRepositoryError("SESSION_HANDOFF_NOT_ACTIVE");
+    }
+    // 用户可能已在新会话释放输入权。共享会话有不同的租约时不能合并，否则会替其他任务改授权。
+    if (predecessor.taskIds.length && predecessor.control !== current.control) {
+      throw new SessionRepositoryError("SESSION_HANDOFF_CONTROL_CONFLICT");
+    }
+    const at = new Date().toISOString();
+    const ancestor = store.sessions.find(s => s.id === predecessor.handoff?.predecessorId);
+    predecessor.taskIds = [...new Set([...predecessor.taskIds, ...current.taskIds])].sort();
+    if (current.control !== "ownward") predecessor.control = current.control;
+    predecessor.controlVersion = crypto.randomUUID();
+    current.taskIds = [];
+    current.handoff = { ...current.handoff, status: "failed" };
+    current.updatedAt = predecessor.updatedAt = at;
+    if (ancestor?.handoff?.successorId === predecessor.id) {
+      predecessor.handoff = { predecessorId: ancestor.id, at: ancestor.handoff.at,
+        ...(ancestor.handoff.reason ? { reason: ancestor.handoff.reason } : {}), status: "active" };
+    } else delete predecessor.handoff;
+    atomicWrite(this.dataRoot, mutationPayload(view, store), expected);
+    return predecessor;
+  }
   /** 分叉：按原会话的配置新建一条独立 Session（新 taskId、nativeRef 待首轮分叉后绑定）。
    *  与 handoff 不同，原会话记录一个字段都不改——它照常被继续使用。 */
   fork(input:{taskId:string;originId:string}):SessionRecord{
@@ -458,7 +519,7 @@ export class SessionRepository {
     if(!origin.nativeRef)throw new SessionRepositoryError("SESSION_FORK_NATIVE_REF_REQUIRED");
     if(store.sessions.some(s=>s.id===input.taskId||s.taskIds.includes(input.taskId)||s.archive?.originalTaskRefs.includes(input.taskId)))throw new SessionRepositoryError("SESSION_FORK_TASK_EXISTS");
     const at=new Date().toISOString();
-    store.sessions.push({id:input.taskId,providerId:origin.providerId,nativeRef:null,previousRefs:[],cwd:origin.cwd,control:"ownward",taskIds:[input.taskId],recoverable:false,source:"native",createdAt:at,updatedAt:at,
+    store.sessions.push({id:input.taskId,providerId:origin.providerId,nativeRef:null,previousRefs:[],cwd:origin.cwd,control:"ownward",controlVersion:crypto.randomUUID(),taskIds:[input.taskId],recoverable:false,source:"native",createdAt:at,updatedAt:at,
       ...(origin.providerHome?{providerHome:origin.providerHome}:{}),...(origin.access?{access:origin.access}:{}),...(origin.extraDirs?.length?{extraDirs:[...origin.extraDirs]}:{}),
       ...(origin.model?{model:origin.model}:{}),...(origin.effort?{effort:origin.effort}:{}),
       fork:{originSessionId:origin.id,originNativeRef:origin.nativeRef,at,pending:true}});
@@ -509,11 +570,10 @@ export function claimStaleSessionLock(lockPath: string, recoveryPath: string, ex
   }
 }
 
-function atomicWrite(dataRoot: string, store: { schemaVersion: 1; sessions: unknown[] }, expected?: string | null): void {
+function withSessionWriteLock<T>(dataRoot: string, apply: () => T): T {
   const file = fileFor(dataRoot);
   mkdirSync(dirname(file), { recursive: true });
   const lock = join(dataRoot, "kernel", ".sessions.write.lock");
-  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   let locked = false;
   const token = crypto.randomUUID();
   const recovery = `${lock}.recovery.${process.pid}.${token}`;
@@ -534,24 +594,8 @@ function atomicWrite(dataRoot: string, store: { schemaVersion: 1; sessions: unkn
       catch { throw new SessionRepositoryError("stale lock 已认领，但正式写锁被其他进程抢占，请稍后 reconcile"); }
     }
     locked = true;
-    if (expected !== undefined) {
-      const actual = existsSync(file) ? readFileSync(file, "utf8") : null;
-      if (actual !== expected) throw new SessionRepositoryError("sessions.json 在本次写入前已被其他进程修改，请 reconcile 重试");
-    }
-    const payload = new TextEncoder().encode(JSON.stringify(store, null, 2) + "\n");
-    const fd = openSync(tmp, "wx", 0o600);
-    try {
-      writeAllSync(fd, payload);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, file);
-    // rename 只更新目录项；同步父目录后，掉电恢复才不会回到旧文件或丢失新文件名。
-    const dirFd = openSync(dirname(file), "r");
-    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    return apply();
   } finally {
-    try { rmSync(tmp); } catch { /* rename 已消费或写入失败 */ }
     if (locked) {
       try {
         const current = JSON.parse(readFileSync(lock, "utf8")) as SessionWriteLock;
@@ -560,5 +604,32 @@ function atomicWrite(dataRoot: string, store: { schemaVersion: 1; sessions: unkn
     }
     // recovery 路径带本次随机 token，只清自己的认领产物；从不直接删除正式 lock 来抢锁。
     try { rmSync(recovery); } catch { /* 未进入 recovery 或已放回 */ }
+  }
+}
+
+function atomicWrite(dataRoot: string, store: { schemaVersion: 1; sessions: unknown[] }, expected?: string | null): void {
+  const file = fileFor(dataRoot);
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    withSessionWriteLock(dataRoot, () => {
+      if (expected !== undefined) {
+        const actual = existsSync(file) ? readFileSync(file, "utf8") : null;
+        if (actual !== expected) throw new SessionRepositoryError("sessions.json 在本次写入前已被其他进程修改，请 reconcile 重试");
+      }
+      const payload = new TextEncoder().encode(JSON.stringify(store, null, 2) + "\n");
+      const fd = openSync(tmp, "wx", 0o600);
+      try {
+        writeAllSync(fd, payload);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmp, file);
+      // rename 只更新目录项；同步父目录后，掉电恢复才不会回到旧文件或丢失新文件名。
+      const dirFd = openSync(dirname(file), "r");
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    });
+  } finally {
+    try { rmSync(tmp); } catch { /* rename 已消费或写入失败 */ }
   }
 }

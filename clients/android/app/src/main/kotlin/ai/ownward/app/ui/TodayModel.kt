@@ -31,9 +31,9 @@ fun signoffActionIds(decisions: List<Decision>): Set<String> = buildSet {
     }
 }
 
-/** 「需要你处理」的行动项：open / snoozed、去掉任务类、旧 routine 与已桥接为拍板 Decision 的行动卡；approve 排前面，其余保持服务端顺序（sortedBy 稳定） */
+/** 「需要你处理」的行动项：open、去掉任务类、旧 routine 与已桥接为拍板 Decision 的行动卡；approve 排前面，其余保持服务端顺序（sortedBy 稳定） */
 fun todayActions(list: List<Action>, excluding: Set<String> = emptySet()): List<Action> =
-    list.filter { (it.state == "open" || it.state == "snoozed") && !isTaskClass(it.id) && !isLegacyRoutine(it.id) && it.id !in excluding }
+    list.filter { it.state == "open" && !isTaskClass(it.id) && !isLegacyRoutine(it.id) && it.id !in excluding }
         .sortedBy { if (it.kind == "approve") 0 else 1 }
 
 val KIND_LABEL = mapOf("reply" to tr("回复", "Reply"), "review" to "Review", "approve" to tr("审批", "Approvals"), "follow_up" to tr("跟进", "Follow up"), "decide" to tr("决定", "Decide"))
@@ -64,6 +64,13 @@ fun hello(hour: Int): String = when {
 /** 页头「N 件待办」：与 web TodayPage「需要你处理」旁的计数同一口径 = 行动项 + 运行关注 + 待审草稿 */
 fun todayPendingCount(actions: List<Action>, attention: List<AttentionItem>, pendingDrafts: Int = 0): Int =
     todayActions(actions).size + attention.size + maxOf(0, pendingDrafts)
+
+fun todayHeadline(hour: Int, count: Int, failed: Boolean): String {
+    val greeting = hello(hour)
+    if (count > 0) return tr("$greeting · $count 件待办", "$greeting · $count to do")
+    return if (failed) tr("$greeting · 有来源没加载出来", "$greeting · some sources didn't load")
+    else tr("$greeting · 都处理完了", "$greeting · all caught up")
+}
 
 fun hourIn(nowMs: Long, timezone: String?): Int {
     val zone = runCatching { timezone?.takeIf { it.isNotBlank() }?.let { java.time.ZoneId.of(it) } }.getOrNull() ?: java.time.ZoneId.systemDefault()

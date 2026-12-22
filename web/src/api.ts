@@ -63,17 +63,17 @@ export function postJSON<T>(path: string, body: unknown, init: RequestInit = {})
 
 /** POST / PATCH / DELETE 的结果不抛：界面要的是「做成了没有、没做成为什么」，而服务端的拒绝（409 QUEUE_ITEM_GONE、403 输入权不在这）
  *  本来就带 JSON 信封 { ok:false, msg, errorCode }。网络断 / 不是 JSON 也折成同一个形状，msg 说人话（规则 9：不吞成「成功」）。 */
-export type PostResult<T> = (T & { ok: true }) | { ok: false; msg: string; errorCode?: string; code?: string; status: number };
+export type PostResult<T> = (T & { ok: true }) | (Partial<T> & { ok: false; msg: string; errorCode?: string; code?: string; status: number });
 export async function postResult<T extends object = Record<string, unknown>>(path: string, body: unknown, method: "POST" | "PATCH" | "DELETE" = "POST"): Promise<PostResult<T>> {
   try {
     const r = await (method === "DELETE" ? request<T & { ok?: boolean; msg?: string }>(path, { method }) : postJSON<T & { ok?: boolean; msg?: string }>(path, body, { method }));
-    if (r && (r as { ok?: boolean }).ok === false) return { ok: false, msg: String((r as { msg?: string }).msg || "没办成"), status: 200, errorCode: (r as { errorCode?: string }).errorCode, code: (r as { code?: string }).code };
+    if (r && (r as { ok?: boolean }).ok === false) return { ...(r as Partial<T>), ok: false, msg: String((r as { msg?: string }).msg || "没办成"), status: 200, errorCode: (r as { errorCode?: string }).errorCode, code: (r as { code?: string }).code };
     return { ...(r as T), ok: true } as T & { ok: true };
   } catch (e) {
     const err = e as ApiError;
-    let env: { msg?: string; errorCode?: string; code?: string } = {};
-    try { env = JSON.parse(err.body || "{}"); } catch { /* 纯文本错误 */ }
-    return { ok: false, msg: env.msg || err.message || String(e), errorCode: env.errorCode, code: env.code, status: err.status || 0 };
+    let env: Record<string, any> = {};
+    try { const j = JSON.parse(err.body || "{}"); if (j && typeof j === "object" && !Array.isArray(j)) env = j; } catch { /* 纯文本错误 */ }
+    return { ...(env as Partial<T>), ok: false, msg: String(env.msg || err.message || e), errorCode: env.errorCode, code: env.code, status: err.status || 0 };
   }
 }
 
@@ -96,20 +96,23 @@ export type EventHandlers = {
 
 /** 连 /api/events；断线按 3s×n 封顶 30s 重连（同旧 web）。返回关闭函数。 */
 export function connectEvents(handlers: EventHandlers, url = "/api/events"): () => void {
-  let es: EventSource | null = null;
+  let current: EventSource | null = null;
   let retries = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
 
   const open = () => {
     if (closed) return;
-    es = new EventSource(url, { withCredentials: true });
+    const es = new EventSource(url, { withCredentials: true });
+    current = es;
     es.addEventListener("open", () => {
+      if (current !== es) return;
       retries = 0;
       handlers.status?.({ ok: true, retries: 0, retryInMs: 0 });
     });
     for (const name of SSE_EVENTS) {
       es.addEventListener(name, (ev) => {
+        if (current !== es) return;
         let data: unknown;
         try { data = JSON.parse((ev as MessageEvent<string>).data); }
         catch (e) { console.error(`[ownward-next] SSE ${name} 帧不是 JSON`, e); return; }
@@ -117,8 +120,9 @@ export function connectEvents(handlers: EventHandlers, url = "/api/events"): () 
       });
     }
     es.onerror = () => {
-      es?.close();
-      es = null;
+      if (current !== es) return;
+      es.close();
+      current = null;
       if (closed) return;
       retries++;
       const wait = sseRetryDelayMs(retries);
@@ -131,6 +135,7 @@ export function connectEvents(handlers: EventHandlers, url = "/api/events"): () 
   return () => {
     closed = true;
     if (timer) clearTimeout(timer);
-    es?.close();
+    current?.close();
+    current = null;
   };
 }

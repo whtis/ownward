@@ -134,7 +134,7 @@ describe("需要你的老化", () => {
     const proactiveSt = {
       messages: [
         { id: "git-1", role: "assistant", text: "### 🧹 Git 清理提醒：3 个仓库未提交\n- repo-a", ts: iso(NOW - 0.5 * H) },
-        { id: "sh-alert", role: "assistant", text: "运营日报提示异常", shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh1", status: "alert" as const }, ts: iso(NOW - H) },
+        { id: "sh-alert", role: "assistant", text: "运营日报提示异常", error: true, shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh1", status: "alert" as const }, ts: iso(NOW - H) },
         { id: "a-orphan", role: "assistant", replyTo: "u-gone", text: "首问滚出窗口的残余回复", ts: iso(NOW - 0.2 * H) },
       ],
     };
@@ -142,7 +142,7 @@ describe("需要你的老化", () => {
     const byId = Object.fromEntries(projected.map((x) => [x.id, x]));
     expect(Object.keys(byId).sort()).toEqual(["as:git-1", "as:sh-alert"]);
     expect(byId["as:git-1"]).toMatchObject({ kind: "ask", column: "done", title: "🧹 Git 清理提醒：3 个仓库未提交" });
-    expect(byId["as:sh-alert"]).toMatchObject({ kind: "ask", column: "needs-you", reason: "定时任务报告异常", title: "记忆整理员（工作）" });
+    expect(byId["as:sh-alert"]).toMatchObject({ kind: "ask", column: "needs-you", reason: "定时任务报告异常", shiftAlert: true, conclusion: "运营日报提示异常", title: "记忆整理员（工作）" });
   });
   test("PR：无论新旧均不进需要你，全部落 done 且 aged=pr（不算待看与需要你计数、不被 3 天窗口裁掉）", () => {
     const prs = [

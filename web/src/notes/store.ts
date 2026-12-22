@@ -33,6 +33,9 @@ export const saved = signal("");
 export const mode = signal<Mode>(lsGet("ownward-notes-mode") === "edit" ? "edit" : "view");
 export const saving = signal(false);
 export const conflict = signal<Conflict>(null);
+export const readonlyMeta = signal<{ code?: string; reason: string; readmePath?: string } | null>(null);
+/** 当只读文档存在本地未保存草稿时保留内容供复制/显式丢弃（绝不静默删草稿，P1-11） */
+export const readonlyDraft = signal<string | null>(null);
 export const saveError = signal("");
 export const lastSaved = signal<SaveStamp>(null);
 export const backlinks = signal<(VaultBacklinks & { path: string }) | null>(null);
@@ -105,10 +108,13 @@ async function fullText(q: string) {
 
 /* ---------- 草稿 ---------- */
 let draftWarned = false;
-/** 没存上的修改留一份在本机。edited=true 表示刚在本页改过：改回原样就删草稿；关页面时只写不删（另一个标签页的草稿别误删） */
-export function keepDraft(edited = false) {
+/** 没存上的修改留一份在本机。edited=true 表示刚在本页改过：改回原样就删草稿；关页面时只写不删；
+ *  P1-J：绑定 expectedPath 且绝不对只读笔记执行 drafts.del，防止跨笔记延迟定时器误删另一篇的只读草稿。 */
+export function keepDraft(edited = false, expectedPath?: string) {
   const path = sel.value;
   if (!path) return;
+  if (expectedPath && path !== expectedPath) return;
+  if (readonlyMeta.value) return;
   if (!dirty()) { if (edited) drafts.del(path); return; }
   if (!drafts.set(path, { text: text.value, base: mtime.value }) && !draftWarned) {
     draftWarned = true;
@@ -120,15 +126,27 @@ export function keepDraft(edited = false) {
 export type OpenOpts = { quiet?: boolean; replace?: boolean; reveal?: string; heading?: string };
 /** 打开后的定位请求（搜索命中 / [[x#标题]]）：页面渲染完读走 */
 export const pendingReveal = signal<{ path: string; reveal?: string; heading?: string } | null>(null);
-let openSeq = 0;
+let openSeq = 0, saveSeq = 0;
 
 /** 打开一篇。上一篇有没存的先存（存不上留在本机草稿）；本机有这篇没存上的草稿就接上——磁盘之后被改过就进冲突，不直接存 */
 export async function openNote(path: string, opts: OpenOpts = {}): Promise<boolean> {
   if (!path) return false;
-  if (path === sel.value && dirty()) { syncRoute(path, opts.replace); pendingReveal.value = { path, reveal: opts.reveal, heading: opts.heading }; return true; }
   const mine = ++openSeq;
+  // 人又点回正在编辑的那一篇，之前发出的其他打开请求也要作废。
+  if (path === sel.value && dirty()) {
+    opening.value = null;
+    syncRoute(path, opts.replace);
+    pendingReveal.value = { path, reveal: opts.reveal, heading: opts.heading };
+    return true;
+  }
   opening.value = path;
-  if (sel.value && sel.value !== path && dirty() && !(await saveNote())) toast(t("上一篇还没存进 vault，修改留在本机草稿里，回去会自动接上"));
+  if (sel.value && sel.value !== path && dirty()) {
+    keepDraft();
+    const ok = await saveNote();
+    if (mine !== openSeq) return false;
+    if (!ok) toast(t("上一篇还没存进 vault，修改留在本机草稿里，回去会自动接上"));
+  }
+  const base = mtime.value;
   let r: VaultFileResponse;
   try { r = await getJSON<VaultFileResponse>(`/api/vault/file?path=${encodeURIComponent(path)}`); }
   catch (e) {
@@ -137,26 +155,42 @@ export async function openNote(path: string, opts: OpenOpts = {}): Promise<boole
     try { msg = (JSON.parse(err.body || "{}") as { msg?: string }).msg || msg; } catch { /* 纯文本 */ }
     r = { ok: false, msg };
   }
-  if (mine !== openSeq) return false;   // 期间又点了别的，晚到的这次作废
+  // 加载期间仍能输入或手动保存。让在途保存先更新旧篇基线，再把最后一次输入同步落入旧篇的本机草稿。
+  while (r.ok && mine === openSeq && inflight) await inflight;
+  if (mine !== openSeq) return false;
   opening.value = null;
   if (!r.ok) {
     if (!opts.quiet) toast(r.msg === "不存在" ? t("这篇笔记不存在（可能被移走或删除了）") : t("打不开：{0}", r.msg || t("读取失败")), "bad");
     return false;
   }
+  if (path === sel.value && mtime.value !== base) return true; // 同篇加载期间已保存，不能用较早的读结果回滚
+  clearTimeout(draftTimer);
+  clearTimeout(saveTimer);
+  keepDraft(true);
+  ++saveSeq; // 之前的冲突回读结果即使在重新打开同篇后才返回，也不能再写入编辑器。
   const draft = drafts.get(path);
   let resumed = false;
   batch(() => {
     sel.value = path; mtime.value = r.mtime; saved.value = r.text; text.value = r.text;
     conflict.value = null; saveError.value = ""; lastSaved.value = null; backlinks.value = null;
-    if (draft && typeof draft.text === "string" && draft.text !== r.text) {
-      text.value = draft.text;
-      if (draft.base === r.mtime) resumed = true;   // 磁盘没动过：直接接着存
-      else {
-        // 基线留在草稿当初的版本：之后再存也带旧基线，不会被误当成「磁盘没动过」静默覆盖
-        mtime.value = typeof draft.base === "number" ? draft.base : null;
-        conflict.value = { kind: "draft", mtime: r.mtime };
-      }
-    } else if (draft) drafts.del(path);
+    if (r.readonly) {
+      readonlyMeta.value = { code: r.readonlyCode, reason: r.readonlyReason || "", readmePath: r.readmePath };
+      mode.value = "view";
+      // 绝不静默清空本地未保存草稿（P1-11）：若本地仍有未落盘改动，挂在 readonlyDraft 供复制或显式丢弃
+      readonlyDraft.value = draft && typeof draft.text === "string" && draft.text !== r.text ? draft.text : null;
+    } else {
+      readonlyMeta.value = null;
+      readonlyDraft.value = null;
+      if (draft && typeof draft.text === "string" && draft.text !== r.text) {
+        text.value = draft.text;
+        if (draft.base === r.mtime) resumed = true;   // 磁盘没动过：直接接着存
+        else {
+          // 基线留在草稿当初的版本：之后再存也带旧基线，不会被误当成「磁盘没动过」静默覆盖
+          mtime.value = typeof draft.base === "number" ? draft.base : null;
+          conflict.value = { kind: "draft", mtime: r.mtime };
+        }
+      } else if (draft) drafts.del(path);
+    }
     mobileView.value = "detail";
     pendingReveal.value = opts.reveal || opts.heading ? { path, reveal: opts.reveal, heading: opts.heading } : null;
   });
@@ -180,7 +214,11 @@ export function openFromRoute(raw: string) {
   const abs = rel ? absFromRel(root, rel) : "";
   if (!abs) { toast(t("地址里的笔记路径不对：{0}", raw), "bad"); return; }
   if (abs !== sel.value) void openNote(abs, { replace: true });
-  else { mobileView.value = "detail"; syncRoute(abs, true); }
+  else {
+    if (opening.value && opening.value !== abs) { ++openSeq; opening.value = null; }
+    mobileView.value = "detail";
+    syncRoute(abs, true);
+  }
 }
 
 async function loadBacklinks(path: string) {
@@ -192,6 +230,7 @@ async function loadBacklinks(path: string) {
 }
 
 export function setMode(m: Mode) {
+  if (m === "edit" && readonlyMeta.value) return;
   if (m === mode.value) return;
   mode.value = m;
   lsSet("ownward-notes-mode", m);
@@ -200,10 +239,11 @@ export function setMode(m: Mode) {
 /* ---------- 编辑 / 自动保存 / 冲突 ---------- */
 let saveTimer: ReturnType<typeof setTimeout> | undefined, draftTimer: ReturnType<typeof setTimeout> | undefined;
 export function setText(next: string) {
-  if (!sel.value || next === text.value) return;
+  const origPath = sel.value;
+  if (!origPath || readonlyMeta.value || next === text.value) return;
   batch(() => { text.value = next; saveError.value = ""; });
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => keepDraft(true), 300);
+  draftTimer = setTimeout(() => keepDraft(true, origPath), 300);
   scheduleSave();
 }
 export function scheduleSave(ms = AUTOSAVE_MS) {
@@ -218,9 +258,15 @@ let inflight: Promise<unknown> | null = null;
  *  opts.force：冲突里选了「按我的重新创建」（磁盘上已经没有这篇），不带基线直接写——只有这一条路不带 baseMtime */
 export async function saveNote(opts: { force?: boolean; rebased?: boolean; auto?: boolean } = {}): Promise<boolean> {
   clearTimeout(saveTimer);
-  while (inflight) await inflight;
   const path = sel.value;
+  while (inflight) await inflight;
+  if (sel.value !== path) return false;
   if (!path || !dirty()) return true;
+  if (readonlyMeta.value) {
+    keepDraft();
+    readonlyDraft.value = text.value;
+    return false;
+  }
   if (conflict.value && !opts.force) return false;
   if (!opts.force && typeof mtime.value !== "number") {   // 没有版本基线就不写，宁可停下来让人选
     conflict.value = { kind: "disk" };
@@ -228,6 +274,7 @@ export async function saveNote(opts: { force?: boolean; rebased?: boolean; auto?
     return false;
   }
   const content = text.value;
+  const mine = ++saveSeq;
   const body: { path: string; content: string; baseMtime?: number } = { path, content };
   if (!opts.force) body.baseMtime = mtime.value as number;
   saving.value = true;
@@ -236,7 +283,7 @@ export async function saveNote(opts: { force?: boolean; rebased?: boolean; auto?
   const res = await p;
   inflight = null;
   saving.value = false;
-  if (sel.value !== path) { if (res.ok) drafts.del(path); return res.ok; }
+  if (mine !== saveSeq || sel.value !== path) return res.ok;
   if (res.ok) {
     batch(() => {
       mtime.value = (res as { mtime: number }).mtime;
@@ -254,12 +301,23 @@ export async function saveNote(opts: { force?: boolean; rebased?: boolean; auto?
   if (code === "VAULT_CONFLICT" && !opts.rebased) {
     // 只动了修改时间、内容还是我们读到的那版（vault 同步、git checkout 常见）：换个基线再存一次，不打扰人
     const disk = await getJSON<VaultFileResponse>(`/api/vault/file?path=${encodeURIComponent(path)}`).catch(() => null);
-    if (sel.value === path && disk?.ok && disk.text === saved.value) {
+    if (mine !== saveSeq || sel.value !== path) return false;
+    if (disk?.ok && disk.text === saved.value) {
       mtime.value = disk.mtime;
       return saveNote({ rebased: true, auto: opts.auto });
     }
   }
-  if (code === "VAULT_CONFLICT" || code === "VAULT_GONE") {
+  if (code === "VAULT_READONLY") {
+    // 保留本地最新未保存草稿不丢失（P1-J）：若保存请求飞行期间又继续输入，保留当前最新 text.value
+    const latestDraft = text.value;
+    drafts.set(path, { text: latestDraft, base: mtime.value });
+    batch(() => {
+      readonlyMeta.value = { code: res.readonlyCode || "MANAGED_PROJECT_STATUS", reason: res.msg || "", readmePath: res.readmePath };
+      readonlyDraft.value = latestDraft;
+      mode.value = "view";
+      saveError.value = "";
+    });
+  } else if (code === "VAULT_CONFLICT" || code === "VAULT_GONE") {
     conflict.value = { kind: code === "VAULT_GONE" ? "gone" : "disk", mtime: diskMtime };
   } else {
     // 断网 / daemon 重启中：修改在本机草稿里，过一会儿自己再试（不是冲突，再试不会覆盖别人的改动——带的还是原基线）
@@ -276,6 +334,32 @@ async function postSave(body: { path: string; content: string; baseMtime?: numbe
     try { const j = JSON.parse(err.body || "") as VaultSave; if (j && j.ok === false) return { ...j, msg: j.msg || err.message }; } catch { /* 纯文本错误 */ }
     return { ok: false, msg: err.message || String(e) };
   }
+}
+
+export function readonlyReasonText(meta: { code?: string; reason: string } | null): string {
+  if (!meta) return "";
+  if (meta.code === "MANAGED_PROJECT_STATUS") {
+    return t("status.md 由系统基于主干提交与收割记录自动维护，请只读查看；长期定位、架构与已知陷阱请编辑 README.md");
+  }
+  return meta.reason || t("这篇自动维护的现状文档为只读；请编辑项目说明 README.md");
+}
+
+export async function copyReadonlyDraft(): Promise<void> {
+  const body = readonlyDraft.value;
+  if (body === null) return;
+  try { await navigator.clipboard.writeText(body); toast(t("已复制未保存草稿")); }
+  catch { toast(t("复制失败：浏览器不让写剪贴板"), "bad"); }
+}
+
+export function discardReadonlyDraft(): void {
+  const path = sel.value;
+  if (path) drafts.del(path);
+  batch(() => {
+    readonlyDraft.value = null;
+    text.value = saved.value;
+    saveError.value = "";
+  });
+  toast(t("已丢弃本地未保存草稿"));
 }
 
 /** 冲突的三条路：mine = 用我的覆盖（基线挪到磁盘现在的版本再存，之后又被改照样拦）；disk = 重载磁盘上的版本（丢弃我的修改，调用方先确认过）；copy = 复制我的版本 */
@@ -319,10 +403,13 @@ export async function quickNote(body: string): Promise<boolean> {
 
 /** 测试用：回到初始态 */
 export function resetNotes() {
+  ++openSeq;
+  ++saveSeq;
   cancelTimers();
+  drafts.clear();
   batch(() => {
     files.value = []; listError.value = ""; listLoaded.value = false; prefs.value = { recent: [], pinned: [] };
-    sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; saving.value = false; conflict.value = null; saveError.value = ""; lastSaved.value = null;
+    sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; saving.value = false; conflict.value = null; readonlyMeta.value = null; readonlyDraft.value = null; saveError.value = ""; lastSaved.value = null;
     backlinks.value = null; query.value = ""; search.value = null; opening.value = null; mobileView.value = "list"; pendingReveal.value = null;
   });
   byPath = new Map();

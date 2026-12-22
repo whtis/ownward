@@ -2,19 +2,24 @@
 import { appendFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { ensureDir, fmt } from "./util.ts";
-import { OWNWARD_DIR } from "./paths.ts";
+import { OWNWARD_DIR, VAULT_ROOT } from "./paths.ts";
+import { resolveSafeVaultPath } from "./vault-path-guard.ts";
 
 const VAULT = OWNWARD_DIR;
 
 function dailyFile(): string {
-  ensureDir(VAULT);
-  const f = join(VAULT, `${fmt(new Date(), "date")}.md`);
+  const safeDir = resolveSafeVaultPath(VAULT_ROOT, VAULT, { rejectSymlink: true, allowRoot: true });
+  if (!safeDir.ok) throw new Error(safeDir.msg || "ownward 日志目录路径非法");
+  ensureDir(safeDir.physical);
+  const f = join(safeDir.physical, `${fmt(new Date(), "date")}.md`);
+  const safeFile = resolveSafeVaultPath(VAULT_ROOT, f, { rejectSymlink: true, mustBeMarkdown: true });
+  if (!safeFile.ok) throw new Error(safeFile.msg || "ownward 日志文件路径非法");
   // wx 独占创建替代 exists+write：午夜前后多个定时任务并发首写时，
   // exists 检查的 TOCTOU 会让第二个 write 截断第一个刚追加的内容
   try {
-    writeFileSync(f, `---\ntype: ownward-log\ndate: ${fmt(new Date(), "date")}\n---\n\n# Ownward ${fmt(new Date(), "date")}\n`, { flag: "wx" });
+    writeFileSync(safeFile.physical, `---\ntype: ownward-log\ndate: ${fmt(new Date(), "date")}\n---\n\n# Ownward ${fmt(new Date(), "date")}\n`, { flag: "wx" });
   } catch { /* EEXIST：别人先建好了，直接用 */ }
-  return f;
+  return safeFile.physical;
 }
 
 export interface LogEntry {

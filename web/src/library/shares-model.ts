@@ -33,6 +33,7 @@ export interface ShareAdminItem {
   visibility: ShareVisibility;
   visibilityLabel: string;
   url: string;
+  plainUrl?: string;
   path: string;
   previewPath: string;
   isDir: boolean;
@@ -252,10 +253,97 @@ export function shareSourceLabel(source: ShareSource | null | undefined, t: Tr =
   return "";
 }
 
-export function formatShareCopyBundle(item: Pick<ShareAdminItem, "title" | "url" | "passcode" | "expiresAt">, t: Tr = idTr): string {
-  const lines = [item.title, `${t("链接")}：${item.url}`];
-  if (item.passcode) lines.push(`${t("访问码")}：${item.passcode}`);
-  if (item.expiresAt) lines.push(`${t("有效期至")}：${item.expiresAt.slice(0, 10)}`);
+export function sharePlainUrl(item: Pick<ShareAdminItem, "url" | "plainUrl">): string {
+  if (typeof item.plainUrl === "string" && item.plainUrl.trim()) return item.plainUrl.trim();
+  const raw = String(item.url || "").trim();
+  const hashIdx = raw.indexOf("#");
+  return hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+}
+
+export function shareDirectUrl(
+  item: Pick<ShareAdminItem, "url" | "plainUrl" | "passcode"> & { visibility?: ShareVisibility },
+): string {
+  const plain = sharePlainUrl(item);
+  const code = typeof item.passcode === "string" ? item.passcode.trim() : "";
+  const isPasscode = item.visibility ? item.visibility === "passcode" : Boolean(code);
+  if (isPasscode && code && plain) {
+    return `${plain}#code=${encodeURIComponent(code)}`;
+  }
+  return plain;
+}
+
+function formatYmdInTz(ms: number, timeZone?: string): string {
+  if (!Number.isFinite(ms)) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      ...(timeZone ? { timeZone } : {}),
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(ms));
+    const v = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value || "";
+    const y = v("year"), m = v("month"), d = v("day");
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch { /* fallback below */ }
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function formatShareExpiryDate(iso: string | null | undefined, timeZone?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  return formatYmdInTz(ms, timeZone);
+}
+
+export function shareMinDateInput(now = Date.now(), timeZone?: string): string {
+  return formatYmdInTz(now, timeZone);
+}
+
+export function defaultCustomExpiryDate(
+  item: Pick<ShareAdminItem, "expiresAt" | "expired">,
+  now = Date.now(),
+  timeZone?: string,
+): string {
+  if (item.expiresAt && !item.expired) {
+    const expMs = Date.parse(item.expiresAt);
+    if (Number.isFinite(expMs) && expMs > now) {
+      return formatYmdInTz(expMs, timeZone);
+    }
+  }
+  return formatYmdInTz(now + 7 * DAY_MS, timeZone);
+}
+
+export function validateCustomExpiryDate(
+  dateStr: string,
+  now = Date.now(),
+  timeZone?: string,
+): { ok: true; date: string } | { ok: false; reason: "invalid" | "past" } {
+  const trimmed = String(dateStr || "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!m) return { ok: false, reason: "invalid" };
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) {
+    return { ok: false, reason: "invalid" };
+  }
+  const today = shareMinDateInput(now, timeZone);
+  if (trimmed < today) return { ok: false, reason: "past" };
+  return { ok: true, date: trimmed };
+}
+
+export function formatShareCopyBundle(
+  item: Pick<ShareAdminItem, "title" | "url" | "plainUrl" | "passcode" | "expiresAt"> & { visibility?: ShareVisibility },
+  t: Tr = idTr,
+  timeZone?: string,
+): string {
+  const direct = shareDirectUrl(item);
+  const lines = [item.title, `${t("链接")}：${direct}`];
+  const isPasscode = item.visibility ? item.visibility === "passcode" : Boolean(item.passcode);
+  if (isPasscode && item.passcode) {
+    lines.push(`${t("访问码")}：${item.passcode}（${t("点链自动填入")}）`);
+  }
+  const expDate = formatShareExpiryDate(item.expiresAt, timeZone);
+  if (expDate) lines.push(`${t("有效期至")}：${expDate}`);
   else lines.push(`${t("有效期")}：${t("永久有效")}`);
   return lines.join("\n");
 }

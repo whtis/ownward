@@ -450,8 +450,6 @@ function writeInitialProjectOverview(id: ProjectIdentity, overview: string, pitf
     "## 已知陷阱",
     ...(pitfalls.length ? pitfalls.map((p) => `- ${p.replace(/^[-*]\s*/, "").trim()}`) : []),
     "",
-    "## 决策",
-    "",
   ];
   writeFileAtomic(readmePath, lines.join("\n"));
   return true;

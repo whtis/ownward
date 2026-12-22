@@ -650,8 +650,7 @@ html:not([data-theme="light"]) .nx-sb-matter[data-on="true"] .nx-sb-matter-m[dat
   display: flex; flex-direction: column; gap: 4px;
 }
 .nx-sb-btm { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; }
-.nx-sb-btm .nx-nav-item { flex: 0 1 auto; width: auto; min-width: 0; padding-right: 8px; }
-.nx-sb-meta { display: flex; align-items: center; gap: 6px; padding-right: 4px; flex: none; margin-left: auto; }
+.nx-sb-btm .nx-nav-item { flex: none; width: auto; padding-right: 8px; }
 
 /* 侧栏静默更新胶囊与轻量 Popover（严守 DESIGN.md：无暖色、无渐变、无脉冲） */
 .nx-upd-wrap { position: relative; width: 100%; }
@@ -765,16 +764,37 @@ html:not([data-theme="light"]) .nx-sb-matter[data-on="true"] .nx-sb-matter-m[dat
   background: var(--attention); color: var(--text-inverse); font: 600 9.5px/15px var(--font-ui); text-align: center; font-variant-numeric: tabular-nums;
 }
 
-/* 额度与连接状态 */
-.nx-quota { display: flex; flex-direction: column; align-items: center; gap: 3px; }
-.nx-slim-rail .nx-quota { padding: 3px 0 1px; }
-.nx-quota-bar { width: 28px; height: 3px; border-radius: 2px; background: var(--border-default); overflow: hidden; }
+/* 下拉即额度归属。窗口标签和数字成对换行，色条只辅助读数。 */
+.nx-quota, .nx-connection {
+  display: flex; align-items: center; color: var(--text-secondary);
+  font: 400 11px/1.35 var(--font-ui); font-variant-numeric: tabular-nums;
+}
+.nx-quota { gap: 4px; padding-right: 8px; }
+.nx-quota-label { display: flex; flex-wrap: wrap; column-gap: 3px; flex: 1 0 4em; word-break: keep-all; }
+.nx-quota-values { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 8px; min-width: 0; }
+.nx-quota-window {
+  position: relative; padding-bottom: 5px; display: flex; flex-wrap: wrap; align-items: baseline;
+  justify-content: space-between; column-gap: 3px; min-width: 4em; overflow-wrap: anywhere;
+}
+.nx-quota-window b { color: var(--text-primary); font-weight: 600; white-space: nowrap; }
+.nx-quota-bar { position: absolute; inset: auto 0 0; height: 3px; border-radius: 2px; background: var(--border-default); overflow: hidden; }
 .nx-quota-bar i { display: block; height: 100%; background: var(--text-tertiary); }
-.nx-live { display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 10px; line-height: 1.25; color: var(--text-tertiary); }
-.nx-live-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
-.nx-live-dot[data-tone="warn"] { background: var(--warning); }
-.nx-live-dot[data-tone="bad"] { background: var(--danger); animation: nx-pulse 1.6s ease-in-out infinite; }
-.nx-live-text { text-align: center; font-variant-numeric: tabular-nums; }
+
+/* 工作台事件流独立于会话运行状态，不能复用会话的脉冲点。 */
+.nx-connection { margin-right: 8px; flex-wrap: wrap; justify-content: flex-end; column-gap: 3px; }
+.nx-connection-name { text-align: right; word-break: keep-all; text-wrap: balance; }
+.nx-connection-name::before { content: ""; display: inline-block; margin: 0 5px 1px 0; width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.nx-connection[data-tone="warn"] .nx-connection-name::before { background: var(--warning); }
+.nx-connection[data-tone="bad"] .nx-connection-name::before { background: var(--danger); }
+.nx-connection[data-tone="bad"] { color: var(--danger); }
+.nx-slim-rail .nx-quota, .nx-slim-rail .nx-connection {
+  flex: none; flex-direction: column; width: 100%; margin: 0; padding: 0;
+  gap: 2px; text-align: center; text-wrap: balance; font-size: 10.5px; overflow-wrap: anywhere;
+}
+.nx-slim-rail .nx-connection-name { text-align: center; }
+.nx-slim-rail .nx-quota-label, .nx-slim-rail .nx-quota-values { flex: none; justify-content: center; }
+.nx-slim-rail .nx-quota-window { width: 100%; justify-content: center; column-gap: 2px; }
+.nx-slim-rail .nx-quota-values { width: 100%; }
 
 /* ============ 桌面圆角主舞台表面 ============ */
 .nx-stage {

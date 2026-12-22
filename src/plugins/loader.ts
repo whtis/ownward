@@ -29,7 +29,7 @@ import { BRAND_FAVICON_LINK_TAG } from "../brand-icon.ts";
 import { buildNoticeCard, sendCardToChat, sendMarkdownToChat, sendTextToChat } from "../lark-cards.ts";
 import { notify, type NotifyLevel } from "../notify.ts";
 import { computeNextRunAtMs, validateSchedule } from "../shift/schedule.ts";
-import { loadShifts, saveShifts } from "../shift/store.ts";
+import { mutateShifts } from "../shift/store.ts";
 import type { ShiftDelivery, ShiftJob, ShiftSchedule, ShiftSessionTarget } from "../shift/types.ts";
 import { wrapRoleSkill } from "../skills/role-envelope.ts";
 import { cfg, DATA, log, taskLink } from "../util.ts";
@@ -807,9 +807,14 @@ export function pluginSkillContextForRole(roleId: string, opts: { root?: string 
 export async function syncPluginShifts(opts: { root?: string; shiftRoot?: string; plugins?: PluginInstance[]; nowMs?: number } = {}): Promise<number> {
   const list = opts.plugins ?? await loadPlugins({ root: opts.root });
   const shiftRoot = opts.shiftRoot ?? DATA;
-  const existing = loadShifts(shiftRoot);
+  if (!list.some((p) => p.state === "ready" && p.manifest.shifts?.length)) return 0;
+  const added = mutateShifts(shiftRoot, (existing) => registerPluginShifts(existing, list, opts.nowMs ?? Date.now()));
+  if (added) log(`plugins: 同步了 ${added} 条插件定时钩子至 shifts.json`);
+  return added ?? 0;
+}
+
+function registerPluginShifts(existing: ShiftJob[], list: PluginInstance[], nowMs: number): number | undefined {
   const existingIds = new Set(existing.map((j) => j.id));
-  const nowMs = opts.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   let added = 0;
 
@@ -848,11 +853,7 @@ export async function syncPluginShifts(opts: { root?: string; shiftRoot?: string
       added++;
     }
   }
-  if (added > 0) {
-    saveShifts(existing, shiftRoot);
-    log(`plugins: 同步了 ${added} 条插件定时钩子至 shifts.json`);
-  }
-  return added;
+  return added || undefined;
 }
 
 /** 执行一次已到期的插件轻量无状态监控命令（如 `ownup` 盘中信号增量扫描），将结构化 alerts 推入通知流。 */

@@ -3,8 +3,10 @@ import { signal } from "@preact/signals";
 import { ApiError, connectEvents, getJSON, postJSON, type LiveStatus } from "./api.ts";
 import { lang, locale } from "./i18n.ts";
 import { configureTime } from "./time.ts";
-import { refreshWork, setWorkItems } from "./state/work.ts";
-import { onDecisionEvent, refreshPending } from "./state/decisions.ts";
+import { reconnectWork, refreshWork, setWorkItems } from "./state/work.ts";
+import { onDecisionEvent, reconnectDecisions, refreshPending } from "./state/decision-sync.ts";
+import { mergeFeed } from "./sources/feed-merge.ts";
+import type { FeedEntry } from "./sources/types.ts";
 import type { OnboardingJob } from "./onboarding/OnboardingCard.tsx";
 import { approvalPolicy, type ApprovalPolicyState } from "./state/approval-policy.ts";
 import { setAssistantName } from "./state/assistant-name.ts";
@@ -30,7 +32,7 @@ export type DaemonState = {
   [k: string]: unknown;
 };
 export type Task = { id: string; status?: string; title?: string; task?: string; ccSessionId?: string; [k: string]: unknown };
-export type FeedItem = { id?: string; ts?: string; text?: string; [k: string]: unknown };
+export type FeedItem = FeedEntry;
 
 const FEED_CAP = 200;
 
@@ -73,19 +75,48 @@ let started = false;
 export function startLive() {
   if (started) return;
   started = true;
-  getJSON<DaemonState>("/api/state").then(setState, (e) => { loadError.value = e as ApiError; });
+  getJSON<DaemonState>("/api/state").then(
+    (s) => { if (!daemonState.peek()) setState(s); },
+    (e) => { if (!daemonState.peek()) loadError.value = e as ApiError; },
+  );
   // 界面语言每次加载都报给 daemon（同旧 web/public/i18n.js）：飞书卡片、通知这些服务端文案跟着人用的语言走
   postJSON("/api/ui/lang", { lang }).catch(() => { /* 报不上不影响界面；下次加载再报 */ });
-  getJSON<Task[]>("/api/tasks").then((t) => { tasks.value = Array.isArray(t) ? t : []; }, (e) => { loadError.value = e as ApiError; });
   void refreshWork();
-  // /api/feed 是文件顺序（旧的在前）；signal 约定新的在前（SSE 帧插在最前），所以先倒过来（同旧 web S.feed = feed.reverse()）
-  getJSON<FeedItem[]>("/api/feed?limit=50").then((f) => { feed.value = Array.isArray(f) ? [...f].reverse().slice(0, FEED_CAP) : []; }, (e) => { loadError.value = e as ApiError; });
+
+  // /api/events 首帧只有 state / inbox / work 和可选的 onboarding。断线期间的任务和通知需要主动补拉。
+  let pulls: AbortController | undefined, received = 0;
+  function loadHistory() {
+    pulls?.abort();
+    pulls = new AbortController();
+    const { signal } = pulls;
+    const failed = (e: ApiError) => { if (!signal.aborted) loadError.value = e; };
+    const before = tasks.peek(), start = received;
+    getJSON<Task[]>("/api/tasks", { signal }).then((t) => {
+      if (!signal.aborted && tasks.peek() === before && Array.isArray(t)) tasks.value = t;
+    }, failed);
+    getJSON<FeedItem[]>("/api/feed?limit=50", { signal }).then((f) => {
+      if (signal.aborted || !Array.isArray(f)) return;
+      // 拉取期间的推送排在最前。补回的历史只进列表，不触发弹窗和系统通知。
+      const pushed = feed.peek().slice(0, received - start);
+      feed.value = mergeFeed(feed.peek(), [...pushed, ...f.reverse()], FEED_CAP);
+    }, failed);
+  }
+  loadHistory();
 
   connectEvents({
-    status: (s) => { live.value = s; if (s.ok) loadError.value = null; },
+    status: (s) => {
+      const recovered = s.ok && live.peek().retries > 0;
+      live.value = s;
+      if (s.ok) loadError.value = null;
+      if (recovered) { reconnectWork(); reconnectDecisions(); loadHistory(); }
+    },
     state: (d) => setState(d as DaemonState),
     tasks: (d) => { if (Array.isArray(d)) tasks.value = d as Task[]; },
-    feed: (d) => { feed.value = [d as FeedItem, ...feed.value].slice(0, FEED_CAP); for (const fn of feedListeners) fn(d as FeedItem); },
+    feed: (d) => {
+      ++received;
+      feed.value = mergeFeed(feed.peek(), [d as FeedItem], FEED_CAP);
+      for (const fn of feedListeners) fn(d as FeedItem);
+    },
     // 工作看板整份推送（连上时一帧，之后有变化就推，节流 1s）：列表只靠它，不轮询；当前会话由 WorkPage 监听 workItems 同步唤醒
     work: (d) => { setWorkItems(d); },
     // 一条审批变了（要问人 / 答了 / 过期）：看着的会话立刻刷新，列表的 pending 跟上

@@ -1,10 +1,10 @@
 // ＋ 新建（左轨底部的 ＋，快捷键 N）：像 IM 选联系人——搜索框 + 主助手 / 角色（项目 Owner / 领域 / 跨项目）/ 随便问 / 指定目录。
 // 选完不弹新窗口：中间栏进「草稿态」（地址 item=new:<对象>），输入框就是工作页那个 Composer，发出去才有会话（同旧 web/newsession.js）。
 // ↑↓ 在候选里移动，Enter 选中，Esc 关。
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { DialogCloseButton } from "../dialog.tsx";
 import { t } from "../i18n.ts";
-import { navigate } from "../router.ts";
+import { navigate, route } from "../router.ts";
 import { workItems } from "../state/work.ts";
 import { roleHue } from "../roles/model.ts";
 import { roles, rolesError } from "../roles/store.ts";
@@ -12,13 +12,15 @@ import { RoleAv } from "../roles/bits.tsx";
 import { contactGroups, draftItemId, type Contact } from "./contacts.ts";
 // 开关在 picker-state.ts（随主包）；本文件由 app.tsx 按需 import()。new.css 由 app.tsx 静态带进 main.css（chunk 里 import 的 CSS 会被拆成没人加载的 chunk-*.css）
 import { closePicker, openPicker, pickerOpen } from "./picker-state.ts";
+import { keyboardPick } from "./picker-open.ts";
 import { assistantName, assistantInitial } from "../state/assistant-name.ts";
 
 export { closePicker, openPicker, pickerOpen };
 
-export function pickContact(c: Contact) {
+export function pickContact(c: Contact, keyboard = false) {
   closePicker();
   navigate({ tab: "work", item: draftItemId(c.key), view: null, drawer: null, turn: null });
+  if (keyboard) keyboardPick.value = route.peek();
 }
 
 function ContactAv({ c }: { c: Contact }) {
@@ -31,9 +33,9 @@ export function NewPicker() {
   const [q, setQ] = useState(""), [sel, setSel] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const open = pickerOpen.value;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    setQ(""); setSel(0); setTimeout(() => input.current?.focus(), 0);
+    setQ(""); setSel(0); input.current?.focus();
     // 焦点不在搜索框（点过列表）时 Esc 也要能关
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") closePicker(); };
     addEventListener("keydown", esc);
@@ -49,7 +51,7 @@ export function NewPicker() {
     if (e.key === "Escape") { e.preventDefault(); closePicker(); }
     else if (e.key === "ArrowDown") { e.preventDefault(); setSel((cur + 1) % Math.max(1, flat.length)); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setSel((cur - 1 + flat.length) % Math.max(1, flat.length)); }
-    else if (e.key === "Enter" && flat[cur]) { e.preventDefault(); pickContact(flat[cur]); }
+    else if (e.key === "Enter" && flat[cur]) { e.preventDefault(); pickContact(flat[cur], true); }
   };
   let i = -1;
   return (
@@ -67,7 +69,7 @@ export function NewPicker() {
                 const on = ++i === cur;
                 return (
                   <button key={c.key} type="button" role="option" aria-selected={on} class="nx-contact" data-on={on ? "true" : undefined} data-key={c.key}
-                    onMouseEnter={() => setSel(flat.indexOf(c))} onClick={() => pickContact(c)}>
+                    onMouseEnter={() => setSel(flat.indexOf(c))} onClick={(e) => pickContact(c, e.detail === 0)}>
                     <ContactAv c={c} />
                     <span class="nx-contact-t"><span class="nx-contact-n">{c.key === "assistant" ? assistantName() : t(c.name)}</span><span class="nx-contact-s">{c.key.startsWith("role:") ? c.sub : t(c.sub)}</span></span>
                   </button>

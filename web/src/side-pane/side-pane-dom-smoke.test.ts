@@ -81,7 +81,7 @@ test("一期多标签分栏：本地文件多标签 + 行号引用 + /share/ 沙
   const md = [
     "- 文档：[guide.md](file:///Users/dev/workspace/guide.md)",
     "- 源码：[app.ts](file:///Users/dev/workspace/app.ts#L2)",
-    "- 报告：[季度复盘](https://own.example.com/share/code/tok123456789?code=112233)",
+    "- 报告：[季度复盘](https://own.example.com/share/code/tok123456789#code=Z5PZ43)",
     "- 本地服务：[Dev Server](http://localhost:5173/demo)",
     "- 外部搜索：[Google](https://www.google.com/search?q=ownward)",
   ].join("\n");
@@ -113,13 +113,17 @@ test("一期多标签分栏：本地文件多标签 + 行号引用 + /share/ 沙
     await until(() => copied.some((c) => c.includes("~/workspace/app.ts:L2") && c.includes("const b = 2;")));
     expect(copied.some((c) => c.includes("~/workspace/app.ts:L2") && c.includes("const b = 2;"))).toBe(true);
 
-    // 2. 点击公网域名下的 Ownward /share/ 链接 → 打开同源沙箱 iframe，且已剥离敏感 code 参数
+    // 2. 点击公网域名下的 Ownward /share/ 带码链接 → 站内打开同源免码沙箱 iframe（剥离 #code=），外开与复制保留 #code=
     const shareLink = [...stageEl.querySelectorAll("a")].find((a) => a.textContent === "季度复盘")!;
     await click(shareLink);
     expect(stageEl.querySelectorAll(".nx-sp-tab").length).toBe(3);
     const shareFrame = stageEl.querySelector<HTMLIFrameElement>("iframe.nx-sp-iframe");
-    expect(shareFrame?.getAttribute("sandbox")).toBe("allow-scripts allow-popups allow-downloads");
+    expect(shareFrame?.getAttribute("sandbox")).toBe("allow-scripts allow-popups allow-downloads allow-modals");
     expect(shareFrame?.getAttribute("src")).toBe("/share/code/tok123456789?preview=1");
+    expect(stageEl.querySelector<HTMLAnchorElement>("[data-act='sp-open-ext']")?.getAttribute("href"))
+      .toBe("https://own.example.com/share/code/tok123456789#code=Z5PZ43");
+    await click(stageEl.querySelector("[data-act='sp-copy-url']"));
+    expect(copied.at(-1)).toBe("https://own.example.com/share/code/tok123456789#code=Z5PZ43");
 
     // 3. 点击 localhost:5173 → 打开本机回环 web 标签
     const devLink = [...stageEl.querySelectorAll("a")].find((a) => a.textContent === "Dev Server")!;

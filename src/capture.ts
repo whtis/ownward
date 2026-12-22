@@ -16,6 +16,7 @@ import { projectReadmeSkeleton } from "./project-knowledge.ts";
 import { captureRouteLines, configuredRoutes, pickRoute, routesFor, type ProjectRoute } from "./project-routes.ts";
 import { DATA, ensureDir, fmt, log, writeFileAtomic } from "./util.ts";
 import { loadTasks } from "./dispatch.ts";
+import { resolveSafeVaultPath } from "./vault-path-guard.ts";
 
 const STATE_FILE = join(DATA, "capture.json");
 
@@ -305,20 +306,27 @@ export function removeEntry(content: string, key: string): string {
  *  根目录任务第一次暂时留在原处、后来归到了领域角色，原处那条要删，不然两边各一份 */
 export function removeKnowledge(scope: Scope, slug: string, date: string, key: string) {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(slug) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
-  for (const f of [join(inboxDir(scope), `${date}.md`), join(projectDir(slug, scope), "log", `${date.slice(0, 7)}.md`)]) {
-    if (!existsSync(f)) continue;
-    const cur = readFileSync(f, "utf8");
+  for (const rawPath of [join(inboxDir(scope), `${date}.md`), join(projectDir(slug, scope), "log", `${date.slice(0, 7)}.md`)]) {
+    const safe = resolveSafeVaultPath(VAULT_ROOT, rawPath, { rejectSymlink: true, mustBeMarkdown: true });
+    if (!safe.ok || !existsSync(safe.physical)) continue;
+    const cur = readFileSync(safe.physical, "utf8");
     const next = removeEntry(cur, key);
-    if (next !== cur) writeFileSync(f, next);
+    if (next !== cur) writeFileAtomic(safe.physical, next);
   }
 }
 
-/** 带 key 就整块覆盖，否则追加（文件不存在时 appendFileSync 会建） */
+/** 带 key 就整块覆盖，否则追加（经物理路径守卫校验后才写，P0-07） */
 function writeEntry(file: string, entry: string, key?: string) {
-  if (!key || !existsSync(file)) { appendFileSync(file, entry); return; }
-  const cur = readFileSync(file, "utf8");
-  if (!cur.includes(key)) { appendFileSync(file, entry); return; }
-  writeFileSync(file, upsertEntry(cur, key, entry));
+  const safe = resolveSafeVaultPath(VAULT_ROOT, file, { rejectSymlink: true, mustBeMarkdown: true });
+  if (!safe.ok) {
+    log(`capture: 拒绝写入越界或软链路径 ${file}（${safe.msg}）`);
+    return;
+  }
+  const target = safe.physical;
+  if (!key || !existsSync(target)) { appendFileSync(target, entry); return; }
+  const cur = readFileSync(target, "utf8");
+  if (!cur.includes(key)) { appendFileSync(target, entry); return; }
+  writeFileAtomic(target, upsertEntry(cur, key, entry));
 }
 
 /** 统一写入口：inbox（按天）+ 项目 log（按月）+ README 骨架。harvest 手动落盘也走这里。
@@ -332,20 +340,35 @@ export function appendKnowledge(
   const scope = scopeOverride ?? scopeOf(cwd);
   const date = opts?.date || fmt(new Date(), "date");
   const inbox = inboxDir(scope);
-  mkdirSync(inbox, { recursive: true });
-  const inboxFile = join(inbox, `${date}.md`);
-  if (!existsSync(inboxFile)) {
-    const scopeLine = scope ? `scope: ${scope}\n` : "";
-    writeFileSync(inboxFile, `---\ndate: ${date}\n${scopeLine}type: inbox\n---\n\n# ${date}\n\n`);
+  const safeInboxDir = resolveSafeVaultPath(VAULT_ROOT, inbox, { rejectSymlink: true });
+  if (safeInboxDir.ok) {
+    mkdirSync(safeInboxDir.physical, { recursive: true });
+    const inboxFile = join(safeInboxDir.physical, `${date}.md`);
+    const safeInboxFile = resolveSafeVaultPath(VAULT_ROOT, inboxFile, { rejectSymlink: true, mustBeMarkdown: true });
+    if (safeInboxFile.ok) {
+      if (!existsSync(safeInboxFile.physical)) {
+        const scopeLine = scope ? `scope: ${scope}\n` : "";
+        try { writeFileSync(safeInboxFile.physical, `---\ndate: ${date}\n${scopeLine}type: inbox\n---\n\n# ${date}\n\n`, { flag: "wx" }); } catch { /* EEXIST */ }
+      }
+      writeEntry(safeInboxFile.physical, entry, opts?.key);
+    }
+  } else {
+    log(`capture: 拒绝写入非法 inbox 目录 ${inbox}（${safeInboxDir.msg}）`);
   }
-  writeEntry(inboxFile, entry, opts?.key);
 
   const projDir = projectDir(slug, scope);
-  mkdirSync(join(projDir, "log"), { recursive: true });
-  const readme = join(projDir, "README.md");
+  const safeLogDir = resolveSafeVaultPath(VAULT_ROOT, join(projDir, "log"), { rejectSymlink: true });
+  if (!safeLogDir.ok) {
+    log(`capture: 拒绝写入非法项目日志目录 ${projDir}（${safeLogDir.msg}）`);
+    return;
+  }
+  mkdirSync(safeLogDir.physical, { recursive: true });
+  const safeReadme = resolveSafeVaultPath(VAULT_ROOT, join(projDir, "README.md"), { rejectSymlink: true, mustBeMarkdown: true });
   // 骨架文本只定义在 project-knowledge.ts：角色记忆包靠同一份占位行判「README 还是空模板」
-  if (!existsSync(readme)) writeFileSync(readme, projectReadmeSkeleton(slug, scope, date));
-  writeEntry(join(projDir, "log", `${date.slice(0, 7)}.md`), entry, opts?.key);
+  if (safeReadme.ok && !existsSync(safeReadme.physical)) {
+    try { writeFileSync(safeReadme.physical, projectReadmeSkeleton(slug, scope, date), { flag: "wx" }); } catch { /* EEXIST */ }
+  }
+  writeEntry(join(safeLogDir.physical, `${date.slice(0, 7)}.md`), entry, opts?.key);
 }
 
 /** 收割提示词。有项目口径时多要一个 project 字段（见 project-routes.ts），没有时与原来逐字相同 */
@@ -408,13 +431,15 @@ async function captureOne(
     }
   }
   const time = fmt(new Date(), "time");
+  const safeField = (v: unknown) => String(v ?? "").replace(/^(#{1,2})\s+/gm, "### ");
   const entry = [
-    `## ${time} | ${slug} | ${String(res.title).slice(0, 60)}`,
-    `- **Problem**: ${res.problem || "(见会话)"}`,
-    ...(res.failed ? [`- **Failed attempt**: ${res.failed}`] : []),
-    `- **Solution**: ${res.solution || "(见会话)"}`,
-    ...(res.files ? [`- **Files**: ${res.files}`] : []),
+    `## ${time} | ${slug} | ${String(res.title).replace(/\r?\n/g, " ").slice(0, 60)}`,
+    `- **Problem**: ${safeField(res.problem || "(见会话)")}`,
+    ...(res.failed ? [`- **Failed attempt**: ${safeField(res.failed)}`] : []),
+    `- **Solution**: ${safeField(res.solution || "(见会话)")}`,
+    ...(res.files ? [`- **Files**: ${safeField(res.files)}`] : []),
     ...(repoNames.length > 1 ? [`- **Repos**: ${repoNames.join(", ")}`] : []),
+    `- 来源: 本机交互会话（capture）`,
     "", "",
   ].join("\n");
   appendKnowledge(s.cwd, slug, entry, scope);

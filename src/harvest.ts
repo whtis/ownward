@@ -6,7 +6,7 @@ import { join } from "path";
 import { llmJson } from "./llm.ts";
 import type { WorkTask } from "./dispatch.ts";
 import { formatGitSummary, gitSnapshot, type GitIdentity } from "./flight-record.ts";
-import { fmt, loadState, log, updateState } from "./util.ts";
+import { cfg, fmt, loadState, log, updateState } from "./util.ts";
 
 const CLAUDE_PROJECTS = join(homedir(), ".claude", "projects");
 
@@ -228,51 +228,72 @@ export async function harvestTask(t: WorkTask): Promise<string | null> {
   if (!res?.title) { log(`harvest [${t.id}]: AI 总结失败（任务保持待收尾，稍后自动重试）`); return null; }
 
   const { appendKnowledge, domainFor, removeKnowledge, repoRootOf, scopeOf } = await import("./capture.ts");
-  const { ALL_SCOPES } = await import("./paths.ts");
+  const { ALL_SCOPES, WORK_SCOPE } = await import("./paths.ts");
+  const { resolveTaskAttribution, TASK_SLUG_RE } = await import("./task-attribution.ts");
   // role.json / tasks.json 都是磁盘上的外部输入：scope 要拼 vault 路径，不认识的值一律不用
   const validScope = (v: unknown): v is import("./paths.ts").Scope => typeof v === "string" && (ALL_SCOPES as string[]).includes(v);
   // 归属：带角色的任务记进角色的项目（项目 Owner 的主项目 / 领域角色的虚拟项目，scope 跟角色走）；
   // 人点名了角色却没有项目（跨项目角色等）→ 照旧按派发目录记，绝不拿模型的判断顶掉人选的角色；
   // 没带角色、又是在根目录（不是仓库）派的 → 按总结内容归到领域角色，拿不准就留在原处
-  let slug = (t.roleProject || t.project).toLowerCase();
-  let scope = validScope(t.roleScope) ? t.roleScope : undefined;
+  const attr = resolveTaskAttribution(t, { validScope, scopeOfDir: scopeOf, fallbackScope: WORK_SCOPE });
+  const rawFallbackSlug = String(t.roleProject || t.project || "").trim().toLowerCase();
+  let slug = attr.slug || (TASK_SLUG_RE.test(rawFallbackSlug) ? rawFallbackSlug : "");
+  if (!slug) {
+    log(`harvest [${t.id}]: 跳过收割——任务项目名不合法（${String(t.project || "").slice(0, 40)}）`);
+    return null;
+  }
+  let scope: import("./paths.ts").Scope | undefined = attr.explicitScope && attr.scope !== null ? attr.scope : undefined;
   let moveFrom: { slug: string; scope: import("./paths.ts").Scope } | null = null;
-  const SLUG_OK = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-  if (t.harvestFinal && t.harvestSlug && SLUG_OK.test(t.harvestSlug) && validScope(t.harvestScope)) {
+  if (attr.finalized && attr.scope !== null) {
     // 已经归到领域角色：定死。多轮重收时总结换了措辞，模型可能改口，条目会在两个项目各留一份
-    slug = t.harvestSlug; scope = t.harvestScope;
-  } else if (!t.roleId && !t.roleProject && scope === undefined && existsSync(t.projectDir) && !repoRootOf(t.projectDir)) {
+    slug = attr.slug; scope = attr.scope;
+  } else if (!t.roleId && !t.roleProject && !validScope(t.roleScope) && !(t.automation && validScope(t.automation.scope)) && existsSync(t.projectDir) && !repoRootOf(t.projectDir)) {
     const d = await domainFor([res.title, res.problem, res.solution].filter(Boolean).join("\n"));
     const { updateTask } = await import("./dispatch.ts");
     if (d) {
       // 之前暂时留在原处（第一轮素材太薄）的：这次归过去，原处那条按任务 id 删掉，不留两份
-      if (t.harvestSlug && SLUG_OK.test(t.harvestSlug) && validScope(t.harvestScope) && (t.harvestSlug !== d.slug || t.harvestScope !== d.scope)) {
+      if (t.harvestSlug && TASK_SLUG_RE.test(t.harvestSlug) && validScope(t.harvestScope) && (t.harvestSlug !== d.slug || t.harvestScope !== d.scope)) {
         moveFrom = { slug: t.harvestSlug, scope: t.harvestScope };
       }
       slug = d.slug; scope = d.scope;
       log(`harvest [${t.id}]: 根目录任务按内容归到领域角色 ${d.roleId}`);
       updateTask(t.id, { harvestSlug: slug, harvestScope: scope, harvestFinal: true });
     } else {
-      // 拿不准就先留在原处，但不定死——第一轮常常只是待命开场，等真干了活的那次重收再判
-      updateTask(t.id, { harvestSlug: slug, harvestScope: scopeOf(t.projectDir), harvestFinal: false });
+      // 拿不准就先留在原处，但不定死——第一轮常常只是待命开场，等真干了活的那次重收再判（P1-G：与实际落盘 scope 保持严格一致）
+      const fallbackSc = scopeOf(t.projectDir);
+      scope = fallbackSc;
+      updateTask(t.id, { harvestSlug: slug, harvestScope: fallbackSc, harvestFinal: false });
     }
   }
   // 标题时间固定用任务开始时间：重收时条目仍停在它该在的时间点上，覆盖也不会把顺序搅乱
+  // P0-03：清洗正文中的行首 `## `，避免任务摘要正文伪造顶层 inbox 分块边界拆离末尾来源行
+  const safeField = (v: unknown) => String(v ?? "").replace(/^(#{1,2})\s+/gm, "### ");
   const started = new Date(t.startedAt);
   const entry = [
-    `## ${fmt(started, "time")} | ${slug} | ${String(res.title).slice(0, 60)}`,
-    `- **Problem**: ${res.problem || t.task}`,
-    ...(res.failed_attempts ? [`- **Failed attempt**: ${res.failed_attempts}`] : []),
-    `- **Solution**: ${res.solution || "(见过程记录)"}`,
-    `- **Files**: ${res.files_changed || "(无)"}`,
+    `## ${fmt(started, "time")} | ${slug} | ${String(res.title).replace(/\r?\n/g, " ").slice(0, 60)}`,
+    `- **Problem**: ${safeField(res.problem || t.task)}`,
+    ...(res.failed_attempts ? [`- **Failed attempt**: ${safeField(res.failed_attempts)}`] : []),
+    `- **Solution**: ${safeField(res.solution || "(见过程记录)")}`,
+    `- **Files**: ${safeField(res.files_changed || "(无)")}`,
     `- 来源: Ownward 任务 \`${t.id}\`（${t.mode}${t.branch ? `，分支 ${t.branch}` : ""}）· 收割于 ${fmt(new Date(), "time")}`,
     "", "",
   ].join("\n");
   if (moveFrom) removeKnowledge(moveFrom.scope, moveFrom.slug, fmt(started, "date"), `\`${t.id}\``);
   // 记忆写在哪、角色下次就从哪读（派发目录名与主项目不一定同名）
-  appendKnowledge(t.projectDir, slug, entry, scope, {
+  const finalScope = scope ?? scopeOf(t.projectDir);
+  appendKnowledge(t.projectDir, slug, entry, finalScope, {
     key: `\`${t.id}\``, date: fmt(started, "date"),
   });
+  // 收割完成后按 input_hash 惰性刷新该项目自动现状（仅生产、跳过失败任务，内部自带异常隔离并核验返回 ok，P1-I）
+  if (cfg.prerelease?.enabled !== true && cfg.memory?.autoStatus?.enabled !== false && (t.exitCode === undefined || t.exitCode === 0)) {
+    try {
+      const { refreshProjectStatus } = await import("./project-status.ts");
+      const stRes = await refreshProjectStatus(finalScope, slug);
+      if (!stRes.ok) log(`harvest [${t.id}]: 自动现状刷新未成功：${stRes.msg}`);
+    } catch (e) {
+      log(`harvest [${t.id}]: 自动现状刷新失败（不影响收割）：${e}`);
+    }
+  }
   log(`harvest [${t.id}]: [${t.project}] ${res.title}`);
   return `${t.project}/${res.title}`;
 }

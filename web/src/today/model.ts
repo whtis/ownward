@@ -16,9 +16,9 @@ export function isLegacyRoutine(a: Pick<ActionView, "id">): boolean {
   return a.id.startsWith("routine:");
 }
 
-/** 今日页「需要你处理」的行动项：open / snoozed，去掉任务类与旧 routine 行动项；审批类（演进等上线批准）排前面，其余保持服务端顺序 */
+/** 今日页「需要你处理」的行动项：open，去掉任务类与旧 routine 行动项；审批类（演进等上线批准）排前面，其余保持服务端顺序 */
 export function todayActions(list: readonly ActionView[]): ActionView[] {
-  const open = list.filter((a) => (a.state === "open" || a.state === "snoozed") && !isTaskClass(a) && !isLegacyRoutine(a));
+  const open = list.filter((a) => a.state === "open" && !isTaskClass(a) && !isLegacyRoutine(a));
   return open.map((a, i) => ({ a, i })).sort((x, y) => (x.a.kind === "approve" ? 0 : 1) - (y.a.kind === "approve" ? 0 : 1) || x.i - y.i).map((x) => x.a);
 }
 
@@ -98,10 +98,10 @@ export function needsYou(items: readonly WorkItemX[] | null | undefined, decisio
   }
   // 同一张决策卡已经桥成拍板 Decision（kernel/approval/signoff.ts）：画 Decision 那张（同样的键、进坞），行动卡不再重复摆
   const bridged = signoffActionIds(decisions);
-  // 任务失败 / 结果待确认的行动卡（daemon reap 开的 task-fail:<id> / runner-uncertain:<id>）：这件事还在看板上，就以看板那张为准——
+  // 任务失败卡以看板为准。结果待确认需核对原命令，同一任务的后续轮次不能代替。
   // 否则同一个失败在「工作」和「行动项」里各数一次，看板按 24h 老化了它还挂在今日页（W8 A3）
   const onBoard = new Set((items || []).map((it) => it.id));
-  const dupOfBoard = (a: ActionView) => /^(task-fail|runner-uncertain):/.test(a.id) && !!a.ref?.task_id && onBoard.has(a.ref.task_id);
+  const dupOfBoard = (a: ActionView) => /^task-fail:/.test(a.id) && !!a.ref?.task_id && onBoard.has(a.ref.task_id);
   for (const a of todayActions(actions)) if (!isGoalsAction(a) && !bridged.has(a.id) && !dupOfBoard(a)) out.push({ kind: "action", key: `a:${a.id}`, a });
   return out;
 }
@@ -120,7 +120,7 @@ export function needsSummary(items: readonly WorkItemX[] | null | undefined, dec
   let work = 0, acts = 0, vets = 0;
   for (const c of needsYou(items, decisions, actions)) {
     if (c.kind !== "action") { cards.push(c); work++; continue; }
-    if (staleAction(c.a, now)) { older.push(c.a); continue; }
+    if (!memoryGroup(c.a.id) && !c.a.id.startsWith("runner-uncertain:") && staleAction(c.a, now)) { older.push(c.a); continue; }
     cards.push(c);
     if (vetRef(c.a)) vets++; else acts++;
   }
@@ -133,8 +133,8 @@ export function needsBreakdown(s: Pick<NeedsSummary, "work" | "actions" | "vets"
 }
 /** 独立「今日 → 总览」画非工作类行动项 + 静默折叠的 GitHub PR（PR 不占工作侧栏待处理，留在今日安静查看） */
 export function personalNeeds(s: NeedsSummary): NeedsSummary {
-  const cards = s.cards.filter((c) => c.kind === "action");
-  return { cards, older: s.older, prs: s.prs, work: 0, actions: s.actions, vets: s.vets };
+  const cards = s.cards.filter((c) => c.kind === "action" || (c.kind === "item" && c.item.shiftAlert));
+  return { cards, older: s.older, prs: s.prs, work: cards.filter((c) => c.kind === "item").length, actions: s.actions, vets: s.vets };
 }
 
 /** pending 的拍板 Decision 背后的 Action id（actionId；老 daemon 没这个字段时看 requestId = action:<id>，与服务端 actionIdOf 同一条） */
@@ -418,4 +418,11 @@ export function activeShiftRows(
       || (a.nextRunAtMs ?? Infinity) - (b.nextRunAtMs ?? Infinity)
       || a.name.localeCompare(b.name),
   );
+}
+
+/** 同一组可能有多代时间戳。只聚合已知的三种候选，保留各自的提醒 ID。 */
+export function memoryGroup(id: string): { kind: "role" | "project" | "global"; scope: "work" | "private" } | null {
+  const match = /^memory:(?:(project|role)-)?candidates(?::(private))?(?::\d+)?$/.exec(id);
+  if (!match) return null;
+  return { kind: match[1] === "project" ? "project" : match[1] === "role" ? "role" : "global", scope: match[2] ? "private" : "work" };
 }

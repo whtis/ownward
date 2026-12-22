@@ -4,11 +4,15 @@ import ai.ownward.app.data.DEFAULT_TOP_LEVEL_ROOT
 import ai.ownward.app.data.ServerConfig
 import ai.ownward.app.data.ServerRegistrySnapshot
 import ai.ownward.app.data.UpdatePolicy
+import ai.ownward.app.data.WorkItem
+import ai.ownward.app.data.WorkSnapshotOrder
 import ai.ownward.app.data.normalizeTopLevelRoot
 import ai.ownward.app.ui.ApprovalBar
 import ai.ownward.app.ui.ApprovalBottomSheet
 import ai.ownward.app.ui.ApprovalCenter
 import ai.ownward.app.ui.AssistantScreen
+import ai.ownward.app.ui.ChatInboxScreen
+import ai.ownward.app.ui.ChatInboxState
 import ai.ownward.app.ui.DispatchScreen
 import ai.ownward.app.ui.DraftScreen
 import ai.ownward.app.ui.LocalBottomBarPadding
@@ -168,7 +172,7 @@ private fun Root(restoringActivityState: Boolean, link: String?, onLinkConsumed:
 
 private data class Tab(val route: String, val label: String, val icon: @Composable () -> Unit)
 
-/** V4 定稿的底部四个 tab：主对话（默认首页）/ 事项 / 今日 / 更多 */
+/** V4 定稿的底部四个 tab：会话（默认首页）/ 事项 / 今日 / 更多 */
 internal val TAB_ROUTES = listOf("assistant", "work", "today", "more")
 
 internal fun topLevelRootForRoute(route: String?): String? = when (route) {
@@ -181,7 +185,7 @@ internal fun topLevelRootForRoute(route: String?): String? = when (route) {
 }
 
 internal const val TASK_ROUTE = "task/{id}?thread={thread}&view={view}&focus={focus}"
-internal const val ASSISTANT_ROUTE = "assistant?focus={focus}"
+internal const val ASSISTANT_ROUTE = "assistant/thread/{focus}"
 internal const val DRAFT_ROUTE = "draft?target={target}&name={name}&sub={sub}"
 
 internal fun navigationGraphRoot(initialTopLevelRoot: String): String =
@@ -202,19 +206,21 @@ private fun MainShell(
 ) {
     val nav: NavHostController = rememberNavController()
     val client = app.client(config)
+    val chats = remember(client) { ChatInboxState(client) }
     val graphRoot = navigationGraphRoot(initialTopLevelRoot)
     val approvalCenter = remember(client) { ApprovalCenter(client) }
-    var workBadgeCount by remember { mutableStateOf(0) }
+    val badgeOrder = remember(client) { WorkSnapshotOrder(polling = true) }
+    var badgeItems by remember(client) { mutableStateOf<List<WorkItem>>(emptyList()) }
     val pendingSessionIds = remember(approvalCenter.pending) {
         approvalCenter.pending.map { it.sessionId.ifEmpty { it.taskId } }
     }
-    val totalNeeds = maxOf(workBadgeCount, pendingSessionIds.filter { it.isNotEmpty() }.toSet().size)
+    val totalNeeds = remember(badgeItems, pendingSessionIds) { needsYouBadgeCount(badgeItems, pendingSessionIds) }
 
     val updateState by app.updater.state.collectAsState()
     val tabs = listOf(
-        Tab("assistant", tr("主对话", "Main chat")) { Icon(Icons.AutoMirrored.Filled.Chat, null) },
+        Tab("assistant", tr("会话", "Chats")) { Icon(Icons.AutoMirrored.Filled.Chat, null) },
         Tab("work", tr("事项", "Work")) {
-            BadgedBox(badge = { if (totalNeeds > 0) Badge { Text(totalNeeds.toString()) } }) {
+            BadgedBox(badge = { if (totalNeeds > 0) Badge(containerColor = ownwardColors.Warn, contentColor = ownwardColors.Bg) { Text(totalNeeds.toString()) } }) {
                 Icon(Icons.Filled.Work, null)
             }
         },
@@ -273,13 +279,13 @@ private fun MainShell(
     val scope = rememberCoroutineScope()
     var showApprovalSheet by remember { mutableStateOf(false) }
     var showNewSheet by remember { mutableStateOf(false) }
-    var focusWorkId by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
 
     Poller(key = "main-approval-center") { approvalCenter.tick() }
     Poller(key = "main-work-badge") {
+        val request = badgeOrder.beginRequest()
         runCatching { client.workItems() }.onSuccess { payload ->
-            workBadgeCount = needsYouBadgeCount(payload.items, pendingSessionIds)
+            if (badgeOrder.receive(payload, request) == WorkSnapshotOrder.Result.APPLY) badgeItems = payload.items
         }
         30_000L
     }
@@ -389,13 +395,11 @@ private fun MainShell(
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             composable("assistant") {
-                                AssistantScreen(
-                                    client = client,
-                                    focusKey = null,
-                                    onBack = null,
-                                    onOpenTask = { nav.navigate(taskRoute(it)) },
-                                    onSelfDispatch = { nav.navigate("dispatch") },
-                                    onNewTask = { showNewSheet = true },
+                                ChatInboxScreen(
+                                    state = chats,
+                                    pendingSessionIds = pendingSessionIds,
+                                    onNew = { showNewSheet = true },
+                                    onOpen = { navigateAppRoute(AppRoute.Item(it, "chat")) },
                                 )
                             }
                             composable("work") {
@@ -414,14 +418,16 @@ private fun MainShell(
                                 }
                                 WorkScreen(
                                     client = client,
-                                    onOpenTask = { nav.navigate("task/$it") },
+                                    onOpenTask = { nav.navigate(taskRoute(it)) },
                                     onNewTask = { showNewSheet = true },
-                                    onOpenAssistant = { key -> nav.navigate(if (key.isEmpty()) "assistant" else "assistant?focus=" + navEnc(key)) },
+                                    onOpenChats = { query, archived ->
+                                        chats.request = query to archived
+                                        navigateAppRoute(AppRoute.Item("assistant", "chat"))
+                                    },
+                                    onOpenAssistant = { key -> nav.navigate(assistantRoute(key)) },
                                     pendingSessionIds = pendingSessionIds,
                                     pendingRequestedAt = pendingReqAt,
-                                    highlightId = focusWorkId,
-                                    onHighlightShown = { focusWorkId = null },
-                                    onOpenThread = { id, n -> nav.navigate("task/$id?thread=$n") },
+                                    onOpenThread = { id, n -> nav.navigate(taskRoute(id, thread = n)) },
                                 )
                             }
                             composable("today") {
@@ -547,11 +553,12 @@ private fun MainShell(
                             }
                             composable(
                                 ASSISTANT_ROUTE,
-                                arguments = listOf(navArgument("focus") { type = NavType.StringType; nullable = true; defaultValue = null }),
+                                arguments = listOf(navArgument("focus") { type = NavType.StringType }),
                             ) { entry ->
                                 AssistantScreen(
                                     client = client,
-                                    focusKey = entry.arguments?.getString("focus"),
+                                    focusKey = entry.arguments?.getString("focus").orEmpty(),
+                                    pendingSessionIds = pendingSessionIds,
                                     onBack = { nav.popBackStack() },
                                     onOpenTask = { nav.navigate(taskRoute(it)) },
                                     onSelfDispatch = { nav.navigate("dispatch") },
@@ -571,10 +578,9 @@ private fun MainShell(
                                     sub = entry.arguments?.getString("sub").orEmpty(),
                                     onBack = { nav.popBackStack() },
                                     onSent = { id ->
-                                        focusWorkId = id ?: ""
-                                        if (!nav.popBackStack("work", false)) nav.navigate("work") {
-                                            popUpTo(graphRoot) { saveState = true }
-                                            launchSingleTop = true
+                                        if (id == null) nav.popBackStack()
+                                        else nav.navigate(appRouteNav(AppRoute.Item(id, "chat"))) {
+                                            popUpTo(DRAFT_ROUTE) { inclusive = true }
                                         }
                                     },
                                 )
@@ -629,10 +635,6 @@ private fun MainShell(
                     onPick = { c ->
                         showNewSheet = false
                         when {
-                            c.key == "assistant" -> nav.navigate("assistant") {
-                                popUpTo(graphRoot) { saveState = true }
-                                launchSingleTop = true
-                            }
                             c.key == "dir" -> nav.navigate("dispatch")
                             else -> nav.navigate("draft?target=" + navEnc(c.key) + "&name=" + navEnc(c.name) + "&sub=" + navEnc(c.sub))
                         }

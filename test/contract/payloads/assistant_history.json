@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "q": "",
+  "hits": [
+    {
+      "taskId": "as:first",
+      "sessionId": "",
+      "key": "as:first",
+      "ord": 0,
+      "role": "assistant",
+      "name": "",
+      "ts": "2026-11-04T09:00:04.000Z",
+      "snippet": "上午十点开始",
+      "lastAt": 1793782804000,
+      "project": "Ownward",
+      "title": "周五的评审",
+      "mode": "assistant",
+      "archived": true
+    }
+  ]
+}

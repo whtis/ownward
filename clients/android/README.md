@@ -1,7 +1,10 @@
 # Ownward Android
 
-Jetpack Compose 客户端：底部四个 tab「主对话 / 事项 / 今日 / 更多」，
-全局胶囊条收审批。约定见仓库根 `SELF.md` 规则 12「移动端」几段与 `docs/app-guidelines.md`。
+Jetpack Compose 客户端有「会话 / 事项 / 今日 / 更多」四个标签，全局审批条接收请求。
+「会话」按最近活动排列，顶部可搜索主助手话题、角色任务和归档内容。点右上角「＋」新建，长按会话或用行尾菜单置顶、归档和恢复。
+两端共用的检索规则和验收场景见[移动会话说明](../../docs/mobile-chats.md)。
+
+约定见仓库根 `SELF.md` 规则 12「移动端」几段与 `docs/app-guidelines.md`。
 
 ## 开发
 

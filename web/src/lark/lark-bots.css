@@ -1,0 +1,271 @@
+/* 飞书机器人绑定弹层与入口芯片（严守 web/DESIGN.md token，无硬编码色值） */
+.nx-lb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--bg-canvas) 55%, transparent);
+}
+.nx-lb-modal {
+  width: 100%;
+  max-width: 520px;
+  max-height: min(88vh, 720px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-modal);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+.nx-lb-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.nx-lb-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+.nx-lb-sub {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.nx-lb-body {
+  padding: 14px 16px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.nx-lb-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nx-lb-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nx-lb-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.nx-lb-inline-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.nx-lb-in {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+}
+.nx-lb-in:focus {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+.nx-lb-seg {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  padding: 4px 10px;
+  border-radius: calc(var(--radius-control) - 2px);
+  cursor: pointer;
+}
+.nx-lb-seg[data-on="true"] {
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-weight: 500;
+  border: 1px solid var(--border-subtle);
+}
+.nx-lb-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nx-lb-grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.nx-lb-cred-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.nx-lb-toggle-wrap {
+  justify-content: flex-end;
+  padding-bottom: 4px;
+}
+.nx-lb-hint {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  line-height: 1.45;
+}
+.nx-lb-note {
+  padding: 8px 10px;
+  border-radius: var(--radius-row);
+  background: var(--attention-soft);
+  color: var(--attention-ink);
+  font-size: 12.5px;
+}
+.nx-lb-pair {
+  padding: 10px 12px;
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nx-lb-pair[data-status="matched"] {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: transparent;
+}
+.nx-lb-code {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.nx-lb-lookup {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.nx-lb-ready {
+  padding: 8px 10px;
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+.nx-lb-warns {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: var(--text-secondary);
+}
+.nx-lb-err {
+  padding: 8px 10px;
+  border-radius: var(--radius-row);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.nx-lb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.nx-lb-foot-l,
+.nx-lb-foot-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 角色 / 主助手入口的轻量状态点与设置页机器人行 */
+.nx-lb-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-disabled);
+  margin-right: 5px;
+  vertical-align: middle;
+}
+.nx-lb-dot[data-on="true"] {
+  background: var(--success);
+}
+.nx-lb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.nx-lb-tag {
+  display: inline-block;
+  padding: 0 5px;
+  margin-left: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 17px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  vertical-align: middle;
+}
+.nx-lb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nx-lb-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.nx-lb-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.nx-lb-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.nx-lb-card-sub {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.nx-lb-card-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+@media (max-width: 600px) {
+  .nx-lb-grid2 { grid-template-columns: 1fr; }
+}

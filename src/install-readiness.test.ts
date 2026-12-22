@@ -178,12 +178,14 @@ describe("V4 fresh-machine install & single-CLI readiness", () => {
   });
 
   test("ensureOrgMain 与 llmJson 在无 claude、仅装 agy 的机器上自动走 agy，零 CLI 时优雅返回 null", async () => {
+    const prevAssistant = cfg.assistant;
     const prevActive = cfg.activeEngine;
     const prevDefaults = cfg.dispatch?.defaults;
     const prevLlm = structuredClone(cfg.llm);
     const prevProviders = structuredClone(cfg.providers);
     const binDir = mkdtempSync(join(tmpdir(), "ownward-only-agy-"));
     try {
+      cfg.assistant = { ...prevAssistant, provider: "", model: "" };
       cfg.activeEngine = { provider: "", model: "", effort: "" };
       cfg.dispatch.defaults = { ...cfg.dispatch.defaults, provider: "", model: "", effort: "" };
       const list: any[] = [];
@@ -245,6 +247,7 @@ describe("V4 fresh-machine install & single-CLI readiness", () => {
       expect(await llmJson("no cli installed", { quiet: true, timeoutMs: 5_000 })).toBeNull();
     } finally {
       useOrgMainDepsForTest(null);
+      cfg.assistant = prevAssistant;
       cfg.activeEngine = prevActive;
       cfg.dispatch.defaults = prevDefaults;
       cfg.llm = prevLlm;

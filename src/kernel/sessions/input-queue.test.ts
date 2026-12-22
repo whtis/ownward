@@ -8,8 +8,12 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { parseQueued, QUEUE_MAX_ITEMS, SessionInputQueueStore } from "./input-queue.ts";
 import { KernelSessionService } from "./service.ts";
+import { SessionRunnerBridgeStore } from "./bridge-store.ts";
+import { noticeService } from "../approval/notices.ts";
 import { SessionRepository } from "../../sessions/repository.ts";
 import { RunnerCommandJournal } from "../../runner/journals.ts";
+import { RunnerClient } from "../../runner/client.ts";
+import { RunnerSessionConsumer } from "./runner-consumer.ts";
 import { RunnerServer, type RunnerProvider } from "../../runner/server.ts";
 
 const roots: string[] = [];
@@ -47,10 +51,31 @@ describe("SessionInputQueueStore", () => {
     store.remove("s1", item.id); expect(store.empty()).toBeTrue();
     expect(store.list("s1")).toEqual([]);
   });
+  test("相同请求号在等待和派发中都只接受原消息重试，正文或图片变化明确报错", () => {
+    const store = new SessionInputQueueStore(fresh());
+    const item = () => parseQueued("/BTW  A", [], "retry");
+    store.push("task", item());
+    for (const pending of [false, true]) {
+      if (pending) store.beginBatch("task", "cmd");
+      store.push("task", item());
+      expect(() => store.push("task", parseQueued("B", [], "retry"))).toThrow(/内容不同/);
+      expect(() => store.push("task", parseQueued("/BTW  A", [{ media_type: "image/png", data: "AQ==" }], "retry"))).toThrow(/内容不同/);
+      expect(store.list("task").length + (store.pendingBatch("task")?.items.length ?? 0)).toBe(1);
+    }
+  });
   test("排到上限报错，不无声吃掉", () => {
     const root = fresh(), store = new SessionInputQueueStore(root);
     for (let i = 0; i < QUEUE_MAX_ITEMS; i++) store.push("s1", parseQueued(`第${i}条`, []));
     expect(() => store.push("s1", parseQueued("再来一条", []))).toThrow(/上限/);
+  });
+  test("任务已从共享会话解绑，原队首保留可撤，不转给其他任务", () => {
+    const store = new SessionInputQueueStore(fresh());
+    const item = { ...parseQueued("B"), taskId: "task-b" };
+    store.push("task", item);
+    expect(() => store.beginBatch("task", "cmd", ["task"])).toThrow(/所属任务/);
+    expect(store.pendingBatch("task")).toBeUndefined();
+    expect(store.list("task")).toEqual([item]);
+    expect(store.remove("task", item.id)).toBeTrue();
   });
 });
 
@@ -67,6 +92,58 @@ function heldProvider(seen: string[], held: Promise<void>): RunnerProvider {
 function seed(root: string) { const cwd = join(root, "repo"); mkdirSync(cwd); new SessionRepository(root).reserve({ taskId: "task", providerId: "claude", cwd }); }
 
 describe("Runner 会话的忙时输入队列", () => {
+  test("连接 Runner 期间释放输入权，写入前退回批次和决定", async () => {
+    const root = fresh(); seed(root);
+    const seen: string[] = [], server = new RunnerServer(root, () => heldProvider(seen, Promise.resolve()));
+    const queue = new SessionInputQueueStore(root), bridge = new SessionRunnerBridgeStore(root), notices = noticeService(root);
+    const item = parseQueued("排队输入", [], "race-connect"), note = notices.record({ taskId: "task", kind: "note", text: "未交付的决定" });
+    let connected = false, resume!: () => void;
+    const blocked = new Promise<void>((resolve) => { resume = resolve; });
+    class DelayedClient extends RunnerClient {
+      override async connect() { await super.connect(); connected = true; await blocked; }
+    }
+    server.start();
+    try {
+      const service = new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => new DelayedClient(root)));
+      queue.push("task", item);
+      service.resumeQueued();
+      expect(await until(() => connected)).toBeTrue();
+      expect(notices.get(note.id)?.consumedAt).toBeDefined();
+      const control = await new KernelSessionService(root).acquireControl("task", "observing");
+      expect(control).toMatchObject({ control: "observing", released: true });
+      resume();
+      expect(await until(() => !queue.pendingBatch("task"))).toBeTrue();
+      expect(queue.list("task")).toEqual([item]);
+      expect(notices.get(note.id)?.consumedAt).toBeUndefined();
+      expect(bridge.list("task")).toMatchObject([{ disposition: "rejected", errorCode: "SESSION_CONTROL_REQUIRED" }]);
+      expect(new RunnerCommandJournal(root).readStrict()).toEqual([]);
+      expect(seen).toEqual([]);
+    } finally { resume(); server.stop(); }
+  });
+
+  test("多个任务共享原生会话，按各自的任务排队、合并和重试", async () => {
+    const root = fresh(), cwd = join(root, "repo"), repo = new SessionRepository(root); mkdirSync(cwd);
+    for (const taskId of ["task", "task-b"]) repo.bind({ taskId, providerId: "claude", nativeRef: "shared", cwd });
+    const queue = new SessionInputQueueStore(root), bridge = new SessionRunnerBridgeStore(root), service = new KernelSessionService(root);
+    const seen: string[] = [], server = new RunnerServer(root, () => heldProvider(seen, Promise.resolve()));
+    server.start();
+    try {
+      // 升级前排队的旧项按默认任务归属。相同键不能吞掉另一个任务的输入。
+      queue.push("task", parseQueued("A", [], "same"));
+      const b = { text: "B", clientMutationId: "same" }, c = { text: "C", clientMutationId: "b2" };
+      for (const input of [b, b, c]) expect(await service.send("task-b", input)).toEqual({ queued: true });
+      expect(queue.list("task").map((item) => item.text)).toEqual(["A", "B", "C"]);
+      service.resumeQueued();
+      expect(await until(() => queue.empty() && bridge.list("task").every((cmd) => cmd.terminal))).toBeTrue();
+      expect(seen).toEqual(["A", "B\n\nC"]);
+      const commands = bridge.list("task");
+      expect(commands.map((cmd) => cmd.taskId)).toEqual(["task", "task-b"]);
+      const restarted = new KernelSessionService(root);
+      for (const input of [b, c]) expect((await restarted.send("task-b", input)).commandId).toBe(commands[1]!.commandId);
+      expect(bridge.list("task")).toHaveLength(2);
+    } finally { server.stop(); }
+  });
+
   test("忙时不硬发：进队列、可见、本轮结束自动发出", async () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();
@@ -149,6 +226,91 @@ describe("Runner 会话的忙时输入队列", () => {
       await service.send("task", { text: "补一句", clientMutationId: "m2" });
       expect((await service.state("task")).queued).toMatchObject([{ text: "补一句" }]);
     } finally { release(); await Bun.sleep(20); server.stop(); }
+  });
+
+  test("排队合并并重启后，按原文重试任何成员都返回同一条回执", async () => {
+    const root = fresh(); seed(root);
+    const queue = new SessionInputQueueStore(root), bridge = new SessionRunnerBridgeStore(root);
+    const seen: string[] = [], server = new RunnerServer(root, () => heldProvider(seen, Promise.resolve()));
+    const images = [{ media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" }];
+    const inputs = [{ text: " 第一句 ", images, clientMutationId: "m1" }, { text: "/BTW  补充", images: [], clientMutationId: "m2" }];
+    server.start();
+    try {
+      for (const input of inputs) queue.push("task", parseQueued(input.text, input.images, input.clientMutationId));
+      new KernelSessionService(root).resumeQueued();
+      expect(await until(() => queue.empty() && !!bridge.list("task")[0]?.terminal)).toBeTrue();
+      const { commandId, runId, inputHash } = bridge.list("task")[0]!;
+      const frame = JSON.stringify({ text: "（用户补充背景，供参考）\n- 补充\n\n第一句", images });
+      expect(inputHash.split(":")[1]).toBe(new Bun.CryptoHasher("sha256").update(frame).digest("hex"));
+      const restarted = new KernelSessionService(root);
+      for (const input of inputs) {
+        expect(await restarted.send("task", input)).toEqual({ queued: false, commandId, runId });
+      }
+      expect(seen).toEqual(["（用户补充背景，供参考）\n- 补充\n\n第一句"]);
+      expect(bridge.list("task")).toHaveLength(1);
+      // 相同 id 和文字，去掉图片就不是原来的请求。
+      expect((await restarted.send("task", { ...inputs[0], images: [] })).commandId).not.toBe(commandId);
+      expect(await until(() => seen.length === 2 && bridge.list("task").every((c) => c.terminal))).toBeTrue();
+    } finally { server.stop(); }
+  });
+
+  test("旧排队项、拒收和 solo 仍按原输入身份匹配", () => {
+    const bridge = new SessionRunnerBridgeStore(fresh());
+    const base = { taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run" as const };
+    const legacy = { id: "q1", text: "补充", btw: true, images: [], clientMutationId: "m1" };
+    const batch = bridge.reserve({ ...base, serializedInput: "merged", queuedItems: [legacy, parseQueued("另一句", [], "m2")] }).command;
+    const retry = { ...base, clientMutationId: "m1", serializedInput: JSON.stringify({ text: "/btw 补充", images: [] }) };
+    expect(bridge.find(retry)?.commandId).toBe(batch.commandId);
+    expect(bridge.find({ ...retry, clientMutationId: "m2" })).toBeUndefined();
+    expect(bridge.find({ ...retry, taskId: "other" })).toBeUndefined();
+    bridge.abandon(batch.commandId, "RUNNER_SUBMIT_REJECTED");
+    expect(bridge.find(retry)).toBeUndefined();
+
+    const clientMutationId = "pr-watch:123", item = parseQueued(" 更新 PR\n", [], clientMutationId, true);
+    const solo = bridge.reserve({ ...base, serializedInput: "trimmed", clientMutationId, queuedItems: [item] }).command;
+    expect(solo.clientMutationId).toBe(clientMutationId);
+    expect(solo.inputHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(bridge.find({ ...base, clientMutationId, serializedInput: JSON.stringify({ text: " 更新 PR\n", images: [] }) })?.commandId).toBe(solo.commandId);
+  });
+
+  test("直发判忙期间释放输入权，拒绝旧请求且不留下排队消息", async () => {
+    const root = fresh(); seed(root);
+    const service = new KernelSessionService(root), seen: string[] = [];
+    const server = new RunnerServer(root, () => heldProvider(seen, Promise.resolve())); server.start();
+    try {
+      const send = service.send("task", { text: "竞态输入" });
+      const release = service.acquireControl("task", "observing");
+      await expect(send).rejects.toMatchObject({ code: "SESSION_CONTROL_REQUIRED" });
+      await release;
+      expect(new SessionInputQueueStore(root).empty()).toBeTrue();
+      expect(new SessionRunnerBridgeStore(root).list("task")).toHaveLength(0);
+      expect(seen).toEqual([]);
+    } finally { server.stop(); }
+  });
+
+  test("出队后到提交 Runner 前释放输入权，归还决定和原队列，接管后只发一次", async () => {
+    const root = fresh(); seed(root);
+    const queue = new SessionInputQueueStore(root), bridge = new SessionRunnerBridgeStore(root), service = new KernelSessionService(root);
+    const item = parseQueued("排队输入", [], "m1"), notices = noticeService(root);
+    const note = notices.record({ taskId: "task", kind: "note", text: "用户的补充" });
+    const seen: string[] = [], server = new RunnerServer(root, () => heldProvider(seen, Promise.resolve())); server.start();
+    try {
+      queue.push("task", item);
+      service.resumeQueued();
+      await Promise.resolve(); // flush 已过 busy 并预占 command，postTurn 还没进入 IPC
+      expect(queue.pendingBatch("task")?.items).toEqual([item]);
+      await service.acquireControl("task", "observing");
+      expect(await until(() => !queue.pendingBatch("task"))).toBeTrue();
+      expect(bridge.list("task")).toMatchObject([{ terminal: true, disposition: "rejected" }]);
+      expect(notices.get(note.id)?.consumedAt).toBeUndefined();
+      expect(queue.list("task")).toEqual([item]);
+      expect(seen).toEqual([]);
+      await service.acquireControl("task", "ownward");
+      expect(await until(() => queue.empty() && seen.length === 1 && bridge.list("task").every((c) => c.terminal))).toBeTrue();
+      expect(seen[0]).toContain("用户的补充");
+      expect(seen[0]).toContain("排队输入");
+      expect((await service.send("task", { text: item.text, clientMutationId: item.clientMutationId })).commandId).toBe(bridge.list("task")[1]!.commandId);
+    } finally { server.stop(); }
   });
 
   // HTTP 契约走一遍真 handler：客户端只认这层，service 对了但路由没接上等于没做

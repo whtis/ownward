@@ -52,17 +52,19 @@ function LazyDialogShell({ err, close }: { err: string; close: () => void }) {
   );
 }
 
-export type LazyComp<P> = FunctionComponent<P> & { preload: () => void };
+export type LazyComp<P> = FunctionComponent<P> & { preload: () => Promise<void> };
 /** inline：载入中 / 载不进来就地画一行（页里的一块，如设置页的分节正文），不套整块的空态框；
  *  quiet：载入中不占位（浮层）；dialog：弹层（＋ 新建、快捷键表）——载入中 / 载不进来都先弹一个框（LazyDialogShell），Esc / 点框外 / 「关闭」调它 */
 export function lazyPage<P extends object>(loader: () => Promise<FunctionComponent<P>>, opts: { quiet?: boolean; dialog?: () => void; inline?: boolean } = {}): LazyComp<P> {
   const comp = signal<FunctionComponent<P> | null>(null);
   const failed = signal<string | undefined>(undefined);
-  let loading = false;
+  let loading: Promise<void> | undefined;
   const load = () => {
-    if (comp.value || loading) return;
-    loading = true; failed.value = "";
-    loader().then((C) => { comp.value = C; }, (e) => { failed.value = String((e as Error)?.message || e); }).finally(() => { loading = false; });
+    if (comp.value) return Promise.resolve();
+    if (loading) return loading;
+    failed.value = "";
+    loading = loader().then((C) => { comp.value = C; }, (e) => { failed.value = String((e as Error)?.message || e); }).finally(() => { loading = undefined; });
+    return loading;
   };
   const Lazy = function Lazy(props: P) {
     const C = comp.value;

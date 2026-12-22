@@ -28,6 +28,7 @@ enum NewTarget: Hashable, Sendable {
 
 /// 四个 tab 各自的路由（每个 tab 一条 NavigationStack）
 enum Route: Hashable, Sendable {
+    case chatSearch(query: String, archived: Bool)
     case task(String)
     case taskThread(id: String, thread: Int)        // 「工作」里的线程卡：同一会话，定位到第 n 问
     case item(id: String, view: ItemView)           // 深链 / 指定视图打开一件事（id 可带 #n）
@@ -48,12 +49,12 @@ enum Route: Hashable, Sendable {
     case observe(ccId: String?, taskId: String?)    // 旁观外部会话 / terminal 任务
 }
 
-/// V4 四个底栏 tab：主对话（默认首页）/ 事项 / 今日 / 更多。rawValue 存进 UserDefaults 记住上次停在哪
+/// V4 四个底栏 tab：会话（默认首页）/ 事项 / 今日 / 更多。rawValue 存进 UserDefaults 记住上次停在哪
 enum AppTab: String, Hashable, CaseIterable {
     case assistant, work, today, more
     var title: String {
         switch self {
-        case .assistant: tr("主对话", "Main chat")
+        case .assistant: tr("会话", "Chats")
         case .work: tr("事项", "Work")
         case .today: tr("今日", "Today")
         case .more: tr("更多", "More")
@@ -77,7 +78,7 @@ struct AppTabPreference {
         self.defaults = defaults
     }
 
-    /// 默认首页是「主对话」；之后记住上次停在哪。调试入口只覆盖本次初始显示，不写回用户上次选择。
+    /// 默认首页是「会话」；之后记住上次停在哪。调试入口只覆盖本次初始显示，不写回用户上次选择。
     func initialTab(debugOverride: String? = nil) -> AppTab {
         if let debugOverride, let tab = Self.tab(debugOverride) { return tab }
         return defaults.string(forKey: Self.key).flatMap(Self.tab) ?? .assistant

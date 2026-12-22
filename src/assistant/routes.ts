@@ -7,8 +7,13 @@ export async function routeAssistant(req: Request, url: URL): Promise<Response |
 
   if (req.method === "GET" && p === "/api/assistant") {
     const { assistantState, assistantControlState } = await import("../assistant.ts");
-    const control = await assistantControlState();
-    return json({ ...assistantState(Math.min(500, Math.max(1, parseInt(url.searchParams.get("limit") || "200", 10) || 200))), ...control });
+    const threadId = url.searchParams.get("threadId")?.trim();
+    if (threadId !== undefined && !threadId) return json({ ok: false, msg: "缺少话题 ID" }, 400);
+    const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get("limit") || "200", 10) || 200));
+    const state = assistantState(limit, undefined, threadId);
+    if (threadId && !state.messages.length) return json({ ok: false, msg: "未找到这条会话" }, 404);
+    const ids = threadId ? new Set(state.messages.map((m) => m.id)) : undefined;
+    return json({ ...state, ...await assistantControlState(ids) });
   }
   if (req.method === "POST" && p === "/api/assistant/control") {
     const body = await req.json().catch(() => null) as { action?: unknown; target?: unknown; confirm?: unknown } | null;

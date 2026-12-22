@@ -206,7 +206,8 @@ describe("own CLI 隔离端到端测试（P0 + P1）", () => {
     const pubJson = JSON.parse(pub.stdout);
     const token = pubJson.entry.token as string;
     expect(pubJson.action).toBe("created");
-    expect(pubJson.url).toContain(`/share/code/${token}`);
+    expect(pubJson.url).toContain(`/share/code/${token}#code=${pubJson.passcode}`);
+    expect(pubJson.plainUrl).toContain(`/share/code/${token}`);
     expect(pubJson.passcode).toBeTruthy();
 
     const listed = await runCli(["shares", "list", "--json"], env);
@@ -216,6 +217,22 @@ describe("own CLI 隔离端到端测试（P0 + P1）", () => {
     const upd = await runCli(["shares", "update", token, "report-v2.html", "--note", "第二版", "--json"], env);
     expect(upd.code, upd.stderr).toBe(0);
     expect(JSON.parse(upd.stdout).revision).toBe(2);
+
+    const expDays = await runCli(["shares", "expire", token, "3"], env);
+    expect(expDays.code, expDays.stderr).toBe(0);
+    expect(expDays.stdout).toContain("有效期已修改");
+
+    const expDate = await runCli(["shares", "expire", token, "2027-02-20"], env);
+    expect(expDate.code, expDate.stderr).toBe(0);
+    expect(expDate.stdout).toContain("2027-02-20");
+
+    const expPerm = await runCli(["shares", "expire", token, "permanent"], env);
+    expect(expPerm.code, expPerm.stderr).toBe(0);
+    expect(expPerm.stdout).toContain("永久有效");
+
+    const expPast = await runCli(["shares", "expire", token, "2020-01-01"], env);
+    expect(expPast.code).toBe(1);
+    expect(expPast.stderr).toContain("不能早于当前时间");
 
     const rb = await runCli(["shares", "rollback", token, "1"], env);
     expect(rb.code, rb.stderr).toBe(0);

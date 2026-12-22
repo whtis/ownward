@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { WorkItem } from "../types.ts";
-import { filterLocal, highlight, localItems, mixResults, moveSel, noteItems, sessionItems, shareItems } from "./model.ts";
+import { filterLocal, highlight, localItems, results, moveSel, noteItems, sessionItems, shareItems } from "./model.ts";
 
 const W = (id: string, title: string): WorkItem => ({ id, kind: "task", title, who: { roleName: "ERP Owner", project: "erp" }, column: "running", reason: "在跑", pending: 0, nodes: [], conclusion: "", lastAt: 0, links: { sessionId: id }, seen: false, fresh: false, acts: [] });
 const items = localItems({ sections: [{ id: "ui", label: "界面", desc: "皮肤与语言" }], work: [W("t1", "导出按钮挪到右上角"), W("t2", "修复登录")] });
@@ -22,13 +22,23 @@ test("筛选：子串不分大小写，命中提示也算；输入「设置」�
   expect(filterLocal(items, "设置").map((x) => x.group)).toEqual(["page", "page"]);
 });
 
-test("混排：本地在前；远端只在对应当前查询时拼上，去重，封顶 40", () => {
-  const ses = sessionItems([{ taskId: "t9", snippet: "导出 csv", project: "erp", title: "导出" }, { taskId: "t9", snippet: "第二条", project: "erp", title: "导出" }, { taskId: "t1", snippet: "x", project: "erp", title: "" }]);
-  expect(ses.map((x) => x.key)).toEqual(["ses:t9", "ses:t1"]);   // 每个会话只留第一条
-  const local = filterLocal(items, "导出");
-  expect(mixResults(local, { q: "导出", items: ses }, "导出").map((x) => x.group)).toEqual(["item", "session", "session"]);
-  expect(mixResults(local, { q: "导", items: ses }, "导出").length).toBe(1);   // 旧查询的回包不混进来
-  expect(mixResults(local, { q: "导", items: ses }, "导").length).toBe(1);     // 1 个字不查远端
+test("同一会话保留多条消息，按来源和时间筛选，事项同时间按标识稳定排列", () => {
+  const now = Date.UTC(2026, 11, 18), yesterday = now - 86400000;
+  const hit = { field: "message" as const, taskId: "t1", title: "校对", project: "erp", roleName: "编辑", archived: false, at: now };
+  const remote = sessionItems([
+    { ...hit, ord: 9, snippet: "简历新稿" },
+    { ...hit, taskId: "as:old", messageId: "reply", snippet: "简历二稿", at: yesterday },
+    { ...hit, ord: 0, snippet: "简历初稿", at: now - 15 * 86400000 },
+  ]);
+  const local = localItems({ sections: [], work: [{ ...W("b", "简历"), lastAt: now }, { ...W("a", "简历"), lastAt: now }, W("c", "简历")] });
+  expect(results(local, remote, "简历", "messages", "all", 0, now).map((x) => x.key)).toEqual(["msg:t1:9", "msg:as:old:reply", "msg:t1:0"]);
+  expect(results(local, remote, "简历", "all", "task", 7, now).map((x) => x.key)).toEqual(["msg:t1:9", "item:a", "item:b"]);
+  expect(results(local, remote, "简历", "messages", "assistant", 30, now)[0]?.hit?.messageId).toBe("reply");
+  expect(results(local, [], "ERP", "items", "all", 0, now)[0]?.hit?.field).toBe("role");
+  expect(results(local, [], "简历", "items", "all", 0, now)[0]?.hit?.field).toBe("title");
+});
+
+test("笔记和分享保留原入口", () => {
   expect(noteItems([{ path: "/v/notes/a.md", name: "a.md", dir: "notes" }])[0]).toMatchObject({ group: "note", label: "a.md", target: { route: { tab: "notes", path: "notes/a.md", item: null } } });
   expect(noteItems([{ path: "/v/work/memory/goals.md", name: "goals", dir: "work/memory" }], "/v")[0]).toMatchObject({ group: "note", label: "goals", target: { route: { tab: "notes", path: "work/memory/goals.md", item: null } } });
   expect(noteItems([{ path: "/v/README.md", name: "README", dir: "" }])[0]).toMatchObject({ group: "note", label: "README", target: { route: { tab: "notes", path: "README.md", item: null } } });

@@ -843,6 +843,52 @@ html:not([data-theme="light"]) .nx-rl-row {
 .nx-rl-cand-f .nx-btn {
   margin-left: auto;
 }
+.nx-rl-cand-conflict {
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--attention) 34%, var(--border-subtle));
+  background: var(--attention-soft);
+  color: var(--attention-ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.nx-rl-cand-conflict strong {
+  font-weight: 600;
+}
+.nx-rl-cand-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.nx-rl-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nx-rl-status-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nx-rl-status-preview {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .nx-rl-ev summary,
 .nx-rl-auto summary {
   cursor: pointer;
@@ -1091,5 +1137,12 @@ html:not([data-theme="light"]) .nx-rl-row {
   }
   .nx-rl-pcbar-acts {
     margin-left: 0;
+  }
+  .nx-rl-status-acts .nx-btn.sm,
+  .nx-rl-cand-conflict .nx-btn.sm,
+  .nx-rl-pcbar-acts .nx-btn.sm,
+  .nx-rl-cand .nx-pane-acts .nx-btn.sm {
+    min-height: 44px;
+    padding: 0 12px;
   }
 }

@@ -130,6 +130,37 @@ test("不走流水线的任务：汇报卡只放答复第一段 +「看完整答
   render(null, root);
 });
 
+test("多轮助手交付物点开本地文件面板，用户附件与工具日志不会成为交付物", async () => {
+  const { sidePaneState, closeAllSideTabs } = await import("../side-pane/signals.ts");
+  const { htmlToMd } = await import("../share/text.ts");
+  const output = (path: string) => `:codex-file-citation{path="${path}" purpose="output"}`;
+  const doc = "/Users/dev/Documents/文档 (2).docx", pdf = "/Users/dev/Documents/文档 & 摘要.pdf";
+  const answer = "**PDF**\n" + output(pdf);
+  const msgs = [
+    { role: "user", text: output("/tmp/example.txt") + "\n\n[附件]\n- /tmp/input.docx (12KB)", ts: ts(0) },
+    { role: "assistant", text: output(doc), ts: ts(1) },
+    { role: "user", text: "请导出 PDF", ts: ts(2) },
+    { role: "tool", name: "Bash", text: output("/tmp/draft.docx"), ts: ts(3) },
+    { role: "assistant", text: answer, ts: ts(4) },
+  ];
+  const root = await open("outputs", item("outputs", "done"), taskOf("outputs", { final: answer }),
+    devOf(msgs, { providerId: "codex" }), { drawer: "process" });
+  try {
+    const buttons = [...root.querySelectorAll('.nx-msg button[data-file-purpose="output"]')];
+    expect(buttons.map(b => b.getAttribute("data-local-file"))).toEqual([doc, pdf]);
+    expect(root.querySelector(".nx-file-card-name")?.textContent).toBe("input.docx");
+    expect(root.querySelector('.nx-drawer [data-file-purpose="output"]')).toBeNull();
+    expect(buttons[1].textContent).toContain("交付文件");
+    expect(htmlToMd(buttons[1])).toBe("`文档 & 摘要.pdf`");
+    await click(buttons[1].querySelector(".nx-lf-name"));
+    expect(sidePaneState.value.tabs.at(-1)).toMatchObject({ kind: "file", path: pdf, output: true, title: "文档 & 摘要.pdf" });
+    expect(calls.some(c => c.path.startsWith("/api/library/files") && c.method === "POST")).toBe(false);
+  } finally {
+    closeAllSideTabs();
+    render(null, root);
+  }
+});
+
 test("在跑 + 等你：进行中卡（◐ 已暂停等你批准 · 进度行 · 这一轮在做）；坞渲染第一条请求；输入框降级", async () => {
   const { pendingDecisions } = await import("../state/decisions.ts");
   const decision = { id: "t2:r1", taskId: "t2", sessionId: "t2", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test src/sum.test.ts", brief: "Bash: bun test" }, policy: { verdict: "ask", why: "跑回归测试" }, state: "pending", requestedAt: ts(5), rememberLimit: "session" };

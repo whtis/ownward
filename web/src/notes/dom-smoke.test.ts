@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
-const disk = { text: "# A\n- [ ] 第一件\n", mtime: 100 };
+const disk: { text: string; mtime: number; readonly?: boolean; readonlyReason?: string; readmePath?: string } = { text: "# A\n- [ ] 第一件\n", mtime: 100 };
 let saveReplies: { status: number; body: unknown }[] = [];
 
 const { h, render, act, mount, until, sleep, btnByText: btn, calls } = useDomHarness({
@@ -191,6 +191,69 @@ test("自动保存心智：空闲无灰按钮、编辑中露出「立即保存 �
   expect(root.querySelector(".nt-status")?.textContent).toBe("保存失败");
   expect(root.querySelector(".nt-status")?.getAttribute("data-state")).toBe("error");
   expect(btn(root, "立即保存 ⌘S")).toBeTruthy();
+
+  store.setMode("view");
+  render(null, root);
+  store.resetNotes();
+});
+
+test("系统托管的 status.md 在笔记页只读展示，隐藏编辑切换并提供跳转 README.md", async () => {
+  const { daemonState } = await import("../state.ts");
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  const { NotesPage } = await import("./NotesPage.tsx");
+  const store = await import("./store.ts");
+  disk.text = "# demo · 当前现状\n- 自动生成";
+  disk.mtime = 999;
+  disk.readonly = true;
+  disk.readonlyReason = "status.md 由系统自动维护，请只读查看";
+  disk.readmePath = "/v/projects/demo/README.md";
+  store.setMode("edit");
+  const root = await mount(h(NotesPage, {}));
+  await until(() => !!root.querySelector('.nt-banner[data-kind="readonly"]'));
+  expect(root.querySelector('.nt-banner[data-kind="readonly"]')?.textContent).toContain("status.md 由系统自动维护");
+  expect(root.querySelector("textarea.nt-text")).toBeNull();
+  expect(btn(root, "编辑")).toBeUndefined();
+  expect(btn(root, "编辑项目说明 README.md")).toBeTruthy();
+  // 只读状态下 setText 不会弄脏或触发保存
+  calls.length = 0;
+  await act(async () => { store.setText("attempt edit"); await sleep(30); });
+  expect(saves().length).toBe(0);
+
+  delete disk.readonly;
+  delete disk.readonlyReason;
+  delete disk.readmePath;
+  render(null, root);
+  store.resetNotes();
+});
+
+test("P1-11：编辑中的笔记转为只读（403 VAULT_READONLY）时绝不静默丢草稿，提供复制与二次确认丢弃", async () => {
+  localStorage.clear();
+  const { daemonState } = await import("../state.ts");
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  const { NotesPage } = await import("./NotesPage.tsx");
+  const store = await import("./store.ts");
+  disk.text = "# status\n原内容";
+  disk.mtime = 500;
+  delete disk.readonly;
+  store.setMode("edit");
+  const root = await mount(h(NotesPage, {}));
+  await until(() => !!root.querySelector("textarea.nt-text"));
+
+  // 编辑草稿后，服务端返回 403 VAULT_READONLY
+  saveReplies = [{ status: 403, body: { ok: false, code: "VAULT_READONLY", readonlyCode: "MANAGED_PROJECT_STATUS", msg: "只读", readmePath: "/v/projects/demo/README.md" } }];
+  await act(async () => { store.setText("# status\n我的重要未保存改动"); await sleep(30); });
+  let savedOk = true;
+  await act(async () => { savedOk = await store.saveNote(); await sleep(30); });
+  expect(savedOk).toBe(false);
+  expect(store.readonlyDraft.value).toBe("# status\n我的重要未保存改动");
+  expect(root.querySelector('.nt-banner[data-kind="readonly-draft"]')).toBeTruthy();
+  expect(root.querySelector('button[data-act="copy-ro-draft"]')).toBeTruthy();
+
+  // 显式点两次确认丢弃后草稿才清理
+  await act(async () => { (root.querySelector('button[data-act="ask-discard-ro-draft"]') as HTMLElement).click(); await sleep(10); });
+  await act(async () => { (root.querySelector('button[data-act="confirm-discard-ro-draft"]') as HTMLElement).click(); await sleep(10); });
+  expect(store.readonlyDraft.value).toBeNull();
+  expect(root.querySelector('.nt-banner[data-kind="readonly-draft"]')).toBeNull();
 
   store.setMode("view");
   render(null, root);

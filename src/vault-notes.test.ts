@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -240,6 +240,64 @@ describe("saveVaultNote", () => {
     const f = join(root, "new/dir/a.md");
     expect(saveVaultNote(f, "mine").ok).toBe(true);
     expect(readFileSync(f, "utf8")).toBe("mine");
+  });
+
+  test("refuses to overwrite managed projects/<slug>/status.md via saveVaultNote and HTTP /api/vault/save (403 VAULT_READONLY)", async () => {
+    const { formatProjectStatusDoc } = await import("./project-status-doc.ts");
+    const doc = formatProjectStatusDoc(
+      { project: "demo", scope: "private", asOf: "2026-12-15", generatedAt: "2026-12-16T00:00:00Z", inputHash: "sha256:1" },
+      "# demo · 当前现状\n- a",
+    );
+    const stFile = put("private/projects/demo/status.md", doc.markdown);
+    const res = saveVaultNote(stFile, "overwrite attempt");
+    expect(res.ok).toBe(false);
+    expect("code" in res ? res.code : "").toBe("VAULT_READONLY");
+    expect(readFileSync(stFile, "utf8")).toBe(doc.markdown);
+
+    const dataDir = join(outside, "ro-data"), cfgDir = join(outside, "ro-cfg");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ vault: { root } }));
+    const script = `
+      const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+      const call = async (path, init) => {
+        const u = new URL("http://localhost" + path);
+        const r = await handleWorkbench(new Request(u, init), u);
+        return { status: r.status, body: await r.json() };
+      };
+      const file = await call("/api/vault/file?path=" + encodeURIComponent(${JSON.stringify(stFile)}));
+      const save = await call("/api/vault/save", { method: "POST", body: JSON.stringify({ path: ${JSON.stringify(stFile)}, content: "hack" }) });
+      console.log(JSON.stringify({ file, save }));
+    `;
+    const proc = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: import.meta.dir,
+      env: { ...process.env, OWNWARD_DATA_ROOT: dataDir, OWNWARD_CONFIG_ROOT: cfgDir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code, err).toBe(0);
+    const parsed = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(parsed.file.status).toBe(200);
+    expect(parsed.file.body.readonly).toBe(true);
+    expect(parsed.file.body.readmePath).toContain("README.md");
+    expect(parsed.save.status).toBe(403);
+    expect(parsed.save.body.code).toBe("VAULT_READONLY");
+
+    // P0-06：指向托管 status.md 的软链别名同样必须被拦截，绝不能跟随软链覆写
+    const aliasLink = join(root, "notes", "alias-status.md");
+    mkdirSync(join(root, "notes"), { recursive: true });
+    symlinkSync(stFile, aliasLink);
+    const linkSave = saveVaultNote(aliasLink, "hack via symlink", undefined, root);
+    expect(linkSave.ok).toBe(false);
+    expect(readFileSync(stFile, "utf8")).toBe(doc.markdown);
+
+    // P0-06 ①：硬链接（共享 inode）指向托管 status.md 同样必须被拒绝写入，原文件纹丝不动
+    const hardLink = join(root, "notes", "hardlink-status.md");
+    linkSync(stFile, hardLink);
+    const hardSave = saveVaultNote(hardLink, "hack via hardlink", undefined, root);
+    expect(hardSave.ok).toBe(false);
+    expect(readFileSync(stFile, "utf8")).toBe(doc.markdown);
   });
 });
 

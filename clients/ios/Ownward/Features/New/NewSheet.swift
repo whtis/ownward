@@ -33,7 +33,7 @@ struct NewSheet: View {
             }
             .listStyle(.insetGrouped)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: tr("搜索角色、项目", "Search roles, projects"))
-            .navigationTitle(tr("新建", "New")).navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(tr("新建会话", "New chat")).navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -87,7 +87,7 @@ struct ContactRow: View {
 }
 
 /// 草稿态的一件事页：只有头部（写明发给谁）+ 输入框。发主助手走 /api/assistant/send，发角色走 /api/assistant/dispatch-role；
-/// 成功后回工作列表并高亮新卡（id 从响应取：as:<那一问> / 任务号；取不到就等 SSE `work`）
+/// 成功后由导航栈用真实 id 替换草稿页，继续同一个会话。
 struct DraftView: View {
     let client: OwnwardClient
     let target: NewTarget
@@ -103,7 +103,8 @@ struct DraftView: View {
     @State private var sending = false
     @State private var newEngine: ActiveEngineSpec?
     @State private var error: String?
-    @State private var cid = mutationId()
+    @State private var retry = AssistantDraftRetry()
+    @State private var notice: String?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -142,11 +143,14 @@ struct DraftView: View {
                     focused: $focused
                 )
             }
+            .disabled(sending)
             .background(.ultraThinMaterial)
         }
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
+            uploadingCount += 1
             Task {
+                defer { uploadingCount -= 1 }
                 let (imgs, failed) = await PendingImage.load(items)
                 withOWAnimation(.snappy) {
                     pendingImages = Array((pendingImages + imgs).prefix(ImageEncoder.maxImages))
@@ -169,13 +173,14 @@ struct DraftView: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
-        .navigationTitle(tr("新的一件事", "New item")).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(tr("新建会话", "New chat")).navigationBarTitleDisplayMode(.inline)
+        .toast($notice)
         .onAppear { focused = true }
     }
 
     private var hint: String {
         switch target {
-        case .assistant: tr("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。Ownward 会交给对应的角色；拿不准找谁才问你。", "Say what needs doing, e.g. “The recent-folders order in the dispatch dialog is wrong, fix it.” Ownward hands it to the right role and only asks you when it isn't sure who.")
+        case .assistant: tr("可以附上图片或文件。发送后会在这里继续对话。", "Attach images or files if needed. This chat will continue here.")
         case .role(_, let name, _, _): tr("直接交给「\(name)」：它在自己的目录里开一个新任务，带着它的记忆。", "Goes straight to “\(name)”: it starts a new task in its own folder, with its memory.")
         }
     }
@@ -207,6 +212,7 @@ struct DraftView: View {
                     do {
                         let res = try await client.uploadFile(scope: sc, name: name, data: data)
                         withOWAnimation(.snappy) {
+                            retry = AssistantDraftRetry()
                             pendingUploads.removeAll { $0.name == res.name }
                             pendingUploads.append(AssistantUpload(name: res.name, bytes: res.bytes))
                         }
@@ -223,7 +229,9 @@ struct DraftView: View {
 
     private func removeUpload(_ name: String) {
         guard let sc = uploadScope else { return }
+        uploadingCount += 1
         Task {
+            defer { uploadingCount -= 1 }
             do {
                 let r = try await client.removeUpload(scope: sc, name: name)
                 if !r.ok {
@@ -257,8 +265,16 @@ struct DraftView: View {
             let cardId: String?
             switch target {
             case .assistant:
+                let cid = retry.key(text: t, images: pendingImages.map(\.id), uploadScope: sc, uploads: pendingUploads, engine: newEngine)
                 let r = try await client.assistantSend(text: t, clientMutationId: cid, engine: newEngine, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
+                if resetsAssistantContext(t, hasAttachments: !imgs.isEmpty || sc != nil) {
+                    retry = AssistantDraftRetry()
+                    text = ""
+                    notice = tr("主助手已开启新对话", "Started a new assistant chat")
+                    focused = true
+                    return
+                }
                 cardId = draftCardId(target, sendId: r.id, taskId: nil)
             case .role(let id, _, _, _):
                 let r = try await client.assistantDispatchRole(roleId: id, text: t, engine: newEngine, images: imgs, uploadScope: sc)
@@ -266,7 +282,8 @@ struct DraftView: View {
                 cardId = draftCardId(target, sendId: nil, taskId: r.taskId)
             }
             Haptics.success()
-            text = ""; pendingImages = []; pendingUploads = []; uploadScope = nil; newEngine = nil; cid = mutationId()
+            text = ""; pendingImages = []; pendingUploads = []; uploadScope = nil; newEngine = nil; retry = AssistantDraftRetry()
+            guard !Task.isCancelled else { return }
             onSent(cardId.map { .id($0) } ?? .newSince(sentAt))
         } catch {
             self.error = error.userMessage; Haptics.error()
@@ -303,7 +320,7 @@ struct DraftHead: View {
                     Text(tr("发给 Ownward", "Send to Ownward")).font(.owTitleS)
                     Text(tr("主助手 · 你说事，它派给合适的角色；拿不准找谁才问你", "Assistant · you say what, it picks the right role; asks you only when unsure")).font(.owLabelS).foregroundStyle(OW.textDim)
                     if let openAssistant {
-                        Button(tr("看主助手的全部对话 ›", "See the full assistant conversation ›")) { Haptics.tap(); openAssistant() }.font(.owLabelS).buttonStyle(.borderless).padding(.top, 2)
+                        Button(tr("返回会话列表", "Back to chats")) { Haptics.tap(); openAssistant() }.font(.owLabelS).buttonStyle(.borderless).padding(.top, 2)
                     }
                 case .role(_, let name, let sub, _):
                     Text(tr("发给 \(name)", "Send to \(name)")).font(.owTitleS)

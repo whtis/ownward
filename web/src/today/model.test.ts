@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ActionView, DecisionView, StewardView } from "../types.ts";
 import {
   actionStateBody, activeShiftRows, cardGlyph, decisionKeyState, decisionTitle, decisionWhy, doneToday, familyCount, investigable, isFamilyLatest, isTaskClass,
-  itemHeadline, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, personalNeeds, projectParts, projectRows, prunePicked, signoffActionIds,
+  itemHeadline, memoryGroup, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, personalNeeds, projectParts, projectRows, prunePicked, signoffActionIds,
   scheduleRows, snoozeUntilTomorrowMin, todayActions, tzCity, vetRef, type WorkItemX,
 } from "./model.ts";
 import { needsYouCount } from "../work/list-model.ts";
@@ -18,12 +18,19 @@ describe("行动项：审批类不进今日", () => {
     expect(isTaskClass({ id: "lark:oc_1" })).toBe(false);
     expect(isTaskClass({ id: "evolve:20261104-ab" })).toBe(false);
   });
-  test("只留 open / snoozed、去掉任务类与旧 routine 行动项；approve 排前面，其余保持服务端顺序", () => {
+  test("只留 open、去掉任务类与旧 routine 行动项；approve 排前面，其余保持服务端顺序", () => {
     const list = [
       A({ id: "a1" }), A({ id: "perm:t:1", kind: "approve" }), A({ id: "routine:standup:2026-11-10", kind: "decide" }), A({ id: "a2", state: "resolved" }), A({ id: "a3", state: "snoozed" }),
       A({ id: "evolve:t", kind: "approve" }), A({ id: "a4", state: "dismissed" }), A({ id: "a5" }),
     ];
-    expect(todayActions(list).map((a) => a.id)).toEqual(["evolve:t", "a1", "a3", "a5"]);
+    expect(todayActions(list).map((a) => a.id)).toEqual(["evolve:t", "a1", "a5"]);
+  });
+  test("候选 ID 识别工作和个人的三类提醒，其他记忆不混入", () => {
+    expect(memoryGroup("memory:candidates")).toEqual({ scope: "work", kind: "global" });
+    expect(memoryGroup("memory:project-candidates:private:20261221")).toEqual({ scope: "private", kind: "project" });
+    expect(memoryGroup("memory:role-candidates:20261101")).toEqual({ scope: "work", kind: "role" });
+    expect(memoryGroup("memory:goals:2026-W52")).toBeNull();
+    expect(memoryGroup("memory:candidates:related")).toBeNull();
   });
   test("批处理的请求体：ids 数组 + state + 推迟分钟数（缺省 120）；单卡用 id", () => {
     expect(actionStateBody(["a", "b"], "dismissed")).toEqual({ ids: ["a", "b"], state: "dismissed", snoozeMin: 120 });
@@ -170,13 +177,14 @@ describe("需要你的计数口径（W8 A3）", () => {
     ];
     expect(doneToday(items, NOW, day).map((r) => r.id)).toEqual(["t-done"]);
   });
-  test("看板上还在的任务：它的 task-fail / runner-uncertain 行动卡不再重复摆（同一个失败不在工作和行动项里各数一次）", () => {
+  test("看板去重失败卡，但其他轮次已结束不能隐藏待核对命令", () => {
     const items = [W({ id: "20261103-s49e", column: "done", reason: "失败", pending: 0, links: { sessionId: "20261103-s49e" } })];
     const actions = [
       A({ id: "task-fail:20261103-s49e", kind: "decide", source: "dispatch", ref: { task_id: "20261103-s49e" }, updatedAt: at(NOW - day) }),
+      A({ id: "runner-uncertain:20261103-s49e", ref: { task_id: "20261103-s49e" } }),
       A({ id: "task-fail:20261020-gone", kind: "decide", source: "dispatch", ref: { task_id: "20261020-gone" }, updatedAt: at(NOW - day) }),
     ];
-    expect(needsSummary(items, [], actions, NOW).cards.map((c) => c.key)).toEqual(["a:task-fail:20261020-gone"]);
+    expect(needsSummary(items, [], actions, NOW).cards.map((c) => c.key)).toEqual(["a:runner-uncertain:20261103-s49e", "a:task-fail:20261020-gone"]);
   });
 });
 

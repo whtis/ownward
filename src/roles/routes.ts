@@ -133,6 +133,7 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
     const pc = (r.role.type === "project" && r.role.primaryProject
       ? PM.listProjectCandidates(r.role.primaryProject, r.role.scope)
       : null) as { ok: boolean; candidates?: any[]; msg?: string } | null;
+    const PS = r.role.type === "project" && r.role.primaryProject ? await import("../project-status.ts") : null;
     return json({
       ok: true, role: r.role, candidates: cands.ok ? cands.candidates : [], org,
       projectCandidates: pc?.ok ? pc.candidates : [],
@@ -142,6 +143,7 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
         const a = PM.listAutoDecisions(r.role.primaryProject, r.role.scope);
         return a.ok ? a.decisions : [];
       })(),
+      ...(PS && r.role.primaryProject ? { projectStatus: PS.readProjectStatusSummary(r.role.scope, r.role.primaryProject) } : {}),
     });
   }
   const roleUpdate = p.match(/^\/api\/roles\/([\w-]+)\/update$/);
@@ -189,12 +191,30 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
     if (!e.ok) return out(e);
     if (req.method === "GET") return out(PM.listProjectCandidates(e.role.primaryProject, e.role.scope));
     if (req.method === "POST") {
-      const b = await body() as { text?: string; evidence?: string; sourceChatId?: string } | null;
+      const b = await body() as {
+        text?: string; evidence?: string; sourceChatId?: string;
+        kind?: string; sourceType?: string; sourceDate?: string; sourceId?: string;
+      } | null;
       if (!b) return json({ ok: false, msg: "请求体不是 JSON" }, 400);
       return out(PM.createProjectCandidate(e.role.primaryProject, e.role.scope, {
         text: b.text, evidence: b.evidence, sourceChatId: b.sourceChatId, sourceRoleId: e.role.id,
+        kind: b.kind, sourceType: b.sourceType, sourceDate: b.sourceDate, sourceId: b.sourceId,
       }));
     }
+  }
+  const projStatusAct = p.match(/^\/api\/roles\/([\w-]+)\/project-status\/(refresh|toggle)$/);
+  if (req.method === "POST" && projStatusAct) {
+    const e = expertOf(projStatusAct[1]);
+    if (!e.ok) return out(e);
+    const PS = await import("../project-status.ts");
+    const b = await body() as { force?: unknown; paused?: unknown } | null;
+    if (projStatusAct[2] === "toggle") {
+      if (!b || typeof b.paused !== "boolean") return json({ ok: false, msg: "paused 必须显式给 true（暂停）或 false（开启）" }, 400);
+      const r = PS.setProjectStatusPaused(e.role.scope, e.role.primaryProject, b.paused);
+      return r.ok ? json({ ...r, projectStatus: PS.readProjectStatusSummary(e.role.scope, e.role.primaryProject) }) : out(r);
+    }
+    const r = await PS.refreshProjectStatus(e.role.scope, e.role.primaryProject, { manual: true, force: b?.force === true });
+    return r.ok ? json({ ...r, projectStatus: r.summary ?? PS.readProjectStatusSummary(e.role.scope, e.role.primaryProject) }) : out(r);
   }
   const projCandBatch = p.match(/^\/api\/roles\/([\w-]+)\/project-candidates\/(dismiss|accept)-batch$/);
   if (req.method === "POST" && projCandBatch) {

@@ -28,12 +28,12 @@ struct TodayModelTests {
         #expect(!isTaskClass("evolve:20261104-ab"))
     }
 
-    @Test func 只留open与snoozed_去掉任务类_approve排前() {
+    @Test func 只留open_去掉任务类_approve排前() {
         let list = [
             A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "routine:standup:2026-11-10", kind: "decide"), A(id: "a2", state: "resolved"), A(id: "a3", state: "snoozed"),
             A(id: "evolve:t", kind: "approve"), A(id: "pipeline:t", kind: "review"), A(id: "a4", state: "dismissed"), A(id: "a5"),
         ]
-        #expect(todayActions(list).map(\.id) == ["evolve:t", "a1", "a3", "a5"])
+        #expect(todayActions(list).map(\.id) == ["evolve:t", "a1", "a5"])
         #expect(isLegacyRoutine("routine:standup:2026-11-10"))
         #expect(!isLegacyRoutine("lark:oc_1"))
     }
@@ -105,7 +105,7 @@ struct TodayModelTests {
     static let countTable: [(actions: [ActionItem], attention: [AttentionItem], n: Int)] = [
         ([], [], 0),
         ([A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "pipeline:t"), A(id: "a2", state: "resolved")], [], 1),
-        ([A(id: "a1", state: "snoozed")], [], 1),
+        ([A(id: "a1", state: "snoozed")], [], 0),
         ([], [T("stuck"), T("done", id: "u")], 2),
         ([A(id: "a1")], [T("stuck")], 2),
         ([A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "routine:standup:2026-11-10", kind: "decide"), A(id: "a2", state: "resolved")], [T("stuck", id: "t1")], 2),

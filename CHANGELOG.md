@@ -2,6 +2,14 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.11.0] — 2026-12-22
+
+- **Mobile conversations** — iOS and Android now open each conversation from a unified list, with scoped history search and access to archived chats. Work status refreshes across devices on reconnect.
+- **Search and files** — Web search can filter by source and time, highlight the matching message and jump to it. Review Codex output files before saving them to the private Library.
+- **Today and project memory** — Review memory candidates together, act on weekly goals and recover from routine failures in Today. Project status snapshots stay separate from hand-written notes.
+- **Sharing and coordination** — Open a protected share with a passcode link, edit expiration dates and print shared pages. Lark supports role-specific bots and interactive delivery decisions.
+- **Reliability** — Improved input ownership checks, retry handling, scheduled runs, notification indexing and context compression settings.
+
 ## [4.10.0] — 2026-12-15
 
 - **Native Windows 10/11 desktop app & silent atomic auto-update**: added the Tauri v2 + Edge WebView2 Windows desktop client (`clients/windows/`) supporting both **Local mode** (supervising local `Runner` + `daemon` via bundled `bun.exe` with health-check auto-rollback) and **Remote mode** (Windows Credential Manager token storage + HttpOnly session cookie sync), dynamic Shiba status-dot system tray, single-instance `ownward://` deep links, per-user Inno Setup installer (`Ownward-Windows-x64-Setup.exe`), and detached SHA-256-verified silent `.zip` self-updates (`site/windows.json`); adapted cross-platform UI copy, Explorer/Finder local file actions, and `Ctrl+` / `⌘` shortcut hints; and unified Windows CLI discovery (`.cmd` shim unwrapping), PowerShell quoting, Win32 Named Pipe Runner IPC fallback, and NTFS junction skill links.

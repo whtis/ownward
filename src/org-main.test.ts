@@ -1,7 +1,7 @@
 // Ownward 主会话（org-main.ts）：全局只建一条、建失败回滚；工具的 id 只认服务端查表；派发限额与去重；
 // 「这一轮是哪句 user」的解法（userMsgIdOf）；指令信封与未读结论。
 // 依赖整份注入（useOrgMainDepsForTest），不碰真实 tasks.json / Runner / vault。
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -16,8 +16,7 @@ import { cfg } from "./util.ts";
 const roots: string[] = [];
 const tmp = () => { const r = mkdtempSync(join(tmpdir(), "ownward-org-main-")); roots.push(r); return r; };
 afterAll(() => { useOrgMainDepsForTest(null); for (const r of roots) rmSync(r, { recursive: true, force: true }); });
-let restoreDefaults: (() => void) | null = null;
-afterEach(() => { useOrgMainDepsForTest(null); restoreDefaults?.(); restoreDefaults = null; });
+afterEach(() => { useOrgMainDepsForTest(null); });
 
 const roles: RoleBrief[] = [
   { id: "owner-internal", name: "ownward Owner", type: "project", primaryProject: "internal", dir: "/w/internal" },
@@ -57,12 +56,20 @@ function world(over: Partial<OrgMainDeps> & { list?: WorkTask[]; users?: Assista
 const caller = (live = true): ToolCaller => ({ mainTask: ORG, sessionLive: live, kind: "org-main" });
 
 describe("ensureOrgMain", () => {
+  // 预发布检出可能已在 config.json 固定主助手引擎。自动路由用例从未指定开始，显式指定由用例单独设置。
+  let restoreDefaults: () => void;
+  beforeEach(() => {
+    const { assistant, activeEngine } = cfg;
+    const defaults = cfg.dispatch.defaults;
+    restoreDefaults = () => { cfg.assistant = assistant; cfg.activeEngine = activeEngine; cfg.dispatch.defaults = defaults; };
+    cfg.assistant = { ...assistant, provider: "", model: "" };
+  });
+  afterEach(() => restoreDefaults());
+
   test("并发两句首发只建一条：串行、addTask 一次、会话一次；已存在的只重发授权", async () => {
     // 这条验证旧 Claude 会话的串行行为，不继承开发机选的默认引擎。
-    const defaults = cfg.dispatch.defaults, prevActive = cfg.activeEngine;
     cfg.activeEngine = { provider: "", model: "", effort: "" };
-    cfg.dispatch.defaults = { ...defaults, provider: "claude", model: "", effort: "" };
-    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = prevActive; };
+    cfg.dispatch.defaults = { ...cfg.dispatch.defaults, provider: "claude", model: "", effort: "" };
     let created = 0; const granted: string[] = [];
     const w = world({
       list: [], sessionOf: (id) => (created && id ? { id: "s-org", nativeRef: null } : null),
@@ -79,8 +86,6 @@ describe("ensureOrgMain", () => {
     expect(a.title).toContain("主会话");
   });
   test("连续新草稿共享新默认；切回自动模式后重新解析", async () => {
-    const defaults = cfg.dispatch.defaults, active = cfg.activeEngine;
-    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = active; };
     const shared = { ...ORG, model: "sonnet", effort: "low" };
     world({ list: [shared], grant: async () => {}, createSession: async ({ taskId }) => ({ id: taskId }) });
     cfg.dispatch.defaults = { provider: "claude", model: "sonnet", effort: "low" };
@@ -126,21 +131,18 @@ describe("ensureOrgMain", () => {
     expect(orgMainToolTimeoutMs({ assistant: { consultTimeoutSec: "x" } })).toBe(330_000);
   });
   test("pi 暂不接入主助手 MCP 桥：卡内显式选 pi 明确拒绝，全局 activeEngine=pi 时主助手自动避让", async () => {
-    const defaults = cfg.dispatch.defaults, active = cfg.activeEngine;
-    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = active; };
     const sessions: Parameters<OrgMainDeps["createSession"]>[0][] = [];
     world({ list: [], sessionOf: () => null, grant: async () => {}, createSession: async (input) => { sessions.push(input); return { id: input.taskId }; } });
     await expect(ensureOrgMain(user("pi-explicit", "用 pi 跑主助手", { engine: { provider: "pi", model: "demo/model-alpha" } })))
       .rejects.toThrow("pi 暂不支持 Ownward 主会话 MCP 编排工具");
     cfg.activeEngine = { provider: "pi", model: "demo/model-alpha", effort: "high" };
-    cfg.dispatch.defaults = { ...defaults, provider: "claude", model: "sonnet", effort: "" };
+    cfg.dispatch.defaults = { ...cfg.dispatch.defaults, provider: "claude", model: "sonnet", effort: "" };
     const fallback = await ensureOrgMain();
     expect(fallback.mode).toBe("claude-bg");
     expect(sessions[0]?.providerId).toBe("claude");
   });
   test("assistant.provider 显式指定时优先于 activeEngine；留空则自动跟随 activeEngine", async () => {
-    const defaults = cfg.dispatch.defaults, active = cfg.activeEngine, assistant = structuredClone(cfg.assistant);
-    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = active; cfg.assistant = assistant; };
+    const assistant = cfg.assistant;
     const sessions: Parameters<OrgMainDeps["createSession"]>[0][] = [];
     world({ list: [], sessionOf: () => null, grant: async () => {}, createSession: async (input) => { sessions.push(input); return { id: input.taskId }; } });
 
@@ -231,6 +233,8 @@ describe("工具：id 只认服务端查表", () => {
     expect(w.sent).toHaveLength(0);
   });
   test("list_tasks：编出来的角色报错；排除主会话、routine；只要引擎任务并透出 last_turn_at/ended_at/shift_job_id", async () => {
+    const turnAt = new Date(Date.parse(NOW) - 10 * 60_000).toISOString();
+    const endedAt = new Date(Date.parse(NOW) - 3 * 60_000).toISOString();
     world({
       list: [
         ORG,
@@ -239,14 +243,14 @@ describe("工具：id 只认服务端查表", () => {
           roleId: "owner-internal",
           status: "running",
           shiftJobId: "work-daily-curator",
-          launchAcceptedAt: "2026-12-08T02:35:39.530Z",
+          launchAcceptedAt: turnAt,
         }),
         task("sh2", {
           roleId: "owner-internal",
           status: "exited",
           shiftJobId: "work-daily-curator",
-          launchAcceptedAt: "2026-12-08T02:35:39.530Z",
-          endedAt: "2026-12-08T02:42:48.369Z",
+          launchAcceptedAt: turnAt,
+          endedAt,
         }),
         task("b", { kind: "routine" }),
         task("c", { kind: "role-main", roleId: "owner-internal" }),
@@ -259,13 +263,13 @@ describe("工具：id 只认服务端查表", () => {
     expect(r.tasks.map((t: any) => t.task_id)).toEqual(["sh2", "sh1", "a"]);
     expect(r.tasks.find((t: any) => t.task_id === "sh1")).toMatchObject({
       status: "进行中",
-      last_turn_at: "2026-12-08T02:35:39.530Z",
+      last_turn_at: turnAt,
       shift_job_id: "work-daily-curator",
     });
     expect(r.tasks.find((t: any) => t.task_id === "sh2")).toMatchObject({
       status: "空闲",
-      last_turn_at: "2026-12-08T02:35:39.530Z",
-      ended_at: "2026-12-08T02:42:48.369Z",
+      last_turn_at: turnAt,
+      ended_at: endedAt,
       shift_job_id: "work-daily-curator",
     });
     const byRole: any = await listTasksTool(caller(), "owner-voice-bot");

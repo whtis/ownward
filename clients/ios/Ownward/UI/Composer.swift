@@ -27,7 +27,7 @@ struct ComposerBar: View {
     var controlAction: (label: String, action: () -> Void)? = nil
     /// 斜杠命令补全表；nil = 这个输入框不开补全（非 claude 引擎 / AI 对话）
     var commands: [String]? = nil
-    var placeholder = "发消息…"
+    var placeholder = tr("发消息…", "Message…")
     var onSend: () -> Void
     var onInterrupt: (() -> Void)? = nil
     var pendingUploads: [AssistantUpload] = []
@@ -91,7 +91,7 @@ struct ComposerBar: View {
                         Image(systemName: "plus")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(canSend ? OW.textDim : OW.outline)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
                     .disabled(!canSend)
@@ -102,14 +102,14 @@ struct ComposerBar: View {
                         Image(systemName: "plus")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(canSend ? OW.textDim : OW.outline)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
                     .disabled(!canSend)
                     .accessibilityLabel(tr("添加图片", "Add image"))
                 }
 
-                TextField(canSend ? placeholder : "无法输入", text: $text, axis: .vertical)
+                TextField(canSend ? placeholder : tr("无法输入", "Input unavailable"), text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(.owBody)
                     .tint(OW.accent)
@@ -236,7 +236,7 @@ struct ComposerBar: View {
         switch mode {
         case .busy: OW.surface3
         case .stop: OW.danger
-        case .send: sendEnabled ? OW.text : OW.surface3
+        case .send: sendEnabled ? OW.accent : OW.surface3
         }
     }
 
@@ -257,10 +257,10 @@ struct ComposerBar: View {
                     Image(systemName: "stop.fill").font(.system(size: 15, weight: .bold)).foregroundStyle(OW.bg)
                 case .send:
                     Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(sendEnabled ? OW.bg : OW.textDim)
+                        .foregroundStyle(sendEnabled ? OW.onAccent : OW.textDim)
                 }
             }
-            .frame(width: 40, height: 40)
+            .frame(width: 44, height: 44)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)

@@ -12,6 +12,7 @@ import { fsyncSync, writeFileAtomic } from "../fs-durable.ts";
 import { createHash } from "crypto";
 import { basename, dirname, join } from "path";
 import { connectorConfig } from "../connector-config.ts";
+import { consumePairingMessage, listEnabledLarkBots, type LarkBotBinding } from "../lark-bots.ts";
 
 let unmutedChats: Set<string> | null = null;
 const warnedUnsubscribed = new Set<string>();  // 回调未订阅的事件：只提醒一次，之后慢重试
@@ -96,25 +97,29 @@ export function normalizeLarkPayload(key:string,input:any):Record<string,unknown
   const event=root.event&&typeof root.event==="object"?root.event:{};
   const message=event.message&&typeof event.message==="object"?event.message:(root.message&&typeof root.message==="object"?root.message:{});
   const eventId=String(header.event_id||event.event_id||root.event_id||"");
+  const botMeta={...(typeof root._botId==="string"&&root._botId?{_botId:root._botId}:{}),...(typeof root._profile==="string"&&root._profile?{_profile:root._profile}:{})};
   if(key==="card.action.trigger"){
     const operator=event.operator&&typeof event.operator==="object"?event.operator:{};
     const operatorId=operator.operator_id?.open_id||operator.open_id||event.operator_id||root.operator_id;
     const action=event.action&&typeof event.action==="object"?event.action:(root.action&&typeof root.action==="object"?root.action:{});
     const context=event.context&&typeof event.context==="object"?event.context:(root.context&&typeof root.context==="object"?root.context:{});
     const value=action.value??event.action_value??root.action_value;
-    return{event_id:eventId||undefined,request_id:root.request_id||event.request_id||eventId||undefined,operator_id:operatorId,action_value:typeof value==="string"?value:JSON.stringify(value??{}),action_tag:action.tag,action_option:action.option,open_message_id:context.open_message_id||event.open_message_id||root.open_message_id,open_chat_id:context.open_chat_id||event.open_chat_id||root.open_chat_id,context:structuredClone(context),token:event.token||root.token||""};
+    return{...botMeta,event_id:eventId||undefined,request_id:root.request_id||event.request_id||eventId||undefined,operator_id:operatorId,action_value:typeof value==="string"?value:JSON.stringify(value??{}),action_tag:action.tag,action_option:action.option,open_message_id:context.open_message_id||event.open_message_id||root.open_message_id,open_chat_id:context.open_chat_id||event.open_chat_id||root.open_chat_id,context:structuredClone(context),token:event.token||root.token||""};
   }
   // 发送者 open_id：lark-cli 拍平后是顶层字符串 sender_id，原生信封在 event.sender.sender_id.open_id——两种都归一到 sender_open_id。
   // 本函数会对同一事件重复调用（consumeLarkLine 一次、enqueueLark 再一次、ingress 重放又一次）：先认已归一的值，否则第二遍会把它冲成空串
   const sender=event.sender&&typeof event.sender==="object"?event.sender:(root.sender&&typeof root.sender==="object"?root.sender:{});
-  return{event_id:eventId||undefined,message_id:message.message_id||root.message_id,id:message.id||root.id,chat_id:message.chat_id||root.chat_id,chat_type:message.chat_type||root.chat_type,message_type:message.message_type||root.message_type,content:message.content??root.content,create_time:message.create_time||event.create_time||root.create_time||header.create_time,timestamp:message.timestamp||event.timestamp||root.timestamp,sender_name:root.sender_name||event.sender_name||sender.sender_name||sender.name||"",sender_open_id:String(root.sender_open_id||(typeof root.sender_id==="string"?root.sender_id:"")||sender.sender_id?.open_id||""),sender:{sender_id:sender.sender_id,sender_type:sender.sender_type,name:sender.name},chat_partner:root.chat_partner};
+  const parentId=message.parent_id||root.parent_id;
+  const rootId=message.root_id||root.root_id;
+  return{...botMeta,event_id:eventId||undefined,message_id:message.message_id||root.message_id,id:message.id||root.id,chat_id:message.chat_id||root.chat_id,chat_type:message.chat_type||root.chat_type,message_type:message.message_type||root.message_type,content:message.content??root.content,create_time:message.create_time||event.create_time||root.create_time||header.create_time,timestamp:message.timestamp||event.timestamp||root.timestamp,sender_name:root.sender_name||event.sender_name||sender.sender_name||sender.name||"",sender_open_id:String(root.sender_open_id||(typeof root.sender_id==="string"?root.sender_id:"")||sender.sender_id?.open_id||""),sender:{sender_id:sender.sender_id,sender_type:sender.sender_type,name:sender.name},chat_partner:root.chat_partner,...(parentId?{parent_id:parentId}:{}),...(rootId?{root_id:rootId}:{})};
 }
 
 export function larkConnectorEvent(key:string,payload:any,now=new Date()):ConnectorEvent{
   const normalized=normalizeLarkPayload(key,payload);
   const upstreamId=String(normalized?.message_id||normalized?.id||normalized?.event_id||normalized?.request_id||"");
   if(!upstreamId)throw Object.assign(new Error("Lark event missing stable upstream id"),{code:"CONNECTOR_EVENT_ID_MISSING"});
-  return{id:`${key}:${upstreamId}`,namespace:"lark.inbox",type:key,occurredAt:now.toISOString(),payload:structuredClone(normalized)};
+  const prefix=typeof normalized._botId==="string"&&normalized._botId?`${normalized._botId}:`:"";
+  return{id:`${prefix}${key}:${upstreamId}`,namespace:"lark.inbox",type:key,occurredAt:now.toISOString(),payload:structuredClone(normalized)};
 }
 
 type RawIngress={key:string;payload:Record<string,unknown>;storedAt:string;seq?:number;attempts?:number;nextAttemptAt?:string;lastError?:string};
@@ -225,45 +230,75 @@ export async function startLark(connector: ConnectorContext,transport?:LarkTrans
   const conf = connector.config as any;
   if (!conf?.enabled||connector.signal.aborted) return;
   void drainLarkIngress(connector);
-  refreshUnmuted();
-  const refreshTimer=setInterval(refreshUnmuted, 10 * 60_000);
-  const bindCleanup=(cleanup:()=>void)=>connector.signal.aborted?cleanup():connector.signal.addEventListener("abort",cleanup,{once:true});bindCleanup(()=>clearInterval(refreshTimer));
-  // bot 长连接（事件推送，非轮询）：保留这条轻量实时路径，负责实时未读角标。
-  for (const ev of (Array.isArray(conf.eventKeys)?conf.eventKeys:[]) as { key: string; as: string }[]) {
-    consumeLoop(ev.key, ev.as, 10_000, connector,transport);
+  const bindCleanup=(cleanup:()=>void)=>connector.signal.aborted?cleanup():connector.signal.addEventListener("abort",cleanup,{once:true});
+  const inboxSync = conf.inboxSync === true;
+  if (inboxSync) {
+    refreshUnmuted();
+    const refreshTimer=setInterval(refreshUnmuted, 10 * 60_000);
+    bindCleanup(()=>clearInterval(refreshTimer));
   }
-  const dailyState={running:false,lastDailyDate:String((await connector.checkpoint())?.metadata?.dailyDate||"")};if(connector.signal.aborted)return;const daily=()=>runLarkDaily(connector,dailyState);void daily();const dailyTimer=setInterval(()=>void daily(),60_000);bindCleanup(()=>clearInterval(dailyTimer));
+  const eventKeys = (Array.isArray(conf.eventKeys)?conf.eventKeys:[]) as { key: string; as: string }[];
+  const enabledBots = listEnabledLarkBots({ connectors: { lark: conf } });
+  const hasConfiguredBots = Array.isArray(conf.bots) && conf.bots.length > 0;
+  // bot 长连接（事件推送，非轮询）：多机器人模式下为每个已启用 bot 按 --profile 各自拉起事件消费循环；
+  // 未配置 bots 数组时兼容旧单机器人模式（使用 lark-cli 当前默认 profile）。
+  if (enabledBots.length > 0) {
+    for (const bot of enabledBots) {
+      for (const ev of eventKeys) {
+        consumeLoop(ev.key, ev.as, 10_000, connector, transport, bot);
+      }
+    }
+  } else if (!hasConfiguredBots) {
+    for (const ev of eventKeys) {
+      consumeLoop(ev.key, ev.as, 10_000, connector, transport);
+    }
+  }
+  if (inboxSync) {
+    const dailyState={running:false,lastDailyDate:String((await connector.checkpoint())?.metadata?.dailyDate||"")};
+    if(connector.signal.aborted)return;
+    const daily=()=>runLarkDaily(connector,dailyState);
+    void daily();
+    const dailyTimer=setInterval(()=>void daily(),60_000);
+    bindCleanup(()=>clearInterval(dailyTimer));
+  }
 }
 
 export async function runLarkDaily(connector:ConnectorContext,state:{running:boolean;lastDailyDate:string},pull:typeof pullDailyLark=pullDailyLark,now=new Date()):Promise<boolean>{const expectedDate=fmt(new Date(now.getTime()-86_400_000),"date");if(state.running||state.lastDailyDate===expectedDate)return false;state.running=true;try{const facts=await pull({project:false,config:connector.config});await connector.publish([{id:`daily:${facts.date}`,namespace:"lark.inbox",type:"daily",occurredAt:now.toISOString(),payload:{date:facts.date,items:facts.items??[],p2pLast:facts.p2pLast??[]}}],{version:1,cursor:`daily:${facts.date}`,updatedAt:now.toISOString(),metadata:{dailyDate:facts.date}});state.lastDailyDate=facts.date;await connector.reportHealth({ok:true,detail:{dailyDate:facts.date}});return true;}catch(e){const message=e instanceof Error?e.message:String(e);await connector.reportHealth({ok:false,code:"LARK_DAILY_FAILED",message});connector.log("daily",message);return false;}finally{state.running=false;}}
 
 /** Process one real `lark-cli event consume` stdout line through normalization,
  * policy filtering, and durable Connector publication. */
-export async function consumeLarkLine(key:string,line:string,connector:ConnectorContext,store=defaultIngress()):Promise<void>{
-  const payload=normalizeLarkPayload(key,JSON.parse(line));
+export async function consumeLarkLine(key:string,line:string,connector:ConnectorContext,store=defaultIngress(),bot?:Pick<LarkBotBinding,"id"|"profile">):Promise<void>{
+  const raw = JSON.parse(line);
+  const tagged = bot ? { ...(raw && typeof raw === "object" ? raw : {}), _botId: bot.id, _profile: bot.profile } : raw;
+  const payload=normalizeLarkPayload(key,tagged);
+  if (key === "im.message.receive_v1" && consumePairingMessage(payload, bot?.profile)) return;
   if(key==="card.action.trigger"||wanted(payload,connector.config)){let path:string;try{path=store.stage(key,payload);}catch(error:any){await connector.reportHealth({ok:false,code:String(error?.code||"LARK_INGRESS_PERSIST_FAILED"),message:error instanceof Error?error.message:String(error)});throw error;}if(!store.claim(path))return;try{await enqueueLark(key,payload,connector);store.ack(path);}catch(error){store.release(path);throw error;}}
   else log(`lark ${key}: filtered (muted group / policy)`);
 }
 
-export async function consumeLarkLineWithBackpressure(key:string,line:string,connector:ConnectorContext,store=defaultIngress(),initialDelayMs=100){let delay=initialDelayMs;while(!connector.signal.aborted)try{await consumeLarkLine(key,line,connector,store);return;}catch(error:any){if(!["LARK_INGRESS_CAPACITY","CONNECTOR_PENDING_CAPACITY","CONNECTOR_PRIORITY_CAPACITY","CONNECTOR_BACKPRESSURE"].includes(String(error?.code)))throw error;await abortableDelay(delay,connector.signal);delay=Math.min(5_000,Math.max(1,delay*2));}}
-function consumeLoop(key: string, as: string, backoffMs: number, connector: ConnectorContext,transport?:LarkTransportState) {
+export async function consumeLarkLineWithBackpressure(key:string,line:string,connector:ConnectorContext,store=defaultIngress(),initialDelayMs=100,bot?:Pick<LarkBotBinding,"id"|"profile">){let delay=initialDelayMs;while(!connector.signal.aborted)try{await consumeLarkLine(key,line,connector,store,bot);return;}catch(error:any){if(!["LARK_INGRESS_CAPACITY","CONNECTOR_PENDING_CAPACITY","CONNECTOR_PRIORITY_CAPACITY","CONNECTOR_BACKPRESSURE"].includes(String(error?.code)))throw error;await abortableDelay(delay,connector.signal);delay=Math.min(5_000,Math.max(1,delay*2));}}
+function consumeLoop(key: string, as: string, backoffMs: number, connector: ConnectorContext,transport?:LarkTransportState, bot?: Pick<LarkBotBinding, "id" | "profile">) {
   if(connector.signal.aborted)return;
+  const activeKey = bot ? `${bot.id}:${key}` : key;
+  const argv = bot?.profile
+    ? ["lark-cli", "--profile", bot.profile, "event", "consume", key, "--as", as, "--quiet"]
+    : ["lark-cli", "event", "consume", key, "--as", as, "--quiet"];
   // stdin 必须保持打开：consume 无界运行时把 stdin EOF 当作退出信号（父进程退出保护）
-  const proc = Bun.spawn(["lark-cli", "event", "consume", key, "--as", as, "--quiet"], {
+  const proc = Bun.spawn(argv, {
     stdout: "pipe",
     stderr: "pipe",
     stdin: "pipe",
   });
-  log(`lark consumer started: ${key} (pid ${proc.pid})`);
-  transport?.active.add(key);if(transport&&!transport.startedAt)transport.startedAt=new Date().toISOString();
+  log(`lark consumer started: ${activeKey}${bot?.profile ? ` (profile=${bot.profile})` : ""} (pid ${proc.pid})`);
+  transport?.active.add(activeKey);if(transport&&!transport.startedAt)transport.startedAt=new Date().toISOString();
   const stop=()=>{try{proc.stdin.end();}catch{}try{proc.kill("SIGTERM");}catch{}};if(connector.signal.aborted)stop();else connector.signal.addEventListener("abort",stop,{once:true});
 
   const ingress=readLines(proc.stdout, async(line) => {
     try {
-      await consumeLarkLineWithBackpressure(key,line,connector);
+      await consumeLarkLineWithBackpressure(key,line,connector,undefined,100,bot);
       if(transport)transport.lastValidLineAt=new Date().toISOString();
       backoffMs = 10_000; // 有正常事件说明连接健康，重置退避
-      if(shouldReportLarkHealthy(transport))await connector.reportHealth({ok:true,detail:{transport:"lark-cli-event",key,evidence:"valid-line"}});
+      if(shouldReportLarkHealthy(transport))await connector.reportHealth({ok:true,detail:{transport:"lark-cli-event",key:activeKey,evidence:"valid-line"}});
     } catch(e) {
       const message=e instanceof Error?`${e.name}: ${e.message}`:`unparseable line ${line.slice(0,120)}`;void connector.reportHealth({ok:false,code:"LARK_INGRESS_FAILED",message});connector.log("ingress",message);
     }
@@ -271,21 +306,21 @@ function consumeLoop(key: string, as: string, backoffMs: number, connector: Conn
 
   proc.exited.then(async (code) => {
     await ingress;
-    transport?.active.delete(key);if(transport)transport.lastExitAt=new Date().toISOString();
+    transport?.active.delete(activeKey);if(transport)transport.lastExitAt=new Date().toISOString();
     if(connector.signal.aborted)return;
     const err = await new Response(proc.stderr).text().catch(() => "");
-    await connector.reportHealth({ok:false,code:"LARK_CONNECTION_EXITED",message:`${key} exited ${code}: ${err.slice(-200)}`});
+    await connector.reportHealth({ok:false,code:"LARK_CONNECTION_EXITED",message:`${activeKey} exited ${code}: ${err.slice(-200)}`});
     // 回调未在飞书后台订阅（card.action.trigger 常见）：别紧密重试刷屏，提醒一次后慢重试等你启用
     if (/failed_precondition|subscribe these callbacks/.test(err)) {
-      if (!warnedUnsubscribed.has(key)) {
-        warnedUnsubscribed.add(key);
-        log(`lark ${key}: 回调未订阅——去飞书开发者后台「事件与回调 → 回调配置」启用 ${key} 后该通道才生效（在此之前飞书卡片按钮点了没反应）`);
+      if (!warnedUnsubscribed.has(activeKey)) {
+        warnedUnsubscribed.add(activeKey);
+        log(`lark ${activeKey}: 回调未订阅——去飞书开发者后台「事件与回调 → 回调配置」启用 ${key} 后该通道才生效（在此之前飞书卡片按钮点了没反应）`);
       }
-      scheduleReconnect(() => consumeLoop(key, as, 300_000, connector,transport), 300_000, connector);  // 5min 慢重试，等你启用后自动接上
+      scheduleReconnect(() => consumeLoop(key, as, 300_000, connector,transport,bot), 300_000, connector);  // 5min 慢重试，等你启用后自动接上
       return;
     }
-    log(`lark consumer exited (${key}, code ${code}) ${err.slice(-200)}; restart in ${backoffMs / 1000}s`);
-    scheduleReconnect(() => consumeLoop(key, as, Math.min(backoffMs * 2, 300_000), connector,transport), backoffMs, connector);
+    log(`lark consumer exited (${activeKey}, code ${code}) ${err.slice(-200)}; restart in ${backoffMs / 1000}s`);
+    scheduleReconnect(() => consumeLoop(key, as, Math.min(backoffMs * 2, 300_000), connector,transport,bot), backoffMs, connector);
   });
 }
 function scheduleReconnect(fn:()=>void,ms:number,connector:ConnectorContext){if(connector.signal.aborted)return;const timer=setTimeout(fn,ms);connector.signal.addEventListener("abort",()=>clearTimeout(timer),{once:true});}

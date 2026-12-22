@@ -43,6 +43,73 @@ describe("mdHtml", () => {
     expect(xss).not.toContain(`onclick="alert`);
     expect(xss).toContain(`data-local-file="/tmp/a&quot;onclick=&quot;alert(1)"`);
   });
+  test("助手输出的 Codex 文件标记保留路径原文、文件名与顺序，兼容属性顺序和 Windows 路径", () => {
+    const answer = [
+      '**文档** :codex-file-citation{path="/Users/dev/文档/报告 (2)#3%20.docx" purpose="output"}',
+      '- :codex-file-citation{purpose="output" path="/tmp/报告 & **摘要**.pdf"}',
+      String.raw`:codex-file-citation{path="D:\\test\\notes\\a.zip" purpose="output"}`,
+      String.raw`:codex-file-citation{ purpose = "output" path = "C:\test\notes\b.csv" }`,
+    ].join("\n");
+    const h = mdHtml(answer, "交付文件");
+    expect(h).not.toContain(":codex-file-citation");
+    expect(h.match(/data-file-purpose="output"/g)).toHaveLength(4);
+    expect(h.match(/>交付文件</g)).toHaveLength(4);
+    expect([...h.matchAll(/data-local-file="([^"]+)"/g)].map(m => m[1])).toEqual([
+      "/Users/dev/文档/报告 (2)#3%20.docx", "/tmp/报告 &amp; **摘要**.pdf",
+      String.raw`D:\test\notes\a.zip`, String.raw`C:\test\notes\b.csv`,
+    ]);
+    expect(h).toContain('<span class="nx-lf-name">报告 (2)#3%20.docx</span>');
+    expect(h).toContain('data-file-kind="archive"');
+    expect(h).toContain('data-file-kind="sheet"');
+    expect(h).toContain('<strong>文档</strong>');
+    expect(h).not.toContain('<strong>摘要</strong>');
+  });
+  test("只解析显式交付物，代码、用户输入、非交付、畸形或非绝对路径保留原文", () => {
+    const directive = ':codex-file-citation{path="/tmp/out.pdf" purpose="output"}';
+    expect(mdHtml(directive)).not.toContain("data-local-file");
+    for (const value of [
+      "`" + directive + "`", "```txt\n" + directive + "\n```", "\\" + directive,
+      "~~~example\n" + directive + "\n~~~", directive.replace("out.pdf", "out.pdf#L3"),
+      directive.replace("output", "input"), directive.replace("output", "reference"),
+      directive.replace("purpose", "path"), directive.replace('purpose="output"', ""),
+      directive.replace("}", ' extra="oops"}'), directive.slice(0, -1),
+      ...["a.txt", "C:relative", "//server/file", "\\\\server\\doc", "/a/../b", "/tmp/", "/", "/t\u0000.pdf", "/x\u202e.pdf", "https://host/test"].map(p => directive.replace("/tmp/out.pdf", p)),
+    ]) {
+      expect(mdHtml(value, "交付文件")).not.toContain("data-local-file");
+    }
+    expect(mdHtml("/tmp/out.pdf file:///tmp/a.zip", "交付文件")).not.toContain("data-file-purpose");
+  });
+  test("引用与列表代码不激活示例，匹配围栏结束后正常识别列表交付物", () => {
+    const tag = ':codex-file-citation{path="/tmp/demo.pdf" purpose="output"}';
+    const h = mdHtml([
+      "> " + tag, "> ```", "> " + tag, "> ```",
+      "- > " + tag, "- ````md", "  ```", "  ~~~~", "  ````text", "  " + tag, "  `````  ",
+      "- " + tag.replace("demo", "final"),
+    ].join("\n"), "交付文件");
+    expect(h.match(/data-file-purpose/g)).toHaveLength(1);
+    expect(h).toContain('data-local-file="/tmp/final.pdf"');
+    expect(mdHtml("1. ~~~md\n   " + tag, "交付文件")).not.toContain("data-file-purpose");
+    expect(mdHtml("~~~~\n~~~\n" + tag + "\n~~~~", "交付文件")).not.toContain("data-file-purpose");
+  });
+  test("链接里的交付标记保留字面量，无嵌套按钮或内部占位符", () => {
+    const tag = ':codex-file-citation{path="/tmp/<报告> (2).pdf" purpose="output"}';
+    for (const target of ["https://example.invalid", "file:///tmp/a_(1).md"]) {
+      for (const link of ["[" + tag + "](" + target + ")", "[链接](" + target + "/" + tag + ")"]) {
+        const h = mdHtml(link, "交付文件");
+        expect(h).toContain(esc(link));
+        expect(h).not.toMatch(/[\u0000\u0001]|<button|<a /);
+      }
+    }
+  });
+  test("交付路径与翻译均转义，内容不能伪造第二个按钮或属性", () => {
+    const directive = String.raw`:codex-file-citation{path="/tmp/<img src=x>\" onclick=\"bad.pdf" purpose="output"}`;
+    const h = mdHtml(directive, "Output <script>");
+    expect(h).toContain('data-local-file="/tmp/&lt;img src=x&gt;&quot; onclick=&quot;bad.pdf"');
+    expect(h).not.toContain('onclick="');
+    expect(h).not.toContain("<img");
+    expect(h).not.toContain("<script");
+    expect(mdHtml(directive + "\u00010\u0001", "交付文件")).not.toContain("data-file-purpose");
+  });
   test("parseLocalFileUri：规范化本地路径、解码百分号与行号范围，拒绝远程主机", () => {
     expect(parseLocalFileUri("file://evil.example/a.txt")).toBeNull();
     expect(parseLocalFileUri("file:///Users/dev/a%20b.tar.gz")).toEqual({ path: "/Users/dev/a b.tar.gz", name: "a b.tar.gz" });

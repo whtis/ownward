@@ -13,10 +13,15 @@ const DETAIL = {
   ok: true, role: { ...ROLES[0], icon: "code", color: "#4fb391", instructions: "负责 ERP", history: ["erp-old"], updatedAt: new Date().toISOString() },
   candidates: [], org: { parent: null, parentMissing: false, parentMsg: "", children: [] },
   projectCandidates: [
-    { id: "pc1", project: "erp", scope: "", text: "导出改成异步任务", evidence: "群里说的", sourceChat: `digest:${today}`, sourceRole: "erp", createdAt: new Date().toISOString(), sourceDate: today, status: "pending" },
+    { id: "pc1", project: "erp", scope: "", text: "导出改成异步任务", evidence: "群里说的", sourceChat: `digest:${today}`, sourceRole: "erp", createdAt: new Date().toISOString(), sourceDate: today, status: "pending", kind: "decision", sourceType: "collaboration", conflictsWith: "导出保持同步接口", conflictReason: "开关或肯定/否定口径变化" },
     { id: "pc2", project: "erp", scope: "", text: "老账：列表默认按更新时间排", evidence: "", sourceChat: "digest:2026-01-02", sourceRole: "erp", createdAt: new Date().toISOString(), sourceDate: "2026-01-02", status: "pending" },
   ],
   projectCandidatesMsg: "", autoDecisions: [{ id: "a1", text: "用 bun test", source: "2026-11-03 日报", addedAt: new Date().toISOString() }],
+  projectStatus: {
+    exists: true, managed: true, paused: false, globalEnabled: true, externallyEdited: false,
+    asOf: today, generatedAt: new Date().toISOString(), freshness: "fresh", ageDays: 0,
+    preview: "## 已合入主干（master）\n- [2026-12-15 `abc12345`] fix: sync export", relPath: "projects/erp/status.md",
+  },
 };
 const CATALOG = {
   claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -35,7 +40,7 @@ const { h, render, act, mount, until, sleep, calls } = useDomHarness({
     "/api/roles": ({ url }: { url: string }) => ({
       ok: true,
       roles: url.includes("archived=1") ? [...ROLES, { id: "gone", name: "旧角色", status: "archived", type: "lead", scope: "" }] : ROLES,
-      projectTargets: ["README", "decisions", "operations"],
+      projectTargets: ["decisions", "operations", "pitfalls"],
       targets: ["principles", "decisions", "backlog"],
     }),
     "/api/roles/erp": DETAIL,
@@ -55,7 +60,15 @@ test("候选晋升：第一次点只出确认、不打接口；确认后才打 p
   const card = await until(() => root.querySelector('[data-cand="pc1"]'));
   expect(root.querySelector(".nx-item-title")?.textContent).toBe("ERP Owner");
   expect(root.textContent).toContain("erp-old");                                 // 曾用名
+  // 自动项目现状区块展示 preview 与刷新/暂停动作；冲突候选高亮提示
+  expect(root.querySelector("#nx-rl-status")?.textContent).toContain("fix: sync export");
+  expect(card.querySelector(".nx-rl-cand-conflict")?.textContent).toContain("导出保持同步接口");
   calls.length = 0;
+  // 晋升为已知陷阱：确认弹层标明真实落盘章节 erp/README.md（## 已知陷阱）
+  await act(async () => { (card.querySelector('[data-act="promote"][data-target="pitfalls"]') as HTMLElement).click(); await sleep(10); });
+  expect(posts("/promote")).toEqual([]);
+  expect(card.querySelector(".nx-confirm")?.textContent).toContain("erp/README.md（## 已知陷阱）");
+  await act(async () => { (card.querySelector(".nx-confirm .nx-btn.ghost") as HTMLElement).click(); await sleep(10); });
   await act(async () => { (card.querySelector('[data-act="promote"][data-target="decisions"]') as HTMLElement).click(); await sleep(10); });
   expect(posts("/promote")).toEqual([]);                                         // 人工门：没确认不许写
   const yes = card.querySelector('[data-confirm="yes"]') as HTMLElement;
@@ -68,6 +81,14 @@ test("候选晋升：第一次点只出确认、不打接口；确认后才打 p
   await act(async () => { (card.querySelector('[data-act="promote"][data-target="decisions"]') as HTMLElement).click(); await sleep(10); });
   await act(async () => { (root.querySelector('[data-cand="pc1"] [data-confirm="yes"]') as HTMLElement).click(); await sleep(30); });
   expect(posts("/promote").map((c) => [c.url, c.body])).toEqual([["/api/roles/erp/project-candidates/pc1/promote", { target: "decisions" }]]);
+  // 自动现状：点立即刷新与暂停自动现状分别打对应接口
+  calls.length = 0;
+  const refreshBtn = [...root.querySelectorAll("#nx-rl-status button")].find((b) => b.textContent === "立即刷新") as HTMLElement;
+  await act(async () => { refreshBtn.click(); await sleep(30); });
+  expect(posts("/project-status/refresh")).toHaveLength(1);
+  const pauseBtn = [...root.querySelectorAll("#nx-rl-status button")].find((b) => b.textContent === "暂停自动现状") as HTMLElement;
+  await act(async () => { pauseBtn.click(); await sleep(30); });
+  expect(posts("/project-status/toggle").map((c) => c.body)).toEqual([{ paused: true }]);
   render(null, root);
 });
 

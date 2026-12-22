@@ -3,6 +3,8 @@ import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
 import { mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
+import { botForRole, ensureLarkBotsLoaded, larkBots } from "../lark/bots-store.ts";
+import { LazyLarkBotModal } from "../lark/LarkBotModalHost.tsx";
 import { lazyPage } from "../lazy.tsx";
 import { caps, modelDisplayName, refreshCatalog, resolveDraftEngineDefault } from "../new/catalog.ts";
 import { addUploads, clearUploads, isImageFile, kb, removeUpload, uploadsFor } from "../new/uploads.ts";
@@ -50,6 +52,7 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
   const [sending, setSending] = useState(false);
   const [engineOverride, setEngineOverride] = useState<EngineTuple | null>(null);
   const [engineOpen, setEngineOpen] = useState(false);
+  const [larkBindOpen, setLarkBindOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const engineChipRef = useRef<HTMLButtonElement>(null);
   const up = useMemo(() => uploadsFor(`role-quick:${roleId}`), [roleId]);
@@ -70,6 +73,10 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
     setExtra(null);
     setLoadingMore(false);
     setMoreError("");
+  }, [roleId]);
+
+  useEffect(() => {
+    ensureLarkBotsLoaded();
   }, [roleId]);
 
   useEffect(() => () => { moreReq.current?.abort(); }, []);
@@ -112,6 +119,8 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
   }
 
   const canCreate = !!role && roleUsable(role);
+  const roleBot = botForRole(roleId);
+  const larkOn = larkBots.value?.enabled === true;
   const board = workItems.value?.items || [];
   const roleLabel = name || role?.name || roleId;
 
@@ -255,6 +264,16 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
         )}
       </div>
       {role && <div class="nx-head-tools">
+        <button
+          type="button"
+          class="nx-btn sm ghost nx-lb-btn"
+          data-act="role-lark-bind"
+          title={roleBot ? t("管理该角色绑定的飞书机器人") : t("为该角色快捷绑定飞书机器人")}
+          onClick={() => setLarkBindOpen(true)}
+        >
+          {roleBot && <span class="nx-lb-dot" data-on={roleBot.enabled && larkOn ? "true" : undefined} aria-hidden="true" />}
+          <span>{roleBot ? t("飞书 · {0}", roleBot.label || roleBot.profile) : t("绑定飞书")}</span>
+        </button>
         <button type="button" class="nx-btn sm" data-act="role-profile" onClick={() => openSession(`role:${roleId}`)}>{t("角色资料")}</button>
         <button type="button" class="nx-btn sm nx-rl-cta" data-act="new-session" disabled={!canCreate}
           title={canCreate ? t("为这个角色新建会话") : t("这个角色已归档或暂时不能派发任务")}
@@ -411,6 +430,14 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
           </div>
         )}
       </>
+    )}
+    {larkBindOpen && role && (
+      <LazyLarkBotModal
+        target={{ kind: "role", roleId }}
+        targetName={roleLabel}
+        editing={roleBot}
+        onClose={() => setLarkBindOpen(false)}
+      />
     )}
   </section>;
 }

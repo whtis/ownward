@@ -22,7 +22,8 @@ function resetDb() {
       slug: "q4-pricing",
       visibility: "passcode",
       visibilityLabel: "凭码",
-      url: `http://127.0.0.1:4517/share/code/${SHARE_1}`,
+      url: `http://127.0.0.1:4517/share/code/${SHARE_1}#code=K7M9P2`,
+      plainUrl: `http://127.0.0.1:4517/share/code/${SHARE_1}`,
       path: `/share/code/${SHARE_1}`,
       previewPath: `/share/code/${SHARE_1}?preview=1`,
       isDir: false,
@@ -73,8 +74,9 @@ function resetDb() {
   ];
 }
 
-const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests } = useDomHarness({
+const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests, copied } = useDomHarness({
   url: "http://127.0.0.1:4517/library?tab=notes",
+  clipboard: true,
   setup: () => { resetDb(); },
   fetch: ({ path: p, method, body }) => {
     if (p === "/api/library/files") return { ok: true, files: [{ id: "test", name: "报告.zip", size: 42, createdAt: Date.now(), preview: "" }] };
@@ -138,7 +140,7 @@ const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests
         cur.visibility = body.visibility;
         cur.visibilityLabel = body.visibility === "passcode" ? "凭码" : body.visibility === "link" ? "免登" : "私密";
         cur.path = `/share/${body.visibility === "passcode" ? "code" : body.visibility}/${cur.token}`;
-        cur.url = `http://127.0.0.1:4517${cur.path}`;
+        cur.plainUrl = `http://127.0.0.1:4517${cur.path}`;
         cur.previewPath = `${cur.path}?preview=1`;
         if (body.visibility === "passcode" && !cur.passcode) {
           cur.passcode = "N8Q4W5";
@@ -146,15 +148,25 @@ const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests
           cur.passcodeVersion++;
           generatedPasscode = true;
         }
+        cur.url = cur.visibility === "passcode" && cur.passcode ? `${cur.plainUrl}#code=${cur.passcode}` : cur.plainUrl;
       }
       if (body.resetPasscode) {
         cur.passcode = "R5T9Y2";
         cur.hasPasscode = true;
         cur.passcodeVersion++;
         generatedPasscode = true;
+        cur.plainUrl = `http://127.0.0.1:4517${cur.path}`;
+        cur.url = cur.visibility === "passcode" ? `${cur.plainUrl}#code=${cur.passcode}` : cur.plainUrl;
       }
       if (body.permanent) {
         cur.expiresAt = null;
+        cur.expired = false;
+      } else if (typeof body.expiresDays === "number" && body.expiresDays > 0) {
+        cur.expiresAt = new Date(Date.now() + body.expiresDays * 86_400_000).toISOString();
+        cur.expired = false;
+      } else if (typeof body.expiresAt === "string") {
+        if (body.expiresAt < "2026-12-15") return jsonRes({ ok: false, msg: "到期时间不能早于当前时间" }, 400);
+        cur.expiresAt = `${body.expiresAt}T15:59:59.999Z`;
         cur.expired = false;
       }
       shareDb[idx] = cur;
@@ -219,21 +231,83 @@ test("资料库三 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永
   await act(async () => { hideExp.checked = true; hideExp.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
   expect(root.querySelectorAll(".lib-sh-row").length).toBe(1);
 
-  // 2. 详情区：显示访问码、重置码、设为永久、沙箱 iframe 无 allow-same-origin
+  // 2. 详情区：显示访问码、带码直达复制与纯链复制、重置码、直接修改有效期（缩短/指定日期/永久）、沙箱 iframe 无 allow-same-origin
+  copied.length = 0;
   expect(root.querySelector(".lib-code-val")?.textContent).toBe("••••••");
+  const openExtLink = root.querySelector('a[data-open-ext="true"]') as HTMLAnchorElement;
+  expect(openExtLink?.getAttribute("href")).toBe(`http://127.0.0.1:4517/share/code/${SHARE_1}#code=K7M9P2`);
+
+  await act(async () => { findBtn(root, "复制链接和访问码")!.click(); await sleep(20); });
+  expect(copied.at(-1)).toContain(`/share/code/${SHARE_1}#code=K7M9P2`);
+  expect(copied.at(-1)).toContain("K7M9P2");
+
+  await act(async () => { (root.querySelector('[data-copy-direct="true"]') as HTMLButtonElement).click(); await sleep(20); });
+  expect(copied.at(-1)).toBe(`http://127.0.0.1:4517/share/code/${SHARE_1}#code=K7M9P2`);
+
+  await act(async () => { (root.querySelector('[data-copy-plain="true"]') as HTMLButtonElement).click(); await sleep(20); });
+  expect(copied.at(-1)).toBe(`http://127.0.0.1:4517/share/code/${SHARE_1}`);
+
   await act(async () => { findBtn(root, "显示")!.click(); await sleep(20); });
   expect(root.querySelector(".lib-code-val")?.textContent).toBe("K7M9P2");
 
   await act(async () => { findBtn(root, "重置码")!.click(); await sleep(40); });
   expect(root.querySelector(".lib-code-val")?.textContent).toBe("R5T9Y2");
+  expect((root.querySelector('a[data-open-ext="true"]') as HTMLAnchorElement)?.getAttribute("href"))
+    .toBe(`http://127.0.0.1:4517/share/code/${SHARE_1}#code=R5T9Y2`);
 
-  await act(async () => { findBtn(root, "设为永久")!.click(); await sleep(40); });
+  // 直接缩短有效期为 1 天（PATCH expiresDays=1，而非 extendDays）
+  await act(async () => { (root.querySelector('[data-exp-days="1"]') as HTMLButtonElement).click(); await sleep(40); });
+  expect(requests.some((r) => r.method === "PATCH" && r.body?.expiresDays === 1)).toBe(true);
+
+  // 指定具体到期日期：先测非法过去日期被前端拦截、再测未来日期生效
+  await act(async () => { (root.querySelector('[data-exp-custom="true"]') as HTMLButtonElement).click(); await sleep(20); });
+  const dateIn = root.querySelector(".lib-exp-date-in") as HTMLInputElement;
+  expect(dateIn).toBeTruthy();
+  const patchCountBeforePast = requests.filter((r) => r.method === "PATCH").length;
+  await act(async () => {
+    dateIn.value = "2020-01-01";
+    dateIn.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(20);
+  });
+  await act(async () => {
+    (root.querySelector(".lib-exp-form button[type='submit']") as HTMLButtonElement).click();
+    await sleep(30);
+  });
+  expect(requests.filter((r) => r.method === "PATCH").length).toBe(patchCountBeforePast);
+
+  await act(async () => {
+    dateIn.value = "2027-02-20";
+    dateIn.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(20);
+  });
+  await act(async () => {
+    (root.querySelector(".lib-exp-form button[type='submit']") as HTMLButtonElement).click();
+    await sleep(40);
+  });
+  expect(requests.some((r) => r.method === "PATCH" && r.body?.expiresAt === "2027-02-20")).toBe(true);
+  expect(root.querySelector(".lib-validity")?.textContent).toContain("2027-02-20");
+
+  // 切为永久有效，再切回 7 天（双向切换）
+  await act(async () => { (root.querySelector('[data-exp-permanent="true"]') as HTMLButtonElement).click(); await sleep(40); });
   expect(requests.some((r) => r.method === "PATCH" && r.body?.permanent === true)).toBe(true);
   expect(root.querySelector(".lib-validity")?.textContent).toContain("永久");
 
+  await act(async () => { (root.querySelector('[data-exp-days="7"]') as HTMLButtonElement).click(); await sleep(40); });
+  expect(requests.some((r) => r.method === "PATCH" && r.body?.expiresDays === 7)).toBe(true);
+
+  // 取消「隐藏已过期」并选中已过期分享 SHARE_2，点击「设为 7 天」复活恢复预览
+  await act(async () => { hideExp.checked = false; hideExp.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
+  await act(async () => { (root.querySelector(`[data-share-id="${SHARE_2}"]`) as HTMLButtonElement).click(); await sleep(30); });
+  expect(root.querySelector(".lib-sh-expired-box")).toBeTruthy();
+  await act(async () => { findBtn(root, "设为 7 天")!.click(); await sleep(40); });
+  expect(root.querySelector(".lib-sh-expired-box")).toBeNull();
+  expect(root.querySelector("iframe.lib-sh-iframe")).toBeTruthy();
+  // 切回 SHARE_1 继续验证沙箱与权限切换
+  await act(async () => { (root.querySelector(`[data-share-id="${SHARE_1}"]`) as HTMLButtonElement).click(); await sleep(30); });
+
   const iframe = root.querySelector("iframe.lib-sh-iframe") as HTMLIFrameElement;
   expect(iframe).toBeTruthy();
-  expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-popups allow-downloads");
+  expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-popups allow-downloads allow-modals");
   expect(iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
   expect(iframe.getAttribute("src")).toContain(`/share/code/${SHARE_1}?preview=1`);
 
@@ -481,6 +555,68 @@ test("资料库页签顺序自定义：菜单排序、拖拽交换、恢复默�
 
   render(null, root2);
   resetFilesStore();
+  resetSharesStore();
+  resetNotes();
+});
+
+test("历史仅存哈希的凭码分享：优雅降级为纯链复制并提示重置，重置后恢复带码直达", async () => {
+  resetDb();
+  const LEGACY_HASH = "LegacyHashOnly1234567890";
+  shareDb = [
+    {
+      id: LEGACY_HASH,
+      token: LEGACY_HASH,
+      title: "历史哈希分享",
+      summary: "",
+      slug: "legacy-hash",
+      visibility: "passcode",
+      visibilityLabel: "凭码",
+      url: `http://127.0.0.1:4517/share/code/${LEGACY_HASH}`,
+      plainUrl: `http://127.0.0.1:4517/share/code/${LEGACY_HASH}`,
+      path: `/share/code/${LEGACY_HASH}`,
+      previewPath: `/share/code/${LEGACY_HASH}?preview=1`,
+      isDir: false,
+      hasPasscode: true,
+      passcode: null,
+      passcodeVersion: 1,
+      source: null,
+      createdAt: "2026-11-01T08:00:00Z",
+      expiresAt: null,
+      expired: false,
+      bytes: 1024,
+      revision: 1,
+      revisions: [],
+    },
+  ];
+  copied.length = 0;
+
+  const router = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", `/library?tab=shares&id=${LEGACY_HASH}`);
+  router.resetRouteForTests();
+
+  const root = await mount(h(LibraryPage, {}));
+  await until(() => root.querySelector(".lib-code-val")?.textContent === "仅存哈希（重置后可带码）");
+
+  const bundleBtn = findBtn(root, "复制链接和访问码") as HTMLButtonElement;
+  expect(bundleBtn?.disabled).toBe(true);
+  expect(root.querySelector('[data-copy-direct="true"]')).toBeNull();
+  await act(async () => { findBtn(root, "复制链接")!.click(); await sleep(20); });
+  expect(copied.at(-1)).toBe(`http://127.0.0.1:4517/share/code/${LEGACY_HASH}`);
+
+  // 重置码后立即启用带码直达复制与 #code= 外开链接
+  await act(async () => { findBtn(root, "重置码")!.click(); await sleep(40); });
+  expect(bundleBtn.disabled).toBe(false);
+  expect(root.querySelector('[data-copy-direct="true"]')).toBeTruthy();
+  expect((root.querySelector('a[data-open-ext="true"]') as HTMLAnchorElement)?.getAttribute("href"))
+    .toBe(`http://127.0.0.1:4517/share/code/${LEGACY_HASH}#code=R5T9Y2`);
+
+  render(null, root);
   resetSharesStore();
   resetNotes();
 });

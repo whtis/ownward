@@ -29,7 +29,10 @@ test("?since=：拿上一份的 generatedAt 回空增量；早于记录回 reset
   const W = await import("./work-items.ts");
   W.resetWorkHistoryForTest();
   const snap = await W.workItemsSnapshot({ fresh: true });
+  expect(snap.instanceId).toBeTruthy();
+  expect(snap.revision).toBeGreaterThan(0);
   const same = await W.workItemsDelta(snap.generatedAt);
+  expect(same).toMatchObject({ instanceId: snap.instanceId, revision: snap.revision });
   expect(same).toMatchObject({ items: [], removed: [], since: snap.generatedAt, reset: false, columns: snap.columns });
   const future = await W.workItemsDelta(new Date(Date.now() + 3_600_000).toISOString());
   expect(future).toMatchObject({ items: [], removed: [], reset: false });
@@ -49,10 +52,33 @@ test("SSE work 帧带 since：首帧 null，之后是上一帧的 generatedAt；
   expect(sent.length).toBe(1);
   expect(sent[0].since).toBeNull();
   expect(Array.isArray(sent[0].items)).toBe(true);
-  await Bun.sleep(5);   // generatedAt 是毫秒精度：错开一毫秒，下一份才是新的一帧
+  expect(sent[0].instanceId).toBeTruthy();
+  expect(sent[0].revision).toBeGreaterThan(0);
   W.resetWorkPublishForTest({ keepFrameAt: true });   // 只清「上一帧签名」，让同样的内容再推一帧
   await W.__workPublish();
   expect(sent.length).toBe(2);
   expect(sent[1].since).toBe(sent[0].generatedAt);
+  expect(sent[1].instanceId).toBe(sent[0].instanceId);
+  expect(sent[1].revision).toBeGreaterThan(sent[0].revision);
+  expect(sent[1].generatedAt).not.toBe(sent[0].generatedAt);
 });
 
+
+test("HTTP 全量、角色筛选、增量和重置使用同一份看板的版本", async () => {
+  const { handleWorkbench } = await import("./workbench.ts");
+  const read = async (query: string) => {
+    const url = new URL("http://127.0.0.1/api/work/items" + query);
+    const res = await handleWorkbench(new Request(url.href), url);
+    expect(res?.status).toBe(200);
+    return await res!.json() as import("./work-items.ts").WorkItemsPayload;
+  };
+  const snap = await read("");
+  expect(snap.instanceId).toBeTruthy();
+  expect(snap.revision).toBeGreaterThan(0);
+  for (const q of ["?role=example", "?since=" + encodeURIComponent(snap.generatedAt), "?since=2000-01-01"]) {
+    const body = await read(q);
+    expect(body.instanceId).toBe(snap.instanceId);
+    expect(body.revision).toBeGreaterThanOrEqual(snap.revision!);
+    if (snap.generatedAt === body.generatedAt) expect(body.revision).toBe(snap.revision);
+  }
+});

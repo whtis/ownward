@@ -1,14 +1,14 @@
 # Ownward iOS
 
 iPhone 端（iOS 26+，SwiftUI + Liquid Glass），与 `clients/android/` 同一套 daemon API、同一套色板与交互语法。
-四个底部 tab（V4 定稿，从左到右）：**主对话 / 事项 / 今日 / 更多**，冷启动进「主对话」、之后记住上次停在哪；
-侧边栏（☰）：＋ 新建 · 角色 · 来源 · 扩展，底部新对话与设置。
-默认首页「工作」（一件事一行；一件事页分 结论 / 对话 / 过程）、＋ 新建（主助手 / 角色 / 随便问 / 指定目录）、主助手页、
-全局「等你」胶囊条（Decision）、`ownward://` 深链（飞书卡片「在 App 打开」）、
-「今日」（问候和待办计数、agent 状态、待审草稿、PR、定时任务、行动卡、本周目标、项目健康）、
-侧边栏「来源」（通知流 + 飞书会话只读）、Agent 会话续聊（连续工具调用折叠、排队消息可撤回、斜杠命令补全、接管租约、
-跨引擎接力）、派新任务（含远程目录浏览）、旁观 terminal 任务的底层会话并接管到引擎、AI 对话（流式）、
-侧边栏一步切会话。零第三方依赖。
+底部四个标签为 **会话 / 事项 / 今日 / 更多**。首次进入「会话」，之后记住上次的标签。
+
+- 在「会话」按最近活动找主助手话题和角色任务。顶部搜索可查标题、角色、项目和正文。切到「归档」查找旧记录，左滑或长按可恢复会话。支持置顶的角色任务和协作室也可在此操作。
+- 点右上角撰写按钮新建。打开某个话题后，底部输入栏只回复当前话题。返回会保留之前的筛选和搜索词。
+- 在「事项」按状态处理任务，「今日」集中查看待办、草稿和定时任务，「更多」可按角色浏览历史、查资料和切换设备。
+- 继续支持全局审批条、`ownward://` 深链、排队消息撤回、斜杠命令、接管与跨引擎接力。零第三方依赖。
+
+两端共用的检索规则和验收场景见[移动会话说明](../../docs/mobile-chats.md)。
 
 ## 构建
 
@@ -52,17 +52,16 @@ cd clients/ios && ./build.sh   # 生成 Ownward.xcodeproj + 模拟器 Debug 构�
 ## 结构
 
 ```
-Ownward/App        入口（onOpenURL → 深链）+ 三 tab 壳（每 tab 一条 NavigationStack；返回有触感）+ 侧边栏路由
+Ownward/App        入口（onOpenURL → 深链）+ 四个标签各自维护 NavigationStack
 Ownward/Core       Lang（tr(中文, English) + 设置页语言：跟随系统 / 中文 / English）/ Models（@Defaulted 缺省解码）/ OwnwardClient（Bearer、NDJSON 流）/ Keychain 配置 /
                    轮询 / 触感 / 图片编码
 Ownward/UI         色板排版 / Markdown 解析+渲染 / 打字机流式文本 / 玻璃 composer / 权限卡 /
-                   Feed（工具调用折叠规则）/ Split（主对话 / 过程分轮）/ Slash（斜杠补全规则）/ Sidebar（抽屉）/
+                   Feed（工具调用折叠规则）/ Split（主对话 / 过程分轮）/ Slash（斜杠补全规则）/ ChatListModel（会话列表与检索）/
                    AppLink（Route + ownward:// 解析）/ DecisionModel（审批卡、胶囊条一键批准）/ WorkModel /
                    AssistantModel（主助手分块、ask_user 卡等你回答、「了解情况」挂哪块 / 状态字 / 计时）/ AskModel（ask_user 卡预选 / 开关 / 提交）/ NewModel（＋ 新建的联系人）/ TodayModel（今日：N 件待办、预制草稿怎么发）/
                    SourcesModel（通知流筛选、飞书会话分组）
-Ownward/Features   Setup / Today（今日、定时任务和草稿审阅）/ Sources（通知流 + 飞书只读）/ Agent(「工作」三列 + 任务列表 + 一件事页 + 派任务 + 旁观接管) /
-                   New(＋ 新建 sheet + 草稿态) / Assistant(主助手页) / Approvals(胶囊条 + 面板) / Chat(列表+对话) / Settings /
-                   Verticals（侧边栏「扩展」→ 内嵌 WKWebView 打开扩展页面，规则在 Core/Verticals.swift）
+Ownward/Features   Setup / Today（今日、定时任务和草稿审阅）/ Sources（通知流 + 飞书只读）/ Agent(事项列表、任务详情、派任务与旁观接管) /
+                   New(＋ 新建 sheet + 草稿态) / Assistant(会话首页和主助手详情) / Approvals(胶囊条 + 面板) / Settings / More
 OwnwardTests       Swift Testing 单测（共享表一律 `@Suite(.lang(.zh))` 钉中文，见 LangTrait.swift）；
                    LangCoverageTests = 英文词典覆盖（白名单 LangAllowlist.txt 只许减）+ 动画必须走 Motion.swift
 ```
@@ -76,17 +75,11 @@ OwnwardTests       Swift Testing 单测（共享表一律 `@Suite(.lang(.zh))` �
 ## 调试直达（DEBUG only，截图/自动化用；Release 不编译）
 
 ```bash
-xcrun simctl launch <dev> ai.ownward.app \
-  -ownward.baseURL http://127.0.0.1:4519 \   # 免去手填设置页
-  -ownward.debugTab work \                   # work | today | chat（老写法 agent / inbox 也认）
-  -ownward.debugRoute "task:<id>" \          # settings | newchat | dispatch | roles | assistant | today | sources | role:<roleId> | chat:<id> | task:<id> |
-                                             # observe:<ccId> | vertical:<href> | 任意 ownward:// 深链（和 onOpenURL 同一个 parseAppLink，
-                                             # 同一套 linkPlacement 落位：设置 / 来源 / 扩展在今日栈，对话在对话 tab，其余在工作 tab）
-  -ownward.debugDrawer 1 \                   # 开着侧边栏启动（抽屉没有 URL 入口）
-  -ownward.debugInput "/c" \                 # 预填会话输入框（模拟器没法脚本化打字）
-  -ownward.debugViewer 0 \                   # 会话页里第一组消息图片自动全屏打开第 n 张（看图查看器，UI/ImageViewer.swift）
-  -ownward.debugZoom 2.5                     # ……加载完直接放大到该倍数（以中心为锚）
+xcrun simctl launch booted ai.ownward.app -ownward.baseURL http://127.0.0.1:4519 -ownward.debugTab assistant
+xcrun simctl launch --terminate-running-process booted ai.ownward.app -ownward.debugRoute "ownward://item/as%3A<threadId>"
 ```
+
+`-ownward.debugTab` 可用 `assistant`、`work`、`today`、`more`。要直达话题，替换上面的 `<threadId>`。已有设备配置时以当前设备为准。
 
 深链（Release 也有）：`xcrun simctl openurl booted "ownward://item/<id>%232?view=conclusion"`，格式以 `src/app-links.ts` 为准：
 `ownward://item/<id>?view=chat|conclusion|process`、`ownward://decision/<taskId%3ArequestId>`、`ownward://today`。
@@ -110,9 +103,7 @@ xcrun simctl launch <dev> ai.ownward.app \
 - 聊天 delta 走自适应打字机（落后越多越快），codex 一次整段也能连续吐字；Android 是整段跳变。
 - 触感：发送/返回/完成/新待决/错误；Android 无。
 - 更新检查读 `/api/app/ios`（Android 是 `/api/app/android` + APK 自更新）；iOS 只能跳转安装页。
-- **抽屉只能点 ☰ 拉出，不做左滑边缘手势**：左边缘是系统返回手势的地盘，抢过来会把 NavigationStack
-  的滑动返回废掉。详情页的 ☰ 挨在系统返回键右边（Android 是拿 ☰ 替掉返回键，iOS 那颗得留着跟滑动返回配对）。
-- **工作列表搜索走原生 `.searchable`**（下拉露出搜索栏），Android 点顶栏放大镜原位替换标题。
+- 会话操作可左滑或长按。Android 还提供行尾菜单。两端都支持从「事项」进入会话搜索。
 - 长按复制走 `.contextMenu`（iOS 标准长按菜单），Android 是 `combinedClickable` + 震动 + Toast。
 - 撤回排队消息失败时用自绘的 Toast 浮条，Android 用 Snackbar；两边都不能挂在错误横幅上——
   会话页 2.5s 一轮轮询，refresh 成功就把 error 清空，挂上去的提示活不过一次轮询。

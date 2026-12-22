@@ -10,6 +10,7 @@ import { RunnerServer } from "../../runner/server.ts";
 import { CodexRunnerProvider } from "./adapter.ts";
 import { buildCodexArgs, CODEX_EFFORTS, CODEX_MODEL_EFFORTS, CODEX_PROVIDER_CAPABILITIES, DEFAULT_CODEX_MODEL, parseCodexOptions } from "./protocol.ts";
 import { codexAgentToolArgs } from "../../agent-tools.ts";
+import { compactConfig, type CompactConf } from "../../compact-policy.ts";
 import { forkRolloutText } from "./fork.ts";
 import { readAgentImage } from "../../runner/agent-images.ts";
 import { RUNNER_MAX_FRAME_BYTES } from "../../runner/protocol.ts";
@@ -109,6 +110,63 @@ describe("Codex Runner Provider contract", () => {
       const input = JSON.parse(start.input);
       input.options.home = { kind: "path", path: alternate };
       expect(await run({ ...start, input: JSON.stringify(input) })).not.toContain("project_doc_max_bytes=");
+    } finally { client.close(); server.stop(); }
+  });
+  test("按 Ownward 压缩策略透传原生 model_auto_compact_token_limit：支持双上限、config.toml 窗口/profile、主会话 100k 与热更新，且不放宽用户更严配置", async () => {
+    const userHome = mkdtempSync(join(tmpdir(), "ownward-codex-compact-"));
+    roots.push(userHome);
+    const defaultHome = join(userHome, ".codex");
+    const customHome = join(userHome, "custom-home");
+    mkdirSync(defaultHome);
+    mkdirSync(customHome);
+    let currentConf: CompactConf = compactConfig({
+      autoCompact: true,
+      compactAtTokens: 180_000,
+      compactWindowPercent: 70,
+      compactByProvider: { codex: 220_000 },
+    });
+    const { data, client, server } = await fixture({ compactConfig: () => currentConf }, false, { HOME: userHome });
+    async function run(input: ReturnType<typeof body>) {
+      await client.request("submit", input);
+      const events = await terminal(client, input.commandId);
+      expect(events.at(-1)?.type).toBe("completed");
+      return JSON.stringify(payloads(data, events));
+    }
+    try {
+      // 1) 内置目录 272k 模型（opts.model = gpt-5.5）：min(272k * 70%, 220k) = 190400
+      const r1 = await run(body("cmp-default", "one", "cmp-sess"));
+      expect(r1).toContain("--config|model_auto_compact_token_limit=190400");
+
+      // 2) config.toml 放宽到 872k 扩展窗口：min(872k * 70%, 220k) = 220000，且续聊落在 resume 前
+      writeFileSync(join(defaultHome, "config.toml"), "model_context_window = 872000\n");
+      const send = { ...body("cmp-resume", "two", "cmp-sess"), kind: "send-input", input: JSON.stringify({ text: "two", images: [] }) };
+      const r2 = await run(send);
+      expect(r2).toContain("--config|model_auto_compact_token_limit=220000");
+      expect(r2.indexOf("model_auto_compact_token_limit=220000")).toBeLessThan(r2.indexOf("resume|--"));
+
+      // 3) 128k 小模型（gpt-5.3-codex-spark）：min(128k * 70%, 220k) = 89600
+      const sparkStart = body("cmp-spark", "spark", "cmp-spark-sess");
+      const sparkIn = JSON.parse(sparkStart.input);
+      sparkIn.options.model = "gpt-5.3-codex-spark";
+      sparkIn.options.home = { kind: "path", path: customHome };
+      expect(await run({ ...sparkStart, input: JSON.stringify(sparkIn) })).toContain("--config|model_auto_compact_token_limit=89600");
+
+      // 4) 用户 config.toml 显式配了更严上限（150000 <= 220000）：尊重用户配置，不覆盖
+      writeFileSync(join(defaultHome, "config.toml"), "model_context_window = 872000\nmodel_auto_compact_token_limit = 150000\n");
+      expect(await run(body("cmp-respect-stricter", "three", "cmp-strict"))).not.toContain("model_auto_compact_token_limit=");
+
+      // 5) profile 叠层：用户配了更宽松上限（500000 > 220000），按 Ownward 220000 收紧
+      writeFileSync(join(defaultHome, "config.toml"), 'profile = "wide"\n[profiles.wide]\nmodel_context_window = 872000\nmodel_auto_compact_token_limit = 500000\n');
+      expect(await run(body("cmp-tighten-profile", "four", "cmp-prof"))).toContain("--config|model_auto_compact_token_limit=220000");
+
+      // 6) org-main 主会话（agent-tools.kind = "org-main"）：封顶 100000
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "cmp-org.json"), JSON.stringify({ kind: "org-main", noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+      expect(await run(body("cmp-org-main", "five", "cmp-org"))).toContain("--config|model_auto_compact_token_limit=100000");
+
+      // 7) 热更新关闭 autoCompact：下一轮立刻停止注入
+      currentConf = compactConfig({ autoCompact: false, compactByProvider: { codex: 220_000 } });
+      expect(await run(body("cmp-disabled", "six", "cmp-off"))).not.toContain("model_auto_compact_token_limit=");
     } finally { client.close(); server.stop(); }
   });
   test("主助手 noShell 在 full-access 或带额外目录时仍只读，保留 Ownward MCP", async () => {
@@ -301,6 +359,17 @@ describe("Codex Runner Provider contract", () => {
     } finally { client.close(); server.stop(); }
   });
   test("stderr-only 在 terminal 前落 bounded 分类 notice，快照只发正前缀 suffix", async () => { const { data, server, client } = await fixture({ stderrRingBytes: 32 }); try { await client.request("submit", body("stderr-only", "STDERR_ONLY")); const events = await terminal(client, "stderr-only"), values = payloads(data, events); expect(events.map((e) => e.type)).toEqual(["dispatching", "provider-notice", "failed"]); expect(values[0]).toMatchObject({ category: "auth_expired" }); expect(values[0].tail.length).toBeLessThanOrEqual(32); await client.request("submit", body("snapshot", "hello")); const snapshot = await terminal(client, "snapshot"), deltas = payloads(data, snapshot.filter((e) => e.type === "delta")); expect(deltas).toEqual([{ role: "assistant", text: "tial" }]); } finally { client.close(); server.stop(); } });
+  test("Codex 新版 stdin 提示不产生 notice，子进程读到 EOF 且 argv 正文完整", async () => {
+    const { data, server, client } = await fixture({ idleTimeoutMs: 3000 });
+    try {
+      const prompt = "STDIN_HINT\n多行正文\n--末尾";
+      await client.request("submit", body("stdin-hint", prompt));
+      const events = await terminal(client, "stdin-hint");
+      expect(events.at(-1)?.type).toBe("completed");
+      expect(events.filter((e) => e.type === "provider-notice")).toHaveLength(0);
+      expect(payloads(data, events).find((p) => p.role === "assistant" && p.text.startsWith("reply:"))?.text).toStartWith(`reply:${prompt}|args:`);
+    } finally { client.close(); server.stop(); }
+  });
   // 2026-10-17 实撞：stdin 提示被当成 stderr notice，本轮被外部 SIGTERM 时它成了唯一的「解释」，真正的退出码没人看见
   test("真 codex 的启动噪音：stdin 提示不成 notice，配置警告如实透出为 provider_warning，中途被杀报 provider_exit + 退出码", async () => {
     const { data, server, client } = await fixture(); try {
@@ -346,7 +415,7 @@ describe("Codex Runner Provider contract", () => {
       await client.request("submit", body("stderr-race", "STDERR_RACE_FAILED"));
       const events = await terminal(client, "stderr-race"), values = payloads(data, events);
       expect(events.at(-1)?.type).toBe("failed");
-      expect(values).toContainEqual(expect.objectContaining({ category: "auth_expired", source: "stderr" }));
+      expect(values).toContainEqual(expect.objectContaining({ category: "auth_expired", source: "stderr", tail: "Credentials have expired: race without sleep\n" }));
     } finally { client.close(); server.stop(); }
   });
 });

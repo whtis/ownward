@@ -1,6 +1,8 @@
 // 站内多角色协作室（Room）主界面与新建页（由 SpecialPane 按需 import，零占首屏 main.js 预算）。
 // 严格遵循 web/DESIGN.md：单行顶栏、Linear 式评论流（无气泡）、右侧黑板抽屉、底部暖色请求坞与 @角色 输入框。
 import { useEffect, useRef, useState } from "preact/hooks";
+import { focusFor } from "../palette/focus.ts";
+import { useLocate } from "../palette/locate.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
@@ -214,7 +216,7 @@ function TimelineItem({ ev, onOpenTask }: { ev: RoomTimelineEventView; onOpenTas
   const prUrl = safeUrl(ev.meta?.prUrl || "");
   const renderMarkdown = ev.actor.kind !== "human";
   return (
-    <article class="nx-rm-ev" data-kind={ev.type}>
+    <article class="nx-rm-ev" data-kind={ev.type} data-search-hit={focusFor(`room:${ev.roomId}`)?.hit.messageId === ev.id || undefined}>
       <RoomAvatar kind={ev.actor.kind} name={ev.actor.name} color={ev.actor.color} />
       <div class="nx-rm-ev-body">
         <div class="nx-rm-ev-who">
@@ -224,7 +226,7 @@ function TimelineItem({ ev, onOpenTask }: { ev: RoomTimelineEventView; onOpenTas
           <span class="mono nx-dim">{formatTime(ev.ts, "short")}</span>
         </div>
         {renderMarkdown
-          ? <Md text={ev.text} class="nx-doc nx-rm-ev-md" />
+          ? <Md text={ev.text} class="nx-doc nx-rm-ev-md" outputFiles={ev.actor.kind === "role" && ev.type === "role_reply"} />
           : <div class="nx-rm-ev-text">{ev.text}</div>}
         {(ev.meta?.taskId || ev.meta?.branch || prUrl || ev.meta?.diffStat || ev.meta?.truncated) && (
           <div class="nx-rm-ev-meta mono">
@@ -255,6 +257,7 @@ function RoomView({ roomId }: { roomId: string }) {
   const [busy, setBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+  useLocate(scrollRef, focusFor(`room:${roomId}`), data?.room.id === roomId);
   const bodyRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 

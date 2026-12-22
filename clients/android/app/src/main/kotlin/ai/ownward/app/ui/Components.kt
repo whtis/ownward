@@ -239,35 +239,46 @@ fun SearchField(
     value: String,
     onValueChange: (String) -> Unit,
     onClose: () -> Unit,
-    placeholder: String = tr("搜索任务、会话、对话", "Search tasks, sessions, chats"),
     modifier: Modifier = Modifier,
+    placeholder: String = tr("搜索任务、会话、对话", "Search tasks, sessions, chats"),
+    persistent: Boolean = false,
 ) {
     val focus = remember { FocusRequester() }
-    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceVariant, modifier = modifier.heightIn(min = 48.dp)) {
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    Surface(shape = if (persistent) RoundedCornerShape(14.dp) else CircleShape,
+        color = MaterialTheme.colorScheme.surfaceVariant, modifier = modifier.heightIn(min = 48.dp)) {
         Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.Search, null, tint = ownwardColors.TextDim, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = ownwardColors.Text),
-                    cursorBrush = SolidColor(ownwardColors.Accent),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                )
-                if (value.isEmpty()) Text(
-                    placeholder,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = ownwardColors.TextDim,
-                )
-            }
-            IconButton(onClick = onClose) {
-                Icon(Icons.Filled.Close, tr("关闭搜索", "Close search"), modifier = Modifier.size(18.dp))
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = ownwardColors.Text),
+                cursorBrush = SolidColor(ownwardColors.Accent),
+                modifier = Modifier.weight(1f).focusRequester(focus),
+                decorationBox = { field ->
+                    Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Search, null, tint = ownwardColors.TextDim, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (value.isEmpty()) Text(
+                                placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium, color = ownwardColors.TextDim,
+                            )
+                            field()
+                        }
+                    }
+                },
+            )
+            if (!persistent || value.isNotEmpty()) IconButton(onClick = onClose) {
+                Icon(Icons.Filled.Close, if (persistent) tr("清空搜索", "Clear search") else tr("关闭搜索", "Close search"), modifier = Modifier.size(18.dp))
             }
         }
     }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    if (!persistent) LaunchedEffect(Unit) { focus.requestFocus() }
 }
 
 /**

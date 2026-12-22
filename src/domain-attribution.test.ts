@@ -23,7 +23,8 @@ async function run(script: string, check: (out: any, read: Read) => void = () =>
     const prompts = [];
     let classify = { roleId: "domain-device-ops", confidence: "high", candidates: [], why: "云客手机" };
     let summaries = 0;
-    mock.module(${JSON.stringify(join(src, "llm.ts"))}, () => ({ llmJson: async (p) => {
+    const realLLM = await import(${JSON.stringify(join(src,"llm.ts"))});
+    mock.module(${JSON.stringify(join(src, "llm.ts"))}, () => ({ ...realLLM, llmJson: async (p) => {
       prompts.push(p);
       if (p.includes("挑接手的「领域角色」")) return classify;
       // 每次重收的素材不同，总结也不同（同一段总结在 30 分钟缓存里只会判出同一个结果）
@@ -298,5 +299,87 @@ test("sweepMemoryChores：work 与 private 两侧 memory/_candidates 各自独�
     expect(priv.title).toBe("个人记忆候选待确认（1 份）");
     expect(priv.note.replace(/\\/g, "/")).toEndWith("/private/memory/_candidates/2026-12-02.md");
     expect(out.afterDelPriv).toEqual(["memory:candidates"]);
+  });
+});
+
+test("周目标只显示当周，确认校验版本并原样保留历史；过期提醒和相似 ID 不写回", async () => {
+  await run(`
+    const { mkdirSync, writeFileSync, readFileSync } = await import("fs");
+    const M = await import(${JSON.stringify(join(src, "memory.ts"))});
+    const A = await import(${JSON.stringify(join(src, "actions.ts"))});
+    const P = await import(${JSON.stringify(join(src, "paths.ts"))});
+    const U = await import(${JSON.stringify(join(src, "util.ts"))});
+    const week = M.isoWeek(new Date(U.fmt(new Date(), "date") + "T12:00:00"));
+    const dir = P.memoryDir("work");
+    mkdirSync(dir, { recursive: true });
+    const path = dir + "/goals.md", id = "memory:goals:" + week;
+    const history = "## 历史\\n\\n### 2020-W01\\n之前的内容\\n";
+    const raw = "---\\nweek: " + week + "\\ncustom: keep\\n---\\n\\n# 本周目标（" + week + "）\\n\\n> 新的一周：确认/改写下面的目标（周会定了就同步过来），删掉这行即完成。\\n\\n- 原目标\\n\\n" + history;
+    writeFileSync(path, raw);
+    for (const key of [id, id + ":other", "memory:goals:2000-W01"]) A.openAction({ id:key, title:"目标", reason:"", kind:"decide", source:"dispatch", ref:{note:path} });
+    const draft = M.previewGoals();
+    writeFileSync(path, raw.replace("原目标", "其他编辑"));
+    const stale = await M.confirmGoals(draft);
+    const kept = readFileSync(path, "utf8").includes("其他编辑");
+    const current = M.previewGoals();
+    const invalid = await M.confirmGoals({ ...current, text: "-" });
+    const saved = await M.confirmGoals({ ...current, text: "- 新目标\\n另一项\\n- [x] 已完成" });
+    const after = readFileSync(path, "utf8");
+    const open = A.listActions(false).map(a => a.id);
+    const late = [A.setActionState(id,"dismissed"), A.setActionStates([id],"snoozed")];
+    console.log(JSON.stringify({ text:draft.text, stale:stale.ok, kept, invalid:invalid.ok, saved:saved.ok, late,
+      preserved:after.endsWith(history) && after.includes("custom: keep") && after.includes("- [ ] 新目标\\n- [ ] 另一项\\n- [x] 已完成") && !after.includes("删掉这行"),
+      visible:open.filter(x => !M.isPastGoalsReminder(x)), open, id }));
+  `, (out) => {
+    expect(out).toMatchObject({ text: "- 原目标", stale: false, kept: true, invalid: false, saved: true, late: [false, 0], preserved: true });
+    expect(out.visible).toEqual([out.id + ":other"]);
+    expect(out.open).toContain("memory:goals:2000-W01");
+  });
+});
+
+test("今日审核端到端：查看不写入，仅关闭不删除，有新条目再次提醒，采纳一条后保留其余候选", async () => {
+  await run(`
+    const M = await import(${JSON.stringify(join(src, "memory.ts"))});
+    const P = await import(${JSON.stringify(join(src, "paths.ts"))});
+    const { handleWorkbench } = await import(${JSON.stringify(join(src, "workbench.ts"))});
+    const call = async (name, data) => {
+      const url = new URL("http://localhost/api/" + name);
+      const req = new Request(url, !data ? {} : {method:"POST", body: JSON.stringify(data), headers:{"Content-Type":"application/json"}});
+      return (await handleWorkbench(req, url)).json();
+    };
+    const review = "today/memory-review";
+    const open = async () => (await call("actions")).filter(a => a.state === "open").map(a => a.id);
+    const add = (text) => M.appendGlobalMemoryCandidates("work", "2026-12-15", [{type:"person", text, evidence:"本人记录", suggest:"people.md"}]);
+    const { existsSync, readFileSync } = await import("fs");
+    const path = P.memoryDir("work") + "/people.md";
+    const cand = P.memoryDir("work") + "/_candidates/2026-12-15.md";
+    add("第一条");
+    await M.sweepCandidateReminders();
+    const initial = readFileSync(cand, "utf8");
+    const [original] = (await call(review)).items;
+    await call("actions/state", {ids:["memory:candidates"],state:"resolved"});
+    await M.sweepCandidateReminders();
+    const hidden = await open();
+    const untouched = !existsSync(path) && initial === readFileSync(cand,"utf8");
+    add("第二条");
+    await M.sweepCandidateReminders();
+    const again = await open();
+    const result = await call(review,{op:"accept",items:[{id:original.id,target:"people"}]});
+    const remaining = (await call(review)).items;
+    const people = readFileSync(path,"utf8");
+    const partial = await open();
+    await call(review,{op:"dismiss",items:[{id:remaining[0].id}]});
+    const done = await open();
+    console.log(JSON.stringify({hidden,untouched,again,result,people,remaining:remaining.map(x=>x.text),partial,done}));
+  `, (out) => {
+    expect(out.untouched).toBe(true);
+    expect(out.hidden).not.toContain("memory:candidates");
+    expect(out.again).toContain("memory:candidates");
+    expect(out.result.results[0]).toMatchObject({ok:true, path:"work/memory/people.md"});
+    expect(out.people).toContain("第一条");
+    expect(out.people).not.toContain("第二条");
+    expect(out.remaining).toEqual(["第二条"]);
+    expect(out.partial).toContain("memory:candidates");
+    expect(out.done).not.toContain("memory:candidates");
   });
 });

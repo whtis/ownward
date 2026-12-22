@@ -29,7 +29,9 @@ export function LocalFileDialog() {
       aria-labelledby="nx-lf-dialog-title"
     >
       <LocalFileView
+        key={target.path}
         path={target.path}
+        output={target.output}
         label={target.label}
         lineStart={target.lineStart}
         lineEnd={target.lineEnd}

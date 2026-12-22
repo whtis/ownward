@@ -39,7 +39,7 @@ struct RootViewTests {
 
     @Test func 四Tab顺序与标题() {
         #expect(AppTab.allCases == [.assistant, .work, .today, .more])
-        #expect(AppTab.allCases.map(\.title) == ["主对话", "事项", "今日", "更多"])
+        #expect(AppTab.allCases.map(\.title) == ["会话", "事项", "今日", "更多"])
     }
 
     @Test func 调试简写与深链同一套落位() {

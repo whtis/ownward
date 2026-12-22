@@ -218,6 +218,10 @@ describe("飞书审批卡 decisionId 载荷与新旧回调路径", () => {
 
   test("handleCardAction：带 decisionId 走 decide，无 decisionId 旧卡忽略不调 decide", async () => {
     const prevUser = cfg.notify.larkUserId;
+    const prevConnectors = cfg.connectors;
+    const prevPrerelease = cfg.prerelease;
+    cfg.prerelease = { enabled: false };
+    cfg.connectors = { lark: { enabled: false, bots: [] } };
     cfg.notify.larkUserId = "ou_owner";
     const decideCalls: any[] = [];
     const approvals = {
@@ -238,6 +242,106 @@ describe("飞书审批卡 decisionId 载荷与新旧回调路径", () => {
       await handleCardAction({ operator_id: "ou_owner", token: "", action_value: JSON.stringify({ t: "perm", taskId: "t-old", requestId: "req-old", allow: false }) }, { approvals });
       expect(decideCalls).toHaveLength(3);
     } finally {
+      cfg.notify.larkUserId = prevUser;
+      cfg.connectors = prevConnectors;
+      cfg.prerelease = prevPrerelease;
+    }
+  });
+});
+
+describe("交付放行 / 拍板卡片交互按钮与多机器人回调鉴权", () => {
+  test("buildSignoffCard 带 decisionId 时首行放回调按钮，预发布并上线带原生二次确认弹窗，第二行放工作台与 App 链接", () => {
+    cfg.notify.appLinks = true;
+    const c = buildSignoffCard(
+      "20261215-demo",
+      "可交付放行：支持带码分享",
+      "已完成验证",
+      ["预发布并上线", "仅放预发布", "提交并开 PR", "暂不发布"],
+      { decisionId: "20261215-demo:action:deliver:20261215-demo", requestedAt: "2026-12-15T11:50:00.000Z", actionId: "deliver:20261215-demo" },
+    );
+    const r = rows(c);
+    expect(r.length).toBe(2);
+    expect(r[0]!.map((b) => b.text)).toEqual(["预发布并上线", "仅放预发布", "提交并开 PR", "暂不发布"]);
+    expect(r[0]![0]!.value).toEqual({
+      t: "signoff",
+      decisionId: "20261215-demo:action:deliver:20261215-demo",
+      option: "预发布并上线",
+      requestedAt: "2026-12-15T11:50:00.000Z",
+    });
+    const rawFirstBtn = (c.elements[1] as any).actions[0];
+    const rawSecondBtn = (c.elements[1] as any).actions[1];
+    expect(rawFirstBtn.type).toBe("primary");
+    expect(rawFirstBtn.confirm?.title?.content).toBe("确认预发布并上线？");
+    expect(rawSecondBtn.confirm).toBeUndefined();
+    expect(r[1]!.map((b) => b.text)).toEqual(["打开工作台", "在 App 打开"]);
+
+    // 已退役 evolve: 拍板卡仍保持纯跳转链接，不出回调按钮
+    const evolveRows = rows(buildSignoffCard("t-evo", "上线演进", "已退役", ["上线", "不上线"], {
+      decisionId: "t-evo:action:evolve:t-evo",
+      actionId: "evolve:t-evo",
+    }));
+    expect(evolveRows.length).toBe(1);
+    expect(evolveRows[0]!.map((b) => b.text)).toEqual(["打开工作台", "在 App 打开"]);
+  });
+
+  test("handleCardAction signoff：正向校验对应机器人 ownerOpenId、防跨轮次重放、经 decide(via=lark) 放行并带 --profile 回写", async () => {
+    const prevConnectors = cfg.connectors;
+    const prevUser = cfg.notify.larkUserId;
+    const ran: string[][] = [];
+    useLarkRunForTest(async (cmd) => { ran.push(cmd); return { code: 0, stdout: "{}", stderr: "" }; });
+    cfg.notify.larkUserId = "ou_legacy_main";
+    cfg.connectors = {
+      lark: {
+        enabled: true,
+        bots: [
+          { id: "role-dev", profile: "研发Bot", target: { kind: "role", roleId: "owner-internal" }, ownerOpenId: "ou_dev_app_owner", enabled: true },
+        ],
+      },
+    };
+    const decideCalls: any[] = [];
+    let currentDecision: any = {
+      id: "t1:action:deliver:t1",
+      state: "pending",
+      requestedAt: "2026-12-15T12:00:00.000Z",
+    };
+    const approvals = {
+      get: (id: string) => (id === currentDecision.id ? currentDecision : undefined),
+      decide: async (id: string, raw: any, via: any) => { decideCalls.push({ id, raw, via }); return {} as any; },
+    };
+    try {
+      // 1. 错人的 open_id（哪怕是另一个应用的本人 open_id）必须拒
+      await handleCardAction({
+        _botId: "role-dev", _profile: "研发Bot",
+        operator_id: "ou_legacy_main", token: "tok-1",
+        action_value: JSON.stringify({ t: "signoff", decisionId: "t1:action:deliver:t1", option: "仅放预发布", requestedAt: "2026-12-15T12:00:00.000Z" }),
+      }, { approvals });
+      expect(decideCalls).toHaveLength(0);
+      expect(ran).toHaveLength(0);
+
+      // 2. 上一轮的旧放行卡（requestedAt 不匹配）：拦截不调 decide，但回写提示
+      await handleCardAction({
+        _botId: "role-dev", _profile: "研发Bot",
+        operator_id: "ou_dev_app_owner", token: "tok-old",
+        action_value: JSON.stringify({ t: "signoff", decisionId: "t1:action:deliver:t1", option: "预发布并上线", requestedAt: "2026-12-15T10:00:00.000Z" }),
+      }, { approvals });
+      expect(decideCalls).toHaveLength(0);
+      expect(ran).toHaveLength(1);
+      expect(ran[0]).toContain("--profile");
+      expect(ran[0]).toContain("研发Bot");
+      expect(ran[0]!.join(" ")).toContain("上一轮的旧放行卡");
+
+      // 3. 匹配当前轮次与对应 bot 的 ownerOpenId：成功走 decide(via="lark") 并带 --profile 回写
+      await handleCardAction({
+        _botId: "role-dev", _profile: "研发Bot",
+        operator_id: "ou_dev_app_owner", token: "tok-ok",
+        action_value: JSON.stringify({ t: "signoff", decisionId: "t1:action:deliver:t1", option: "预发布并上线", requestedAt: "2026-12-15T12:00:00.000Z" }),
+      }, { approvals });
+      expect(decideCalls).toEqual([{ id: "t1:action:deliver:t1", raw: { choice: "answer", answer: "预发布并上线" }, via: "lark" }]);
+      expect(ran.at(-1)).toContain("研发Bot");
+      expect(ran.at(-1)!.join(" ")).toContain("✅ 已选择：预发布并上线");
+    } finally {
+      useLarkRunForTest(null);
+      cfg.connectors = prevConnectors;
       cfg.notify.larkUserId = prevUser;
     }
   });

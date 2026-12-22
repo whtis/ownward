@@ -10,7 +10,7 @@ import { signal } from "@preact/signals";
 import { BreakerNotice } from "./BreakerNotice.tsx";
 import { refreshSession } from "../state/session.ts";
 import type { BreakerIncident } from "../types.ts";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { mutationId } from "../api.ts";
 import { splitUserText } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
@@ -146,11 +146,15 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
     }
     commit(cur);
   };
-  // 换了一件事：把那件事的草稿放回来（非受控，直接写 DOM）；待发附件、别处发送失败退回来的图片也在这时领回；历史游标归位
-  useEffect(() => {
-    alive.current = true;
+  // 父级在布局阶段就能把键盘焦点交给正文。先恢复非受控文本，避免首字覆盖原草稿。
+  useLayoutEffect(() => {
     const el = ref.current; if (!el) return;
     el.value = getDraft(draftKey); grow();
+  }, [draftKey]);
+  // 换了一件事：领回待发和发送失败的附件，历史游标归位
+  useEffect(() => {
+    alive.current = true;
+    if (!ref.current) return;
     commit([...takePics(draftKey), ...takeStranded(draftKey)]);
     setMenu([]); hist.current = { i: -1, stash: "", mute: false };
     // 卸载时把还没发出去的附件留给这件事：切走再回来还在（发送成功会先把 picsRef 清空）
@@ -248,6 +252,8 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
 
   const onKey = (e: KeyboardEvent) => {
     if (e.isComposing || e.keyCode === 229) return;   // 输入法组字中：Enter 是上屏，不是发送
+    // 按住选角色的 Enter，焦点转入草稿后的按键连发不能把旧草稿发出去。
+    if (e.key === "Enter" && e.repeat && !e.shiftKey && draftKey.startsWith("new:")) { e.preventDefault(); return; }
     if (menu.length) {
       if (e.key === "ArrowDown") { e.preventDefault(); setMenuSel((menuSel + 1) % menu.length); return; }
       if (e.key === "ArrowUp") { e.preventDefault(); setMenuSel((menuSel - 1 + menu.length) % menu.length); return; }

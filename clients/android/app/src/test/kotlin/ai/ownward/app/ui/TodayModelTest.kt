@@ -27,12 +27,12 @@ class TodayModelTest {
         assertFalse(isTaskClass("evolve:20261104-ab"))
     }
 
-    @Test fun `只留 open snoozed、去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序`() {
+    @Test fun `只留 open、去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序`() {
         val list = listOf(
             A("a1"), A("perm:t:1", kind = "approve"), A("routine:standup:2026-11-10", kind = "decide"), A("a2", state = "resolved"), A("a3", state = "snoozed"),
             A("evolve:t", kind = "approve"), A("pipeline:t", kind = "review"), A("a4", state = "dismissed"), A("a5"),
         )
-        assertEquals(listOf("evolve:t", "a1", "a3", "a5"), todayActions(list).map { it.id })
+        assertEquals(listOf("evolve:t", "a1", "a5"), todayActions(list).map { it.id })
         assertTrue(isLegacyRoutine("routine:standup:2026-11-10"))
         assertFalse(isLegacyRoutine("lark:oc_1"))
     }
@@ -89,6 +89,11 @@ class TodayModelTest {
         assertEquals(2, todayPendingCount(actions, attention))
         assertEquals(3, todayPendingCount(actions, attention, pendingDrafts = 1))
         assertEquals(0, todayPendingCount(emptyList(), emptyList()))
+        assertEquals("早上好 · 3 件待办", todayHeadline(9, 3, false))
+        assertEquals("早上好 · 3 件待办", todayHeadline(9, 3, true))
+        assertEquals("晚上好 · 都处理完了", todayHeadline(20, 0, false))
+        assertEquals("晚上好 · 有来源没加载出来", todayHeadline(20, 0, true))
+        assertEquals(0, todayPendingCount(todayActions(actions, setOf("a1")), emptyList()))
         // 时区按 daemon 的：09:00Z 在上海是 17 点
         assertEquals(17, hourIn(java.time.Instant.parse("2026-11-04T09:00:00Z").toEpochMilli(), "Asia/Shanghai"))
         assertEquals(9, hourIn(java.time.Instant.parse("2026-11-04T09:00:00Z").toEpochMilli(), "UTC"))

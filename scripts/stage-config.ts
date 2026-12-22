@@ -54,8 +54,15 @@ export function stagingConfig(prod: Record<string, any>, opts: StagingOptions): 
   set("share.root", join(opts.devRoot, "data", "staging-share"));
   set("gitHygiene.enabled", false);
   set("memory.dailyExtract.enabled", false);
+  set("memory.autoStatus.enabled", false);
   for (const [id, v] of Object.entries(plain(c.connectors) ? c.connectors : {})) {
     if (plain(v) && "enabled" in v) set(`connectors.${id}.enabled`, false);
+  }
+  if (plain(c.connectors?.lark)) {
+    if ("inboxSync" in c.connectors.lark) set("connectors.lark.inboxSync", false);
+    if (Array.isArray(c.connectors.lark.bots) && c.connectors.lark.bots.some((b: any) => plain(b) && b.enabled === true)) {
+      set("connectors.lark.bots", c.connectors.lark.bots.map((b: any) => (plain(b) ? { ...b, enabled: false } : b)));
+    }
   }
   const allow = new Set(opts.allowPlugins ?? []);
   for (const [id, v] of Object.entries(plain(c.plugins) ? c.plugins : {})) {

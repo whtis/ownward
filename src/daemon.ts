@@ -1,7 +1,9 @@
 // ownward V4 daemon 入口：启动核心 HTTP 工作台、连接器、审批巡检与会话维护循环。
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
-import { openAction, sweepActions } from "./actions.ts";
+import { sweepActions } from "./actions.ts";
+import { configuredRunnerProviders, recordRunnerStartup, requireRunnerStartupGate, sweepRecoveredAlerts } from "./today/recovery.ts";
+export { requireRunnerStartupGate, type RunnerStartupGate } from "./today/recovery.ts";
 import { applyTaskOutcome, taskInterruptLabel } from "./task-outcome.ts";
 import { loadTasks, reapExited, updateTask } from "./dispatch.ts";
 import { harvestTask } from "./harvest.ts";
@@ -10,7 +12,7 @@ import { notify } from "./notify.ts";
 import { CrashGuard } from "./crash-guard.ts";
 import { broadcastInbox, startServer } from "./server.ts";
 import { runTriage } from "./triage.ts";
-import { DATA, cfg, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, updateState, workbenchUrl } from "./util.ts";
+import { DATA, cfg, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, workbenchUrl } from "./util.ts";
 import { roomRoute, taskRoute } from "./notify-target.ts";
 import { ensureCompatibleSchema } from "./storage/schema.ts";
 import { recoverClaims } from "./spool.ts";
@@ -106,42 +108,6 @@ function rotateLog() {
   rotateLogFile(join(DATA, "logs", "daemon.log"));
 }
 
-export interface RunnerStartupGate {
-  ok: boolean;
-  required: boolean;
-  errorCode?: "RUNNER_UNAVAILABLE";
-  detail?: string;
-}
-
-export async function requireRunnerStartupGate(
-  dataRoot = DATA,
-  options: { attempts?: number; delayMs?: number; expectedBuild?: string; requiredProviders?: readonly string[] } = {},
-): Promise<RunnerStartupGate> {
-  if (process.env.OWNWARD_TEST) return { ok: true, required: false };
-  const [{ RunnerClient }, { parseRunnerHealth }] = await Promise.all([import("./runner/client.ts"), import("./runner/health-contract.ts")]);
-  const attempts = options.attempts ?? 4, delayMs = options.delayMs ?? 250;
-  let detail = "Runner unavailable";
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    let client: InstanceType<typeof RunnerClient> | undefined;
-    try {
-      client = new RunnerClient(dataRoot, 1_000);
-      const reply = await client.request("ping", {});
-      const health = parseRunnerHealth({ ok: true, ...reply.body }, {
-        expectedBuild: options.expectedBuild ?? (process.env.OWNWARD_RUNNER_BUILD_IDENTITY || process.env.OWNWARD_BUILD_IDENTITY),
-        requiredProviders: options.requiredProviders ?? ["claude", "codex"],
-      });
-      if (health.draining) throw new Error("Runner draining");
-      return { ok: true, required: true };
-    } catch (error) {
-      detail = error instanceof Error ? error.message : String(error);
-    } finally {
-      client?.close();
-    }
-    if (attempt + 1 < attempts) await Bun.sleep(delayMs);
-  }
-  return { ok: false, required: true, errorCode: "RUNNER_UNAVAILABLE", detail };
-}
-
 async function main() {
   try {
     ensureCompatibleSchema(DATA);
@@ -160,35 +126,13 @@ async function main() {
     return;
   }
 
-  const requiredProviders = Object.entries(cfg.providers ?? {})
-    .filter(([, value]: any) => value?.enabled !== false)
-    .map(([id]) => id === "claude-code" ? "claude" : id)
-    .filter((id) => id === "claude" || id === "codex");
-  const runnerGate = await requireRunnerStartupGate(DATA, { requiredProviders });
+  const runnerGate = await requireRunnerStartupGate(DATA, { requiredProviders: configuredRunnerProviders() });
   void import("./kernel/sessions/service.ts")
     .then(({ KernelSessionService }) => new KernelSessionService(DATA, { roots: cfg.architecture?.allowedRoots ?? [] }).resumePending())
     .catch((error) => log(`session runner bridge recovery unavailable (fail-closed): ${error instanceof Error ? error.message : error}`));
 
   acquireLock();
-  updateState((state) => {
-    state.health = {
-      ...(state.health || {}),
-      runner: runnerGate.ok
-        ? { ok: true, at: new Date().toISOString() }
-        : { ok: false, degraded: true, errorCode: "RUNNER_UNAVAILABLE", at: new Date().toISOString(), detail: runnerGate.detail },
-    };
-  });
-  if (!runnerGate.ok) {
-    log(`Runner unavailable; daemon degraded startup: ${runnerGate.detail}`);
-    openAction({
-      id: "system:runner-unavailable",
-      kind: "decide",
-      source: "system",
-      title: "Runner 不可用，Session 写操作已暂停",
-      reason: "核心工作台和事件源继续运行；修复 ai.ownward.v4.runner 后重试 Session 操作。",
-      ref: {},
-    });
-  }
+  recordRunnerStartup(runnerGate);
 
   try {
     const result = recoverStartupLaunches(DATA, new Date().toISOString(), (entry) => log(`startup launch recovery audit: ${JSON.stringify(entry)}`));
@@ -298,6 +242,32 @@ async function main() {
           for (const t of finished) {
             try { await reapOne(t); } catch (e) { log(`reap [${t.id}] 收尾失败：${e instanceof Error ? e.message : e}`); }
           }
+          if (finished.length) {
+            try {
+              const { reconcileReportDrafts } = await import("./report-drafts.ts");
+              const rec = reconcileReportDrafts({ dataRoot: DATA });
+              if (rec.changed) {
+                const { broadcastInbox } = await import("./server.ts");
+                broadcastInbox("report-drafts");
+                const { invalidateWorkItemsCache, notifyWorkChanged } = await import("./work-items.ts");
+                invalidateWorkItemsCache();
+                notifyWorkChanged("report-drafts");
+              }
+              for (const f of rec.failed) {
+                if (!f.exitedZero) continue;
+                await notify(`⚠️ ${f.title} 写入未完成：${f.error}`, {
+                  source: "dispatch",
+                  level: "act",
+                  key: `report-draft-fail:${f.id}:${f.taskId}`,
+                  taskId: f.taskId,
+                  route: taskRoute(f.taskId),
+                  link: taskLink(f.taskId),
+                }).catch((e) => log(`report-draft fail notify [${f.taskId}]: ${e}`));
+              }
+            } catch (e) {
+              log(`reap report-drafts reconcile failed: ${e instanceof Error ? e.message : e}`);
+            }
+          }
         } while (reapKickDirty);
       } finally { reapKickRunning = false; }
     })();
@@ -316,6 +286,7 @@ async function main() {
             reportKickDirty = false;
             await import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`));
             await import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`));
+            await import("./lark-role-chat.ts").then((m) => m.sweepLarkRoleReplies()).catch((e) => log(`lark role replies: ${e}`));
             await import("./rooms/engine.ts").then((m) => m.sweepRoomTurns()).catch((e) => log(`room turns sweep: ${e}`));
           } while (reportKickDirty);
         } finally { reportKickRunning = false; }
@@ -336,6 +307,7 @@ async function main() {
     }).catch((e) => log(`room event hook: ${e}`));
     setInterval(() => {
       import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`));
+      import("./lark-role-chat.ts").then((m) => m.sweepLarkRoleReplies()).catch((e) => log(`lark role replies: ${e}`));
       import("./rooms/engine.ts").then((m) => m.sweepRoomTurns()).catch((e) => log(`room turns sweep: ${e}`));
     }, 10_000);
   }
@@ -352,6 +324,19 @@ async function main() {
     }).catch((e) => log(`delivery reconcile: ${e}`));
     void import("./rooms/engine.ts").then(() => sweepDelivery(true)).catch(() => sweepDelivery(true));
     setInterval(() => sweepDelivery(false), 4_000);
+  }
+  {
+    void import("./report-drafts.ts").then(async ({ reconcileReportDrafts }) => {
+      const rec = reconcileReportDrafts({ dataRoot: DATA });
+      if (rec.changed) {
+        log(`report-drafts reconcile [startup]: completed=${rec.completedTaskIds.length}, failed=${rec.failed.length}`);
+        const { broadcastInbox } = await import("./server.ts");
+        broadcastInbox("report-drafts");
+        const { invalidateWorkItemsCache, notifyWorkChanged } = await import("./work-items.ts");
+        invalidateWorkItemsCache();
+        notifyWorkChanged("report-drafts");
+      }
+    }).catch((e) => log(`report-drafts startup reconcile: ${e instanceof Error ? e.message : e}`));
   }
   if (cfg.assistant?.lark?.enabled === true) {
     void import("./assistant.ts").then(async (m) => {
@@ -433,6 +418,13 @@ async function main() {
 
   sweepActions();
   setInterval(sweepActions, 60_000);
+  if (!staging) {
+    const checkRecovery = () => void sweepRecoveredAlerts()
+      .then((changed) => { if (changed) broadcastInbox("actions"); })
+      .catch((error) => log(`today recovery: ${error}`));
+    checkRecovery();
+    setInterval(checkRecovery, 60_000);
+  }
   const hbMs = (cfg.heartbeat.intervalMin || 45) * 60_000;
   if (!staging) {
     setInterval(() => { import("./calendar.ts").then((m) => m.sweepMeetingReminders()).catch((e) => log(`meeting reminders: ${e}`)); }, 60_000);

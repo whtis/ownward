@@ -23,6 +23,9 @@ import { roleColor } from "./list-model.ts";
 import { JumpLatest, replyAnchor, useFollow } from "./follow.tsx";
 import { SelectionShare } from "../share/selection-entry.ts";
 import type { ScrollMemory } from "./scroll-memory.ts";
+import { focusFor } from "../palette/focus.ts";
+import { useLocate } from "../palette/locate.ts";
+import { useSearchWindow } from "./search-window.ts";
 import { useLayoutEffect, useRef } from "preact/hooks";
 
 const hhmm = (ts?: string) => formatTime(ts, "time");
@@ -61,12 +64,12 @@ function SessionAskBody({ card, fallbackText, msgs, askIndex, readOnly, onSubmit
   );
 }
 
-function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnlyAsk, onAskSubmit }: {
-  m: Msg; mi: number; localIdx: number; msgs: Msg[]; prevRole?: string; agent: string; color: string; fail: Fail;
+function MainMsg({ m, mi, selected, localIdx, msgs, prevRole, agent, color, fail, readOnlyAsk, onAskSubmit }: {
+  m: Msg; mi: number; selected?: boolean; localIdx: number; msgs: Msg[]; prevRole?: string; agent: string; color: string; fail: Fail;
   readOnlyAsk: boolean; onAskSubmit: (askId: string, text: string) => Promise<boolean>;
 }) {
   if (m.role === "user") return (
-    <div class="nx-msg" data-role="user">
+    <div class="nx-msg" data-role="user" data-mi={mi} data-search-hit={selected || undefined}>
       <Sq me name={t("我")} color="" />
       <div class="nx-cv-body nx-cv-mine">
         <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(m.ts)}</span></div>
@@ -100,7 +103,7 @@ function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnly
     if (m.name === "role-report") {
       const r = (m.report || {}) as { outcome?: string; title?: string; truncated?: boolean };
       const label = { done: "做完了", failed: "没办成", interrupted: "被停掉了", unknown: "结果未知", cancelled: "没有下发" }[r.outcome || ""] || "";
-      return <div class="nx-role-report" data-share-report="" data-outcome={r.outcome || ""}><div class="nx-rr-head"><b>{t("任务")}</b><span>{r.title || ""}</span>{label && <span class="nx-rr-st">{t(label)}</span>}</div><Md text={m.text || ""} />{r.truncated && <div class="nx-dim">{t("太长了，只显示开头，完整内容在任务里")}</div>}</div>;
+      return <div class="nx-role-report" data-share-report="" data-outcome={r.outcome || ""}><div class="nx-rr-head"><b>{t("任务")}</b><span>{r.title || ""}</span>{label && <span class="nx-rr-st">{t(label)}</span>}</div><Md outputFiles text={m.text || ""} />{r.truncated && <div class="nx-dim">{t("太长了，只显示开头，完整内容在任务里")}</div>}</div>;
     }
     if (m.name === "role-dirty" || m.name === "warning") return <div class="nx-alert" data-kind="warning">{m.text}</div>;
     if (m.name === "delivery-receipt") return <DeliveryReceiptCard receipt={m.receipt} fallbackText={m.text} ts={m.ts} />;
@@ -115,11 +118,11 @@ function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnly
     );
   }
   return (
-    <div class="nx-msg" data-role="assistant" data-mi={mi}>
+    <div class="nx-msg" data-role="assistant" data-mi={mi} data-search-hit={selected || undefined}>
       <Sq name={agent} color={color} />
       <div class="nx-cv-body">
         <div class="nx-cv-who"><b>{agent}</b><span class="mono">{hhmm(m.ts)}</span></div>
-        <Md text={m.text || ""} class="nx-doc" />
+        <Md outputFiles text={m.text || ""} class="nx-doc" />
         <MsgImages urls={m.images} />
       </div>
     </div>
@@ -225,6 +228,12 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
     }
     readAnchorRef.current = measureTopSeg(el);
   }, [resetKey, firstTurnKey, from, model.base, model.msgs.length, dev.partial?.length || 0, dev.turn]);
+  const focus = focusFor(sessionId);
+  const match = useSearchWindow(focus, model, firstTurnKey);
+  useLocate(ref, focus, !match.pending, (target) => {
+    follow.locate(target);
+    readAnchorRef.current = ref.current ? measureTopSeg(ref.current) : null;
+  });
   const loadEarlierWithAnchor = () => {
     const el = ref.current;
     if (el && firstTurnKey >= 0) {
@@ -265,6 +274,15 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
   return (
     <div class="nx-chat nx-main" ref={ref} onScroll={() => { onScroll(); readAnchorRef.current = ref.current ? measureTopSeg(ref.current) : null; }} data-follow=""><div class="nx-chat-col nx-main-col">
       {head}
+      {match.pending && <div class="nx-more" role="status">{t("正在载入命中消息…")}</div>}
+      {match.earlier && <>
+        <div class="nx-divider"><span>{t("搜索命中附近的对话")}</span></div>
+        {match.earlier.map(({ m, index }) => (
+          <MainMsg key={index} m={m} mi={index} selected={index === match.mi} localIdx={0} msgs={[]}
+            agent={agent} color={color} fail={{}} readOnlyAsk onAskSubmit={submitAsk} />
+        ))}
+        <div class="nx-divider"><span>{t("以下为当前会话窗口")}</span></div>
+      </>}
       {error && <div class="nx-stale">{t("会话详情暂时无法载入，正在重试；下面是上一次拿到的内容")}</div>}
       {(from > 0 || (dev.omitted || 0) > 0 || model.truncated) && (
         <div class="nx-more"><button type="button" class="nx-btn sm ghost" onClick={loadEarlierWithAnchor}>{from ? t("显示更早的 {0} 段", from) : t("载入更早的消息")}</button></div>
@@ -273,9 +291,12 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
       {segs.slice(from).map((s, j) => {
         const k = from + j, key = s.start + model.base;
         const fail = s.errors ? failOf(s) : {};
+        // 过程里的中间答复默认折起，搜索选中时在原轮次显出这一条。
+        const found = match.earlier || match.mi === undefined ? -1 : match.mi - model.base;
+        const main = s.process.includes(found) ? [...s.main, found].sort((a, b) => a - b) : s.main;
         const visibleMain = dockHandlingQuestion && k === segs.length - 1
-          ? s.main.filter((i, idx) => !(idx === s.main.length - 1 && model.msgs[i]?.role === "tool" && (model.msgs[i]?.name === "AskUserQuestion" || model.msgs[i]?.name === "ask_question")))
-          : s.main;
+          ? main.filter((i, idx) => !(idx === main.length - 1 && model.msgs[i]?.role === "tool" && (model.msgs[i]?.name === "AskUserQuestion" || model.msgs[i]?.name === "ask_question")))
+          : main;
         const { beforeProc, afterProc } = splitMainForProc(visibleMain, model.msgs);
         return (
           <div class="nx-seg" key={key} data-turn={key}>
@@ -283,6 +304,7 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
               <MainMsg
                 key={i + model.base}
                 mi={i + model.base}
+                selected={i === found}
                 localIdx={i}
                 msgs={model.msgs}
                 prevRole={idx > 0 ? model.msgs[beforeProc[idx - 1]!]?.role : undefined}
@@ -299,6 +321,7 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
               <MainMsg
                 key={i + model.base}
                 mi={i + model.base}
+                selected={i === found}
                 localIdx={i}
                 msgs={model.msgs}
                 prevRole={undefined}
@@ -316,7 +339,6 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
       })}
     </div><JumpLatest f={follow} />
       <SelectionShare key={resetKey} scroll={ref} context={() => ({
-        title: String(item?.title || task?.task || "").split("\n")[0].slice(0, 120),
         project: item?.who?.project || task?.project || "",
         provider: [dev.backend || dev.providerId, dev.model].filter(Boolean).join(" · "),
         messages: model.msgs, omitted: model.base,

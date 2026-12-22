@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -18,6 +19,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -115,16 +118,18 @@ class OwnwardClient(
     }
 
     private suspend fun exec(rb: Request.Builder): String = withContext(Dispatchers.IO) {
-        http.newCall(rb.build()).execute().use { resp ->
-            val body = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) {
-                val errorCode = runCatching {
-                    AppJson.parseToJsonElement(body).jsonObject["errorCode"]?.jsonPrimitive?.content
-                }.getOrNull()
-                throw ApiException(resp.code, failMsg(resp.code, body), errorCode, body)
-            }
-            body
+        http.newCall(rb.build()).execute().use(::responseBody)
+    }
+
+    private fun responseBody(resp: Response): String {
+        val body = resp.body?.string() ?: ""
+        if (!resp.isSuccessful) {
+            val errorCode = runCatching {
+                AppJson.parseToJsonElement(body).jsonObject["errorCode"]?.jsonPrimitive?.content
+            }.getOrNull()
+            throw ApiException(resp.code, failMsg(resp.code, body), errorCode, body)
         }
+        return body
     }
 
     // 解码也挪出主线程：长会话的 /api/dev/messages 有好几 MB，在调用方（Poller 的主线程协程）上解会掉帧
@@ -194,8 +199,33 @@ class OwnwardClient(
             put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
             if (restore) put("restore", true)
         })
-    suspend fun searchSessions(query: String, limit: Int = 30): SearchResponse =
-        get("/api/search?q=" + query.urlEnc() + "&limit=$limit")
+
+    suspend fun searchSessions(
+        query: String,
+        limit: Int = 30,
+        history: Boolean = false,
+        scope: String? = null,
+    ): SearchResponse = suspendCancellableCoroutine { continuation ->
+        val path = buildString {
+            append("/api/search?q=").append(query.urlEnc()).append("&limit=").append(limit)
+            if (history) append("&history=1")
+            if (history && query.isNotBlank() && !scope.isNullOrBlank()) append("&scope=").append(scope.urlEnc())
+        }
+        // 搜索随输入和范围切换频繁取消。不让过期请求继续占着连接，或将结果覆盖到新列表。
+        val request = http.newCall(req(path).build())
+        continuation.invokeOnCancellation { request.cancel() }
+        request.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWith(Result.failure(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = runCatching { AppJson.decodeFromString<SearchResponse>(response.use(::responseBody)) }
+                continuation.resumeWith(result)
+            }
+        })
+    }
+
     /** 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null） */
     suspend fun usage(): ProvidersUsage = get("/api/usage")
 
@@ -322,7 +352,8 @@ class OwnwardClient(
     suspend fun approvalRevoke(id: String): OkMsg = post("/api/approvals/revoke", buildJsonObject { put("id", id) })
 
     // ---- 主助手（src/assistant.ts；body 与 web Draft / AssistantView 同形） ----
-    suspend fun assistant(): AssistantState = get("/api/assistant")
+    suspend fun assistant(threadId: String? = null): AssistantState =
+        get(if (threadId.isNullOrEmpty()) "/api/assistant" else "/api/assistant?threadId=" + pathSeg(threadId))
 
     suspend fun assistantSend(
         text: String,
@@ -387,8 +418,16 @@ class OwnwardClient(
     suspend fun assistantChoose(askId: String, roleId: String): AssistantResult =
         post("/api/assistant/choose", ai.ownward.app.ui.assistantChooseBody(askId, roleId))
 
-    suspend fun assistantArchive(threadId: String, archived: Boolean = true): SessionArchiveResult =
-        post("/api/assistant/archive", buildJsonObject { put("threadId", threadId); put("archived", archived) })
+    suspend fun assistantArchive(threadId: String, archived: Boolean = true, undo: SessionArchiveResult? = null): SessionArchiveResult =
+        post("/api/assistant/archive", buildJsonObject {
+            put("threadId", threadId)
+            put("archived", archived)
+            // 撤销仅恢复这次联动归档的任务和协作室，空数组也要传；显式恢复仍按服务端默认全量处理。
+            if (!archived && undo != null) {
+                put("taskIds", buildJsonArray { undo.syncedTaskIds.forEach { add(JsonPrimitive(it)) } })
+                put("roomIds", buildJsonArray { undo.syncedRoomIds.forEach { add(JsonPrimitive(it)) } })
+            }
+        })
 
     suspend fun assistantControl(action: String, target: String, confirm: String? = null): OkMsg =
         post("/api/assistant/control", buildJsonObject {

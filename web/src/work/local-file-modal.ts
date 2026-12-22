@@ -4,16 +4,16 @@ export { localFileModal, type LocalFileTarget };
 
 export function openLocalFile(
   path: string,
-  opts: { label?: string; lineStart?: number; lineEnd?: number; modal?: boolean } = {},
+  opts: Omit<LocalFileTarget, "path"> & { modal?: boolean } = {},
 ) {
   const clean = String(path || "").trim();
   if (!clean) return;
   const inNativeDialog = typeof document !== "undefined" && Boolean(document.querySelector("dialog[open]"));
   if (opts.modal || inNativeDialog) {
-    localFileModal.value = { path: clean, label: opts.label, lineStart: opts.lineStart, lineEnd: opts.lineEnd };
+    localFileModal.value = { path: clean, label: opts.label, output: opts.output, lineStart: opts.lineStart, lineEnd: opts.lineEnd };
     return;
   }
-  openSideFile(clean, { label: opts.label, lineStart: opts.lineStart, lineEnd: opts.lineEnd });
+  openSideFile(clean, opts);
 }
 
 export function closeLocalFile() {

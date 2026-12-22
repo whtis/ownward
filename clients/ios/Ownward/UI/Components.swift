@@ -77,7 +77,7 @@ extension View {
                 guard !t.isEmpty else { return }
                 UIPasteboard.general.string = t
                 Haptics.selection()
-            } label: { Label("复制", systemImage: "doc.on.doc") }
+            } label: { Label(tr("复制", "Copy"), systemImage: "doc.on.doc") }
         }
     }
 }

@@ -12,12 +12,84 @@ function call(path = "", init: RequestInit = {}) {
   const url = new URL("http://localhost/api/library/files" + path);
   return routeLibraryFiles(new Request(url.href, init), url, data);
 }
-const upload = (offset: number, body: string, size = 6, name = "新 资料.zip") =>
-  call("/" + id + "?offset=" + offset, { method: "POST", body, headers: {
+const upload = (offset: number, body: string, size = 6, name = "新 资料.zip", dedupe = false) =>
+  call("/" + id + "?offset=" + offset + (dedupe ? "&dedupe=1" : ""), { method: "POST", body, headers: {
     "content-type": "application/octet-stream", "content-length": String(Buffer.byteLength(body)),
     "x-file-name": encodeURIComponent(name), "x-file-size": String(size),
   } });
 const list = async () => (await (await call()).json() as any).files;
+
+test("会话存入与已有手工上传逐字节去重，完整匹配才清理分块并返回已有文件", async () => {
+  const name = "项目报告 (2).pdf", prefix = "a".repeat(512 * 1024), size = prefix.length + 1;
+  const save = (offset: number, body: string) => upload(offset, body, size, name, true);
+  const original = await (await upload(0, prefix + "a", size, name)).json() as any;
+  id = crypto.randomUUID();
+  expect(await (await save(0, prefix)).json()).toEqual({ ok: true, offset: prefix.length });
+  expect(await list()).toEqual([original.file]);
+  expect(await (await save(prefix.length, "a")).json()).toEqual({ ...original, duplicate: true });
+  expect(existsSync(join(data, "library-files", id + ".part"))).toBe(false);
+  expect(existsSync(join(data, "library-files", id))).toBe(false);
+  expect((await save(prefix.length, "a")).status).toBe(409);
+  expect(await (await save(0, prefix + "a")).json()).toEqual({ ...original, duplicate: true });
+  expect(await list()).toEqual([original.file]);
+
+  // 同名同大小但末字节不同须另存；相同内容改名或普通上传也保留。
+  const changed = await (await save(0, prefix + "b")).json();
+  expect(changed).toMatchObject({ ok: true, file: { id, name, size } });
+  expect(await (await save(prefix.length, "b")).json()).toEqual(changed);
+  expect((await save(prefix.length, "a")).status).toBe(409);
+  id = crypto.randomUUID();
+  expect((await upload(0, prefix + "a", size, "报告.pdf", true)).status).toBe(200);
+  id = crypto.randomUUID();
+  expect((await upload(0, prefix + "a", size, name)).status).toBe(200);
+  expect(await list()).toHaveLength(4);
+  expect(await (await call("/" + original.file.id + "/download")).text()).toBe(prefix + "a");
+});
+
+test("并发会话存入同名文件（含 NFC 与 NFD）只能提交一份；空文件也能去重", async () => {
+  for (const body of ["123456", ""]) {
+    const saved = await Promise.all(Array.from({ length: 4 }, (_, i) => {
+      id = crypto.randomUUID();
+      const name = "并发 Café.txt".normalize(i % 2 ? "NFC" : "NFD");
+      return upload(0, body, body.length, name, true).then(r => r.json() as Promise<any>);
+    }));
+    expect(saved.every(r => r.ok && r.file.id === saved[0].file.id)).toBe(true);
+    expect(saved.filter(r => r.duplicate === true)).toHaveLength(3);
+  }
+  expect(await list()).toHaveLength(2);
+});
+
+test("去重时同 ID 的并发重试和普通写入不能覆盖已保存文件", async () => {
+  const original = id;
+  await upload(0, "abcdef");
+  id = crypto.randomUUID();
+  const save = () => upload(0, "abcdef", 6, "新 资料.zip", true);
+  const results = await Promise.all([save(), save(), upload(0, "abcdef")]);
+  expect(await results[0].json()).toMatchObject({ duplicate: true, file: { id: original } });
+  expect(results.slice(1).map(r => r.status)).toEqual([409, 409]);
+  expect(await list()).toMatchObject([{ id: original }]);
+  expect((await save()).status).toBe(200);
+});
+
+test("非本人、损坏或符号链接的记录不能成为去重候选", async () => {
+  const root = join(data, "library-files");
+  for (const kind of ["foreign", "short", "link", "broken"]) {
+    id = crypto.randomUUID();
+    await upload(0, "abcdef");
+    const meta = join(root, id, "meta.json"), file = join(root, id, "content");
+    if (kind === "foreign") writeFileSync(meta, JSON.stringify({ ...JSON.parse(readFileSync(meta, "utf8")), owner: crypto.randomUUID() }));
+    if (kind === "short") writeFileSync(file, "abc");
+    if (kind === "broken") writeFileSync(meta, "{");
+    if (kind === "link") {
+      unlinkSync(file);
+      writeFileSync(join(data, "elsewhere"), "abcdef");
+      symlinkSync(join(data, "elsewhere"), file);
+    }
+  }
+  id = crypto.randomUUID();
+  expect(await (await upload(0, "abcdef", 6, "新 资料.zip", true)).json()).toMatchObject({ ok: true, file: { id } });
+  expect(await list()).toMatchObject([{ id }]);
+});
 
 test("只发布完整原件；允许逐块重试、拒绝跳块或覆盖，支持后缀和区间下载", async () => {
   expect((await upload(2, "x")).status).toBe(409);

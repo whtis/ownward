@@ -321,13 +321,18 @@ async function projectOne(event: OwnwardEvent, deps: ProjectDeps) {
     await (await import("./lark-policy.ts")).projectDailyLarkFacts(p);
     return;
   }
+  // 角色专属机器人私聊：直接路由到该角色的 V4 会话，不走主助手与未读投影
+  if (p?.chat_type === "p2p") {
+    const { handleRoleLarkIntake } = await import("../lark-role-chat.ts");
+    if (await handleRoleLarkIntake(p)) return;
+  }
   // 外部插件飞书指令（如「排查 …」「纠正 …」）：你本人私聊优先交给已启用插件处理，不强制依赖 assistant.lark.enabled
   if (p?.chat_type === "p2p") {
     const { handlePluginLarkIntake } = await import("../plugins/loader.ts");
     if (await handlePluginLarkIntake(p)) return;
   }
-  // 主助手：你本人私聊机器人的话交给主助手分派，回话发回飞书（lark-assistant.ts）
-  if (cfg.assistant?.lark?.enabled === true && p?.chat_type === "p2p") {
+  // 主助手：你本人私聊主助手机器人的话交给主助手分派，回话发回飞书（lark-assistant.ts）
+  if (p?.chat_type === "p2p") {
     const { handleAssistantIntake } = await import("../lark-assistant.ts");
     if (await handleAssistantIntake(p)) return;
   }

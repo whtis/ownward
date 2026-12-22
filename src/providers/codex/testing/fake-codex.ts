@@ -9,6 +9,12 @@ if (args[optionEnd] === "resume") { separator = optionEnd + 1; if (args[separato
 else { separator = optionEnd; if (args.length !== optionEnd + 2) process.exit(96); fakePrompt = args[optionEnd + 1] || ""; }
 if (!fakePrompt) process.exit(97);
 const send = (v: unknown) => process.stdout.write(JSON.stringify(v) + "\n");
+// 0.178.0-alpha.5 的启动提示发生在读取额外输入前，正文已通过 argv 传入。
+const stdinHint = "Reading additional input from stdin. Close stdin to start the turn.";
+if (fakePrompt.startsWith("STDIN_HINT\n")) {
+  process.stderr.write(stdinHint + "\n");
+  if (await Bun.stdin.text() !== "") process.exit(98);
+}
 if (fakePrompt === "STDERR_ONLY") { process.stderr.write("auth expired: fake\n"); process.exit(9); }
 // 线上实录：终端里挂着的 `codex resume` 独占 thread writer lock，续聊 1.4 秒内失败。
 // 注意这段 stderr 里带 "thread/resume failed"——正是它把裸 `resume` 正则骗成 resume_not_found。
@@ -20,7 +26,7 @@ if (fakePrompt === "EOF") { send({ type: "thread.started", thread_id: native });
 if (fakePrompt === "SILENT_LONG") { await Bun.sleep(30_000); process.exit(0); }
 send({ type: "thread.started", thread_id: native }); send({ type: "turn.started" });
 if (fakePrompt === "STDERR_RACE_FAILED") {
-  process.stderr.write("Credentials have expired: race without sleep\n");
+  process.stderr.write(stdinHint + "\r\nCredentials have expired: race without sleep\n");
   send({ type: "turn.failed", error: { message: "race" } });
   process.exit(1);
 }
@@ -47,7 +53,7 @@ if (fakePrompt === "CONFIG_WARNING" || fakePrompt === "CONFIG_WARNING_DIE") {
 }
 // 2026-12-06 线上实录（20261206-ijqt）：Codex 工具调用中途被 rm -f 规则拒单，stderr 打印 Rust tracing 行，模型换办法完成整轮
 if (fakePrompt === "TOOL_REJECTED_STDERR_COMPLETED" || fakePrompt === "TOOL_REJECTED_STDERR_FAILED" || fakePrompt === "MISC_STDERR_COMPLETED") {
-  process.stderr.write("Reading additional input from stdin...\n");
+  process.stderr.write(stdinHint + "\r\n");
   if (fakePrompt === "MISC_STDERR_COMPLETED") {
     process.stderr.write("2026-12-06T15:35:32.327447Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`rm -f a` rejected: rm -f style commands are not permitted. Use a safer approach\\\")\" }\n");
     process.stderr.write("custom diagnostic warning from codex\n");

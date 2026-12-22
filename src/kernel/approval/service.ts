@@ -42,6 +42,8 @@ export interface ApprovalDeps {
   sessionOfTask?: (taskId: string) => string | null | Promise<string | null>;
   /** Codex 预审（precheck.ts）。默认只在 DATA 根上读 cfg.approval.precheck、起真 codex */
   precheck?: PrecheckDeps;
+  /** 工作台当前是否活跃（用于交付放行卡决策：人不在电脑前时立推飞书，在电脑前等 10 分钟提醒）。默认仅 DATA 根查 presence.ts */
+  isWorkbenchActive?: () => boolean;
 }
 export interface PhoneNotifier { send(d: Decision, opts: { reminder: boolean }): Promise<{ ok: boolean }> }
 export interface SignoffActionPort {
@@ -387,12 +389,24 @@ export class ApprovalService {
   private phone(): PhoneNotifier | null { return this.deps.phone ?? (this.dataRoot === DATA ? larkPhone : null); }
   /** 本进程里已经补发过（或正在补发）提醒的：每条最多一次，飞书关着 / 发失败也不每分钟重试刷屏 */
   private readonly reminded = new Set<string>();
+  private async checkWorkbenchActive(): Promise<boolean> {
+    if (this.deps.isWorkbenchActive) return this.deps.isWorkbenchActive();
+    if (this.dataRoot !== DATA) return true;
+    try {
+      const { isWorkbenchActive } = await import("../../presence.ts");
+      return isWorkbenchActive(this.now());
+    } catch { return false; }
+  }
   /** 发一张卡；飞书真的收下了才写 notified（visible → SSE）。回来时已经收敛 / 已经写过的不再写 */
   private async notifyPhone(d: Decision, reminder: boolean): Promise<boolean> {
     const phone = this.phone();
     if (!phone) return false;
-    // 拍板的来源（evolve / routine / 扩展）自己会通知；刚出现时不再发第二张，等 10 分钟还没人理才补发提醒
-    if (d.kind === "signoff" && !reminder) return false;
+    // 交付放行卡（deliver:*）：人不在工作台前时立即推送可点放行卡，在电脑前则留给 10 分钟提醒卡；
+    // 其他拍板（协作室 / 旧扩展等）仍等 10 分钟还没人理才补发提醒。
+    if (d.kind === "signoff" && !reminder) {
+      const isDelivery = String(d.actionId || "").startsWith("deliver:");
+      if (!isDelivery || await this.checkWorkbenchActive()) return false;
+    }
     let ok = false;
     try { ok = !!(await phone.send(d, { reminder })).ok; } catch (e) { log(`approval phone [${d.id}]: ${errName(e)}`); }
     if (!ok) return false;
@@ -631,11 +645,24 @@ function defaultOnPending(d: Decision): void {
     .catch(() => {});
 }
 
-/** 默认的手机通知：飞书互动卡。卡片正文带上策略为什么问你；reminder = 10 分钟补发的那张（深链指向那件事） */
+/** 默认的手机通知：飞书互动卡。卡片正文带上策略为什么问你；reminder = 10 分钟补发的那张（深链指向那件事）；
+ *  多机器人模式下优先使用该任务所属角色绑定的机器人，未绑定时回退到主助手机器人（TIS.ME / 默认）。 */
 const larkPhone: PhoneNotifier = {
   async send(d, { reminder }) {
-    const [m, target] = await Promise.all([import("../../lark-cards.ts"), resolveDecisionNotifyTarget(d, DATA)]);
-    const opts = { reminder, decisionId: d.id, ...(target.itemId !== d.taskId ? { itemId: target.itemId } : {}) };
+    const [m, target, { resolveBotForTask }] = await Promise.all([
+      import("../../lark-cards.ts"),
+      resolveDecisionNotifyTarget(d, DATA),
+      import("../../lark-bots.ts"),
+    ]);
+    const bot = resolveBotForTask(d.taskId);
+    const opts = {
+      reminder,
+      decisionId: d.id,
+      requestedAt: d.requestedAt,
+      ...(d.actionId ? { actionId: d.actionId } : {}),
+      ...(target.itemId !== d.taskId ? { itemId: target.itemId } : {}),
+      ...(bot ? { profile: bot.profile, ownerOpenId: bot.ownerOpenId } : {}),
+    };
     if (d.kind === "signoff") return m.sendSignoffCard(d.taskId, d.subject.brief, d.subject.question ?? "", (d.subject.options ?? []).map((o) => o.label), opts);
     if (d.kind === "question") return m.sendQuestionCard(d.taskId, d.requestId, d.subject.question || d.subject.brief, (d.subject.options ?? []).map((o) => o.label), opts);
     return m.sendPermCard(d.taskId, d.requestId, d.subject.brief, d.policy?.verdict === "ask" ? d.policy.why : undefined, opts);

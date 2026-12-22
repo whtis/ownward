@@ -1,6 +1,13 @@
-// 连接器：飞书 / GitHub 的开关与参数（控制面 connectors.*，改完事务化重启）+ 凭据状态。
+// 连接器：飞书 / GitHub 的开关与参数（控制面 connectors.*）+ 凭据状态 + 飞书多机器人绑定管理。
+import { useEffect, useState } from "preact/hooks";
+import { postResult } from "../api.ts";
 import { t } from "../i18n.ts";
+import { larkBots, refreshLarkBots, type LarkBotBinding } from "../lark/bots-store.ts";
+import { LazyLarkBotModal } from "../lark/LarkBotModalHost.tsx";
+import { fullRoles, loadFullRoles } from "../roles/data.ts";
+import { assistantName } from "../state/assistant-name.ts";
 import { daemonState } from "../state.ts";
+import { toast } from "../state/toast.ts";
 import { Blocks } from "./ControlFields.tsx";
 import { Dot, Loading } from "./bits.tsx";
 import { SOURCE_NAMES, sourceHealth } from "./run-model.ts";
@@ -19,6 +26,104 @@ function Credentials() {
   );
 }
 
+function LarkBotsBlock() {
+  const snap = larkBots.value;
+  const [modal, setModal] = useState<{ editing?: LarkBotBinding | null } | null>(null);
+  const [busyId, setBusyId] = useState("");
+
+  useEffect(() => {
+    void refreshLarkBots(true);
+    if (!fullRoles.value) void loadFullRoles();
+  }, []);
+
+  const targetText = (b: LarkBotBinding) => {
+    if (b.target.kind === "assistant") return t("主助手（{0}）", assistantName());
+    const roleId = b.target.roleId;
+    const role = (fullRoles.value || []).find((r) => r.id === roleId);
+    return t("角色 · {0}", role?.name || roleId);
+  };
+
+  const toggleBot = async (b: LarkBotBinding) => {
+    setBusyId(b.id);
+    try {
+      const r = await postResult<{ msg?: string }>("/api/lark/bots/toggle", { id: b.id, enabled: !b.enabled });
+      toast(r.ok ? (r.msg || t("已更新")) : (r.msg || t("操作失败")), r.ok ? "info" : "bad");
+      if (r.ok) await refreshLarkBots(true);
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const testBot = async (b: LarkBotBinding) => {
+    setBusyId(b.id);
+    try {
+      const r = await postResult<{ msg?: string }>("/api/lark/bots/test", { id: b.id });
+      toast(r.ok ? (r.msg || t("测试卡已发到飞书，请点击卡片上的按钮验证回调")) : (r.msg || t("发送测试卡失败")), r.ok ? "info" : "bad");
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const bots = snap?.bots ?? [];
+  return (
+    <div class="nx-lb-list" data-field="/connectors/lark/bots">
+      {!snap ? (
+        <Loading text="正在读取飞书机器人配置…" />
+      ) : (
+        <>
+          {snap.cliInstalled === false && (
+            <div class="nx-lb-note">{t("本机未检测到 lark-cli，请先安装后再绑定飞书机器人。")}</div>
+          )}
+          {bots.length === 0 ? (
+            <div class="nx-dim">{t("还没有绑定飞书机器人。绑定后可在飞书里直接私聊主助手或指定角色，并在卡片上直接点击审批与放行按钮。")}</div>
+          ) : (
+            bots.map((b) => (
+              <div class="nx-lb-card-row" key={b.id} data-bot-id={b.id}>
+                <div class="nx-lb-card-meta">
+                  <div class="nx-lb-card-top">
+                    <span class="nx-lb-dot" data-on={b.enabled && snap.enabled ? "true" : undefined} aria-hidden="true" />
+                    <strong>{b.label || b.profile}</strong>
+                    <span class="nx-tag">{targetText(b)}</span>
+                    <span class="nx-tag">{b.enabled ? t("已启用") : t("已停用")}</span>
+                  </div>
+                  <div class="nx-lb-card-sub mono">
+                    profile: {b.profile}{b.appId ? ` · ${b.appId}` : ""}{b.ownerOpenId ? ` · ${b.ownerOpenId.slice(0, 12)}…` : ""}
+                  </div>
+                </div>
+                <div class="nx-lb-card-acts">
+                  {!snap.staging && (
+                    <button type="button" class="nx-btn sm" disabled={busyId === b.id} onClick={() => void testBot(b)}>
+                      {t("发测试卡")}
+                    </button>
+                  )}
+                  <button type="button" class="nx-btn sm ghost" disabled={busyId === b.id} onClick={() => void toggleBot(b)}>
+                    {b.enabled ? t("停用") : t("启用")}
+                  </button>
+                  <button type="button" class="nx-btn sm ghost" onClick={() => setModal({ editing: b })}>
+                    {t("编辑")}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+          <div class="nx-lb-row">
+            <button type="button" class="nx-btn sm" data-act="add-lark-bot" onClick={() => setModal({ editing: null })}>
+              ＋ {t("绑定飞书机器人")}
+            </button>
+            <span class="nx-dim">{t("也可在每个角色入口或主对话页直接快捷绑定")}</span>
+          </div>
+        </>
+      )}
+      {modal && (
+        <LazyLarkBotModal
+          editing={modal.editing ?? null}
+          onClose={() => setModal(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 export function ConnectorsSection() {
-  return <Blocks sec="connectors" slots={{ creds: <Credentials /> }} />;
+  return <Blocks sec="connectors" slots={{ creds: <Credentials />, bots: <LarkBotsBlock /> }} />;
 }

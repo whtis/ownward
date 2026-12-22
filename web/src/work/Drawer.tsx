@@ -39,7 +39,7 @@ async function openShareFor(item: WorkItem, dev: DevMessages, task: WorkItemDeta
   const range = shareRange || currentRange(); shareRange = null;
   try {
     const m = await import("../share/ShareSheet.tsx");
-    m.openShare({ title: String(item.title || task?.task || "").split("\n")[0].slice(0, 120), project: item.who?.project || task?.project || "",
+    m.openShare({ project: item.who?.project || task?.project || "",
       provider: [dev.backend || dev.providerId, dev.model].filter(Boolean).join(" · "), messages: dev.messages || [], omitted: dev.omitted || 0, range });
   } catch (e) { toastImportError("分享没载进来：{0}", e); }
 }

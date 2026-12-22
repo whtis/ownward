@@ -28,7 +28,7 @@ function handleMdClick(e: MouseEvent) {
     e.stopPropagation();
     const { lineStart, lineEnd } = parseLocalLineAttr(fileBtn.dataset.localLine);
     const label = fileBtn.querySelector(".nx-lf-name")?.textContent?.trim() || undefined;
-    openLocalFile(path, { label, lineStart, lineEnd, modal: Boolean(fileBtn.closest("dialog[open]")) });
+    openLocalFile(path, { label, lineStart, lineEnd, output: fileBtn.dataset.filePurpose === "output", modal: Boolean(fileBtn.closest("dialog[open]")) });
     return;
   }
   const anchor = target?.closest?.<HTMLAnchorElement>("a[href]");
@@ -45,8 +45,9 @@ function handleMdClick(e: MouseEvent) {
 }
 
 /** markdown 块：mdHtml 先转义再组装，所以这里可以 innerHTML（全前端只有这一处这么做） */
-export function Md({ text, class: cls = "", dataClamp }: { text: string; class?: string; dataClamp?: boolean }) {
-  const html = useMemo(() => mdHtml(text), [text]);
+export function Md({ text, class: cls = "", dataClamp, outputFiles }: { text: string; class?: string; dataClamp?: boolean; outputFiles?: boolean }) {
+  // 仅助手交付正文可以标识交付文件。用户原话、外部消息和文件预览也复用这个组件。
+  const html = useMemo(() => mdHtml(text, outputFiles ? t("交付文件") : undefined), [text, outputFiles]);
   return (
     <div
       class={`nx-md ${cls}`.trim()}

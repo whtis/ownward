@@ -2,6 +2,7 @@
 // 详情只在换了一件事、或这张卡在 SSE 里变了（lastAt / 列 / 待批准数）时重拉——它要读会话尾部和流水线，别每帧都打。
 import { computed, effect, signal } from "@preact/signals";
 import { getJSON, type ApiError } from "../api.ts";
+import { focusFor } from "../palette/focus.ts";
 import { route } from "../router.ts";
 import type { WorkItem, WorkItemDetailResponse } from "../types.ts";
 import { recentAsItem } from "../work/list-model.ts";
@@ -12,7 +13,9 @@ import { recent, workItems } from "./work.ts";
 export const selectedItem = computed<WorkItem | null>(() => {
   const id = route.value.item;
   if (route.value.tab !== "work" || !id) return null;
-  const onBoard = workItems.value?.items.find((x) => x.id === id || x.links?.sessionId === id);
+  // 全文命中指向完整会话。角色主会话拆成了多张 #n 卡，不能随意选第一张裁掉目标消息。
+  const whole = !!focusFor(id);
+  const onBoard = workItems.value?.items.find((x) => x.id === id || (!whole && x.links?.sessionId === id));
   if (onBoard) return onBoard;
   const row = recent.value.find((x) => x.id === id);
   if (row) return recentAsItem(row);

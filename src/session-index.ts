@@ -249,8 +249,34 @@ export class SessionIndexStore {
     if (pruned > 0) this.messageDigests.clear();
     return pruned;
   }
+  /** ⌘K 按消息时间取前 N 条。先排除不能打开的任务，再截断，避免内部会话占满名额。 */
+  messageMatches(q: string, taskIds: string[], limit: number, hiddenNames: string[] = []) {
+    if (!taskIds.length || [...q].length < 2) return [];
+    const like = `%${q.replaceAll(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    return this.db.query<{ taskId: string; indexKey: string; ord: number; ts: string; role: string; text: string }, [string, string, string, number]>(`
+      select s.task_id as taskId, s.key as indexKey, m.ord, m.ts, m.role, m.text
+      from messages m join sessions s on s.key = m.key
+      where s.task_id in (select value from json_each(?)) and m.text like ? escape '\\'
+        and m.name not in (select value from json_each(?))
+      order by round(unixepoch(m.ts, 'subsec') * 1000) desc, s.task_id, m.ord desc, s.key
+      limit ?
+    `).all(JSON.stringify(taskIds), like, JSON.stringify(hiddenNames), limit);
+  }
+  /** 接力会把多份索引串成一个会话，回执也会占位。只用属于当前任务的索引原文核对投影。 */
+  locateMessage(taskId: string, key: string, ord: number, messages: readonly DevMsg[], lineage: readonly { sessionId: string }[] = []): number {
+    const row = this.db.query<{ owner: string; ts: string; role: string; text: string }, [string, number]>(`
+      select s.task_id as owner, m.ts, m.role, m.text from messages m join sessions s on s.key = m.key
+      where m.key = ? and m.ord = ?
+    `).get(key, ord);
+    if (!row || (row.owner !== taskId && !(key === `runner:${row.owner}` && lineage.some((s) => s.sessionId === row.owner)))) return -1;
+    const same = (m: DevMsg) => m.role === row.role && (!row.ts || row.ts === m.ts)
+      && (m.text || "").slice(0, MESSAGE_TEXT_LIMIT) === row.text;
+    if (messages[ord] && same(messages[ord])) return ord;
+    const i = messages.findIndex(same);
+    return i >= 0 && i === messages.findLastIndex(same) ? i : -1;
+  }
   /** 全文搜索：unicode61 词法索引 + 子串精准匹配兜底（去重保序，彻底告别 1.3GB trigram 膨胀）。 */
-  search(query: string, limit = 30): SearchHit[] {
+  search(query: string, limit = 30, visibleTaskIds?: readonly string[]): SearchHit[] {
     const q = query.trim(); if ([...q].length < 2) return [];
     const n = Math.max(1, Math.min(200, Math.floor(limit)));
     const cols = "m.key, m.ord, m.role, m.name, m.ts, m.text, s.kind, s.session_id, s.task_id, s.provider_id, s.last_at";
@@ -270,6 +296,26 @@ export class SessionIndexStore {
         if (out.length >= n) break;
       }
     };
+    const like = `%${q.replaceAll(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    if (visibleTaskIds) {
+      // 会话搜索先限定可打开的任务，每个会话只取最后一次命中。按消息截断会让单个高频词挤掉旧会话。
+      // messages_key(key, ord) 从末尾查到第一条即停，窗口函数只处理命中的会话 id，不复制大段正文。
+      const rows = this.db.query(`
+        with hits as (
+          select s.key, s.task_id, s.last_at, (
+            select id from messages where key = s.key and text like ? escape '\\' order by ord desc limit 1
+          ) as message_id
+          from sessions s where s.task_id in (select value from json_each(?))
+        ), ranked as (
+          select *, row_number() over (partition by task_id order by last_at desc, key) as rank
+          from hits where message_id is not null
+        )
+        select ${cols} from ranked r join sessions s on s.key = r.key join messages m on m.id = r.message_id
+        where r.rank = 1 order by s.last_at desc, m.ord desc limit ?
+      `).all(like, JSON.stringify(visibleTaskIds), n);
+      pushRows(rows);
+      return out;
+    }
     if (!hasCjk && [...q].length >= 3 && /[A-Za-z0-9]{2}/.test(q)) {
       try {
         const ftsRows = this.db.query(`select ${cols} from messages_fts join messages m on m.id = messages_fts.rowid join sessions s on s.key = m.key where messages_fts match ? order by s.last_at desc, m.ord desc limit ?`).all(`"${q.replaceAll('"', '""')}"`, n * 2);
@@ -277,7 +323,7 @@ export class SessionIndexStore {
       } catch { /* FTS 特殊字符退回 LIKE */ }
     }
     if (out.length < n) {
-      const likeRows = this.db.query(`select ${cols} from messages m join sessions s on s.key = m.key where m.text like ? escape '\\' order by s.last_at desc, m.ord desc limit ?`).all(`%${q.replaceAll(/[\\%_]/g, (c) => `\\${c}`)}%`, n * 2);
+      const likeRows = this.db.query(`select ${cols} from messages m join sessions s on s.key = m.key where m.text like ? escape '\\' order by s.last_at desc, m.ord desc limit ?`).all(like, n * 2);
       pushRows(likeRows as any[]);
     }
     out.sort((a, b) => b.lastAt - a.lastAt || b.ord - a.ord);

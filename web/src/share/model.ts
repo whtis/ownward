@@ -2,8 +2,10 @@
 // 口径同旧 web/tasks.js tkShareStart：只从主对话里看得见的挑（splitConversation 的 main），藏在过程里的旁白不给选；
 // 默认选最近一问一答——大多数时候想晒的就是这一段。
 import type { Msg } from "../conversation/fold.ts";
+import { splitUserText } from "../conversation/md.ts";
 import { splitConversation } from "../conversation/split.ts";
-import { htmlToMd } from "./text.ts";
+import { clipSmart } from "../work/headline-clip.ts";
+import { blocks, htmlToMd, inline, redact } from "./text.ts";
 import type { CardMsg } from "./render.ts";
 
 export type Pickable = { i: number; role: "user" | "assistant"; text: string; images: number };
@@ -27,6 +29,36 @@ export function defaultPicks(list: Pickable[]): number[] {
 /** 选中的 → 画图用的消息（按会话顺序） */
 export const toCard = (list: Pickable[], picked: number[]): CardMsg[] =>
   list.filter((x) => picked.includes(x.i)).map((x) => ({ role: x.role, text: x.text, images: x.images }));
+
+function titleFromLine(line: string): string {
+  // inline 只解析到链接的第一个右括号。地址里另有括号时跳过，避免把地址尾段当成正文。
+  if (/\]\([^\s)]*\(/.test(line)) return "";
+  // 去掉 Markdown 后，原来被粗体等标记隔开的密钥字段才能被识别。
+  const plain = redact(inline(line).map((run) => run.text).join(""));
+  for (const sentence of plain.split(/(?<=[。！？!?])|(?<=\.)\s+/)) {
+    // 问号后可能是链接参数，遇到地址就放弃该行余下的文字。
+    if (/\/\/|www\.|\/share\/|\.[a-z]{2,}\/|mailto:|#code=|••••••/i.test(sentence)) break;
+    const title = clipSmart(sentence.slice(0, 400), 32).text;
+    if (/[\p{L}\p{N}]/u.test(title) && !/^(好的?|收到|继续|ok)$/i.test(title)) return title;
+  }
+  return "";
+}
+
+/** 只读即将入图的片段。按图中顺序取第一句可用文字，不从会话里猜它对应哪一问。 */
+export function defaultShareTitle(messages: readonly CardMsg[]): string {
+  for (const { role, text } of messages) {
+    const body = role === "user" ? splitUserText(text).body : text;
+    // 截短后可能认不出完整密钥，先按整条消息脱敏。代码块、表格、分隔线都不作标题。
+    for (const block of blocks(redact(body))) {
+      if (!("text" in block)) continue;
+      for (const line of block.text.split("\n")) {
+        const title = titleFromLine(line);
+        if (title) return title;
+      }
+    }
+  }
+  return "";
+}
 
 /** 划选落在哪几条消息里，各取被选中的那段（旧 share-card.js fragments 的新前端版：消息是 .nx-msg[data-role]，正文是 .nx-msg-text / .nx-md）。
  *  整段落在一个代码块里时，克隆出的片段没有 <pre> 外壳，会被当成普通段落——补回代码块。没有可用的划选返回 null */

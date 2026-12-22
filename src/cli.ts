@@ -276,6 +276,11 @@ try {
       }
       const report = await gh.scanGitHygiene();
       if (asJson) { printJson(report); break; }
+      const sched = gh.gitHygieneScheduleInfo();
+      const nextLabel = sched.enabled && sched.nextRunAt
+        ? `${sched.label}（${sched.timeZone}）· 下次运行 ${fmt(new Date(sched.nextRunAt), "datetime")}`
+        : "已关闭";
+      console.log(`定时提醒：${nextLabel}`);
       console.log(`扫描完成：${report.scannedRepoCount} 个仓库、${report.scannedWorktreeCount} 个 worktree（跳过活跃 ${report.skippedActiveCount} 个）`);
       if (!report.repos.length && !report.worktrees.length) {
         console.log("✅ 全部清理干净");
@@ -1026,7 +1031,7 @@ try {
     case "shares": {
       const sub = !rawRest[0] || rawRest[0].startsWith("-") ? "list" : rawRest[0];
       const subRest = sub === "list" && (!rawRest[0] || rawRest[0].startsWith("-")) ? rawRest : rawRest.slice(1);
-      const { deleteShare, listAdminShares, publishShare, rollbackShare, shareVisibilityLabel, updateShare } = await import("./share.ts");
+      const { deleteShare, formatShareDateInTz, listAdminShares, publishShare, rollbackShare, shareVisibilityLabel, updateShare } = await import("./share.ts");
 
       if (sub === "list") {
         const parsed = parseCliArgs(subRest, { boolFlags: ["--all", "--json"] });
@@ -1038,7 +1043,7 @@ try {
         }
         if (!shares.length) { console.log("(暂无分享)"); break; }
         for (const s of shares) {
-          const exp = s.expired ? "已过期" : s.expiresAt ? s.expiresAt.slice(0, 10) : "永久";
+          const exp = s.expired ? "已过期" : s.expiresAt ? formatShareDateInTz(s.expiresAt) : "永久";
           const code = s.visibility === "passcode" && s.passcode ? `  code=${s.passcode}` : "";
           const hist = s.revisions.length ? `  快照:${s.revisions.length}` : "";
           console.log(`  [${shareVisibilityLabel(s.visibility)} v${s.revision}] ${s.token}  ${s.title}  (${exp}${hist})${code}\n         ${s.url}`);
@@ -1078,11 +1083,12 @@ try {
           printJson(r);
           break;
         }
-        const expLabel = r.entry.expiresAt ? `有效期至 ${r.entry.expiresAt.slice(0, 10)}` : "永久有效";
+        const expLabel = r.entry.expiresAt ? `有效期至 ${formatShareDateInTz(r.entry.expiresAt)}` : "永久有效";
         const codePart = r.passcode ? `  访问码: ${r.passcode}` : "";
         console.log(`✅ 已发布分享 [${r.visibilityLabel} v${r.revision}] (${expLabel})${codePart}`);
         console.log(`   token: ${r.entry.token}`);
         console.log(`   链接:  ${r.url}`);
+        if (r.plainUrl && r.plainUrl !== r.url) console.log(`   纯链:  ${r.plainUrl}`);
         break;
       }
 
@@ -1129,7 +1135,22 @@ try {
       if (sub === "reset-code" && subRest[0]) {
         const r = updateShare(subRest[0], { resetPasscode: true });
         if (r.ok === false) { console.error(`❌ ${r.msg}`); process.exit(1); }
-        console.log(`✅ 访问码已重置（旧访客 Cookie 立即失效）: ${r.share.passcode}`);
+        console.log(`✅ 访问码已重置（旧访客 Cookie 立即失效）: ${r.share.passcode}\n   直达链接: ${r.share.url}`);
+        break;
+      }
+
+      if (sub === "expire" && subRest[0] && subRest[1]) {
+        const rawSpec = subRest[1].trim();
+        const lower = rawSpec.toLowerCase();
+        const patch = lower === "permanent" || lower === "never" || rawSpec === "0"
+          ? { permanent: true }
+          : /^\d+$/.test(rawSpec)
+            ? { expiresDays: Number(rawSpec) }
+            : { expiresAt: rawSpec };
+        const r = updateShare(subRest[0], patch);
+        if (r.ok === false) { console.error(`❌ ${r.msg}`); process.exit(1); }
+        const expLabel = r.share.expiresAt ? `有效期至 ${formatShareDateInTz(r.share.expiresAt)}` : "永久有效";
+        console.log(`✅ 有效期已修改（${expLabel}）: ${r.share.url}`);
         break;
       }
 

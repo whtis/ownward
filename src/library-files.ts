@@ -1,12 +1,13 @@
 // 单人实例的永久资料库。实例 ID 与可轮换的登录令牌分离，客户端没有指定归属或磁盘路径的接口。
-// 同一 daemon 的分块提交在读完请求体后同步完成；完整目录原子改名之前，列表和读取均看不到它。
+// 同一 daemon 的分块写入在读完请求体后同步完成；完整目录原子改名之前，列表和读取均看不到它。
 import {
   closeSync, constants, createReadStream, fstatSync, ftruncateSync, lstatSync, mkdirSync,
-  openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
+  openSync, read, readFileSync, readdirSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
 } from "node:fs";
 import { fsyncSync } from "./fs-durable.ts";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { promisify } from "node:util";
 import { sniffImage } from "./image-input.ts";
 
 const BASE = "/api/library/files";
@@ -58,13 +59,15 @@ function mediaType(header: Buffer, name: string) {
   return "";
 }
 
-function entry(dir: string, id: string, owner: string, complete: boolean): Entry | null {
+function entry(dir: string, id: string, owner: string, complete: boolean, match?: Entry): Entry | null {
   const meta = join(dir, "meta.json");
   if (!stat(dir)?.isDirectory() || !regular(meta)) return null;
   let m;
   try { m = JSON.parse(readFileSync(meta, "utf8")); } catch { return null; }
   if (m?.owner !== owner || m.id !== id || !validName(m.name) || !Number.isSafeInteger(m.createdAt)
     || !Number.isSafeInteger(m.size) || m.size < 0 || m.size > MAX_SIZE) return null;
+  // macOS 选择器与会话路径可能给出同一文件名的不同 Unicode 规范形式，保留原记录的写法。
+  if (match && (m.size !== match.size || m.name.normalize() !== match.name.normalize())) return null;
   const data = join(dir, "content");
   const s = regular(data);
   if (!s || (complete && s.size !== m.size)) return null;
@@ -73,6 +76,52 @@ function entry(dir: string, id: string, owner: string, complete: boolean): Entry
   try { readSync(fd, header, 0, header.length, 0); } finally { closeSync(fd); }
   return { id, name: m.name, size: m.size, createdAt: m.createdAt, preview: mediaType(header, m.name) };
 }
+
+const readAsync = promisify(read);
+// 只比较同归属、完整、同名同大小的候选。即使 1 GiB 也只保留两个小缓冲，异步读取让出事件循环。
+async function equalContent(left: number, right: number, size: number) {
+  const a = Buffer.allocUnsafe(Math.min(size, 512 * 1024)), b = Buffer.allocUnsafe(a.length);
+  for (let pos = 0; pos < size; pos += a.length) {
+    const n = Math.min(a.length, size - pos);
+    for (const [fd, buf] of [[left, a], [right, b]] as const) {
+      for (let offset = 0; offset < n;) {
+        const { bytesRead } = await readAsync(fd, buf, offset, n - offset, pos + offset);
+        if (!bytesRead) throw new Error("short read");
+        offset += bytesRead;
+      }
+    }
+    if (!a.subarray(0, n).equals(b.subarray(0, n))) return false;
+  }
+  return true;
+}
+
+// 跨异步读重新确认同一普通文件，防止比较过程中原件被替换或改写。
+function unchanged(path: string, before: ReturnType<typeof fstatSync>) {
+  const now = regular(path);
+  return now && now.dev === before.dev && now.ino === before.ino && now.size === before.size
+    && now.ctimeMs === before.ctimeMs && now.mtimeMs === before.mtimeMs;
+}
+
+async function duplicateOf(root: string, owner: string, record: Entry, source: number) {
+  for (const id of readdirSync(root)) {
+    if (!UUID.test(id)) continue;
+    const dir = join(root, id);
+    if (!entry(dir, id, owner, true, record)) continue;
+    const path = join(dir, "content");
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const before = fstatSync(fd);
+      if (!await equalContent(source, fd, record.size)) continue;
+      const current = entry(dir, id, owner, true, record);
+      if (current && unchanged(path, before)) return current;
+    } finally { closeSync(fd); }
+  }
+  return null;
+}
+
+// 仅去重提交会在写完到改名之间让出事件循环。期间保护该分块目录，并串行化同名文件的最终提交。
+const checking = new Set<string>();
+const commits = new Map<string, Promise<void>>();
 
 async function upload(req: Request, url: URL, root: string, owner: string, id: string) {
   const sizeStr = req.headers.get("x-file-size") ?? "";
@@ -90,6 +139,28 @@ async function upload(req: Request, url: URL, root: string, owner: string, id: s
   if (bytes.length !== n) return fail(400, "分块传输不完整");
 
   const dest = join(root, id);
+  if (checking.has(dest)) return fail(409, "文件正在存入资料库，请稍后重试");
+  const final = offset + n === size, dedupe = final && url.searchParams.get("dedupe") === "1";
+  const key = join(root, name.normalize());
+  if (dedupe) checking.add(dest);
+  const gate = dedupe ? Promise.withResolvers<void>() : null;
+  try {
+    if (final) {
+      while (commits.has(key)) await commits.get(key);
+      if (gate) commits.set(key, gate.promise);
+    }
+    return await writeChunk(root, owner, id, name, size, offset, bytes, dedupe);
+  } finally {
+    if (gate) {
+      checking.delete(dest);
+      commits.delete(key);
+      gate.resolve();
+    }
+  }
+}
+
+async function writeChunk(root: string, owner: string, id: string, name: string, size: number, offset: number, bytes: Buffer, dedupe: boolean) {
+  const dest = join(root, id), n = bytes.length;
   const done = !!stat(dest);
   const dir = done ? dest : dest + ".part";
   const data = join(dir, "content");
@@ -109,6 +180,7 @@ async function upload(req: Request, url: URL, root: string, owner: string, id: s
   const conflict = () => fail(409, "分块与已有文件不一致，请重新选择文件");
   if (record.name !== name || record.size !== size) return conflict();
   const fd = openSync(data, (done ? constants.O_RDONLY : constants.O_RDWR) | (constants.O_NOFOLLOW ?? 0));
+  let duplicate: Entry | null = null;
   try {
     const current = fstatSync(fd).size;
     if (current < offset || current > size) return conflict();
@@ -125,7 +197,17 @@ async function upload(req: Request, url: URL, root: string, owner: string, id: s
     }
     if (offset + n < size) return json({ ok: true, offset: offset + n });
     if (!done) fsyncSync(fd);
+    if (!done && dedupe) {
+      const before = fstatSync(fd);
+      duplicate = await duplicateOf(root, owner, record, fd);
+      if (!entry(dir, id, owner, true, record) || !unchanged(data, before) || stat(dest)
+        || ownerId(root) !== owner) return conflict();
+    }
   } finally { closeSync(fd); }
+  if (duplicate) {
+    rmSync(dir, { recursive: true });
+    return json({ ok: true, offset: size, file: duplicate, duplicate: true });
+  }
   if (!done) renameSync(dir, dest);
   return json({ ok: true, offset: size, file: entry(dest, id, owner, true) });
 }
@@ -172,7 +254,7 @@ export async function routeLibraryFiles(req: Request, url: URL, dataRoot: string
       for (const id of readdirSync(root)) {
         const dir = join(root, id);
         if (id.endsWith(".part") && UUID.test(id.slice(0, -5)) && stat(dir)?.isDirectory()) {
-          if ((regular(join(dir, "content"))?.mtimeMs ?? Date.now()) < Date.now() - 86400000
+          if (!checking.has(dir.slice(0, -5)) && (regular(join(dir, "content"))?.mtimeMs ?? Date.now()) < Date.now() - 86400000
             && entry(dir, id.slice(0, -5), owner, false))
             rmSync(dir, { recursive: true, force: true });
         } else if (UUID.test(id)) {

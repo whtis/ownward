@@ -29,6 +29,13 @@ function optionsFor(f: Field, currentValue: string): SelectSpec | null {
       ],
     };
   }
+  if (f.pointer === "/gitHygiene/weekday") {
+    const freq = String(shownAt("/gitHygiene/frequency") || "weekly");
+    return {
+      options: SELECT_OPTIONS.weekday!.map(([value, label]) => ({ value, label })),
+      disabled: freq !== "weekly",
+    };
+  }
   const base = SELECT_OPTIONS[pointerParts(f.pointer).pop()!];
   return base ? { options: base.map(([value, label]) => ({ value, label })) } : null;
 }

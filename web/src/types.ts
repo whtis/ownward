@@ -24,6 +24,8 @@ export interface WorkItem {
   pending: number;
   decisionIds?: string[];
   nodes: WorkNode[];
+  shiftAlert?: boolean;
+  prState?: string;
   conclusion: string;
   lastAt: number;
   startedAt?: string;
@@ -57,7 +59,7 @@ export interface WorkItem {
     devTaskId?: string;
   };
 }
-export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string; pinned?: import("./work/task-types.ts").PinnedView[]; archivedCount?: number; deskActiveCount?: number }
+export interface WorkItemsPayload { instanceId?: string; revision?: number; items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string; pinned?: import("./work/task-types.ts").PinnedView[]; archivedCount?: number; deskActiveCount?: number }
 
 /** /api/dev/recent 的一行（「全部」模式补上没上看板的会话） */
 export interface DevRecentItem {
@@ -304,6 +306,7 @@ export type ActionKind = "reply" | "review" | "approve" | "follow_up" | "decide"
 export interface ActionView {
   id: string; kind: ActionKind; source: string; title: string; reason: string;
   state: "open" | "snoozed" | "processing" | "resolved" | "dismissed";
+  resolution?: string;
   createdAt: string; updatedAt: string; snoozedUntil?: string; expiresAt?: string;
   ref: { chat_id?: string; task_id?: string; url?: string; mail_id?: string; note?: string; investigated_at?: string; vet_id?: string; role_id?: string };
   options?: string[];
@@ -316,7 +319,11 @@ export interface MeetingView { id: string; title: string; start: string; end: st
 /** GET /api/system/verticals 的 navigation（src/verticals.ts ExternalVerticalNavigationItem） */
 export interface VerticalNavItem { verticalId: string; id: string; label: string; href: string; state: "ready" | "degraded" }
 /** GET /api/search 的一条命中 */
-export interface SearchHit { taskId: string; snippet?: string; project: string; title: string; archived?: boolean }
+export interface SearchHit {
+  taskId: string; snippet: string; project: string; title: string; archived: boolean; roleName: string;
+  field: "message" | "title" | "role" | "project" | "id" | "description";
+  at: number; messageId?: string; indexKey?: string; ord?: number; role?: string; ts?: string;
+}
 /** GET /api/shifts 的单次运行记录与 Shift 任务项（今日页与日历共用） */
 export interface TodayShiftRunView {
   runAt: string;

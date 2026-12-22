@@ -1,9 +1,9 @@
-# Ownward for Android 4.10.0
+# Ownward for Android 4.11.0
 
-Build 202612151.
+Build 202612221.
 
-- Library private Files & customizable tab order: adds chunked private file uploads, inline image/audio/video/text previews, and original file downloads alongside Notes and Shares, plus synced Library tab ordering across Web, iOS, and Android.
-- Multi-device switching & per-session engine picker: unifies multi-host profile management and single-select switching; adds engine and model selection when starting new conversations in Role workspaces; and enables direct follow-up replies on proactive reminder cards in Main chat.
-- Cross-platform workbench alignment: adds native Windows 10/11 desktop support with silent auto-updates alongside macOS, iOS, and Android, and distinguishes routine report warnings from execution failures.
+- Browse chats in one list and open a dedicated conversation for each task. Search within a scope and revisit archived conversations.
+- Work status stays in sync across devices after reconnects and daemon restarts.
+- Open passcode-protected shares directly with a code-bearing link and adjust expiration dates from the Library.
 
 Check for updates in Settings or install the signed APK from the release page.

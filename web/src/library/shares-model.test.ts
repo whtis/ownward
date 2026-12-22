@@ -3,16 +3,22 @@ import {
   calcCleanupBytes,
   computeShareCounts,
   defaultCleanupTokenIds,
+  defaultCustomExpiryDate,
   filterShares,
   findDuplicateShareGroups,
   formatShareBytes,
   formatShareCopyBundle,
+  formatShareExpiryDate,
+  shareDirectUrl,
+  shareMinDateInput,
+  sharePlainUrl,
   shareRevisionOf,
   shareSourceGroupKey,
   shareSourceLabel,
   shareSourceRoute,
   shareStorageBytes,
   shareValidityInfo,
+  validateCustomExpiryDate,
   type ShareAdminItem,
 } from "./shares-model.ts";
 
@@ -75,9 +81,29 @@ describe("shares-model", () => {
 
     const bundle = formatShareCopyBundle(mk({ title: "季度报告", url: "https://own.example.com/share/code/abc", passcode: "K7M9P2", expiresAt: null }));
     expect(bundle).toContain("季度报告");
-    expect(bundle).toContain("https://own.example.com/share/code/abc");
+    expect(bundle).toContain("https://own.example.com/share/code/abc#code=K7M9P2");
     expect(bundle).toContain("K7M9P2");
+    expect(bundle).toContain("点链自动填入");
     expect(bundle).toContain("永久有效");
+
+    expect(shareDirectUrl(mk({ url: "https://own.example.com/share/code/abc", passcode: "A#B+1" })))
+      .toBe("https://own.example.com/share/code/abc#code=A%23B%2B1");
+    expect(sharePlainUrl(mk({ url: "https://own.example.com/share/code/abc#code=K7M9P2" })))
+      .toBe("https://own.example.com/share/code/abc");
+    // 历史仅存哈希记录优雅降级为纯链
+    expect(shareDirectUrl({ url: "https://own.example.com/share/code/abc", visibility: "passcode", passcode: null }))
+      .toBe("https://own.example.com/share/code/abc");
+    expect(shareDirectUrl({ url: "https://own.example.com/share/link/abc", visibility: "link", passcode: "K7M9P2" }))
+      .toBe("https://own.example.com/share/link/abc");
+
+    // 有效期日期格式化与自定义日期校验
+    expect(formatShareExpiryDate("2026-12-20T15:59:59.999Z", "Asia/Shanghai")).toBe("2026-12-20");
+    expect(shareMinDateInput(Date.parse("2026-12-15T11:00:00Z"), "Asia/Shanghai")).toBe("2026-12-15");
+    expect(defaultCustomExpiryDate({ expiresAt: "2026-12-25T15:59:59.999Z", expired: false }, Date.parse("2026-12-15T11:00:00Z"), "Asia/Shanghai")).toBe("2026-12-25");
+    expect(defaultCustomExpiryDate({ expiresAt: null, expired: false }, Date.parse("2026-12-15T11:00:00Z"), "Asia/Shanghai")).toBe("2026-12-22");
+    expect(validateCustomExpiryDate("2026-12-15", Date.parse("2026-12-15T11:00:00Z"), "Asia/Shanghai")).toEqual({ ok: true, date: "2026-12-15" });
+    expect(validateCustomExpiryDate("2026-12-14", Date.parse("2026-12-15T11:00:00Z"), "Asia/Shanghai")).toEqual({ ok: false, reason: "past" });
+    expect(validateCustomExpiryDate("2026-02-30", Date.parse("2026-12-15T11:00:00Z"), "Asia/Shanghai")).toEqual({ ok: false, reason: "invalid" });
 
     expect(formatShareBytes(512)).toBe("512 B");
     expect(formatShareBytes(2048)).toBe("2.0 KB");

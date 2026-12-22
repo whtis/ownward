@@ -1,6 +1,4 @@
-// ⌘K 面板的纯逻辑（palette/model.test.ts 直接测）：候选项怎么来、怎么筛、怎么混排、查询词怎么高亮。
-// 移植 旧 web/app.js 的 palette：本地项（页面 / 设置分节 / 动作 / 一件事 / 扩展页）按子串过滤排前面，
-// 远端项（会话全文 /api/search、笔记 /api/vault/search）输入 ≥2 字才查，排后面，每个会话只留第一条命中。
+// ⌘K：本地命令与工作项即时过滤。全文逐消息展示，和按最近活动排列的事项分开。
 // 2026-11-09 加「设置项」：单个设置（输「评审」直达「跳过的段」），数据由 settings-index.ts 在面板打开后懒加载，
 // 设置项单独限 5 条、排在一件事后面（评审 M1：「派发」「模型」「启用」这类词能命中几十个设置项，曾把一件事全挤出前 20）；
 // 输入不到 2 个字不列；terms 是不显示、只参与匹配的字（选项名、分组名、英文译文），pointer 只在输入以 / 开头时参与匹配。
@@ -10,7 +8,7 @@ import { TODAY_CALENDAR, type Route } from "../route.ts";
 
 export type PalGroup = "page" | "setting" | "action" | "item" | "session" | "note" | "share";
 export type PalTarget = { route: Partial<Route> } | { action: string } | { href: string };
-export type PalItem = { key: string; group: PalGroup; label: string; hint: string; target: PalTarget; terms?: string; /** 设置项的 JSON Pointer：只在输入以 / 开头时参与匹配 */ ptr?: string };
+export type PalItem = { key: string; group: PalGroup; label: string; hint: string; target: PalTarget; hit?: SearchHit; work?: WorkItem; terms?: string; /** 设置项的 JSON Pointer：只在输入以 / 开头时参与匹配 */ ptr?: string };
 
 export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["notes", "资料库"], ["plugins", "插件"], ["settings", "设置"]];
 export const ACTIONS: [string, string][] = [["new", "新建"], ["dispatch", "指定目录派任务"], ["triage", "立即分流"], ["heartbeat", "立即心跳"], ["skin", "更换皮肤"], ["keys", "快捷键表"]];
@@ -40,7 +38,7 @@ export function localItems(p: { sections: readonly { id: string; label: string; 
     const isRoom = Boolean(w.room) || w.id.startsWith("room:");
     out.push({
       key: `item:${w.id}`,
-      group: "item",
+      group: "item", work: w,
       label: w.title || w.id,
       hint: [isRoom ? t("协作室") : "", w.who?.roleName || w.who?.project, w.reason].filter(Boolean).join(" · "),
       ...(isRoom ? { terms: `${t("协作室")} room` } : {}),
@@ -66,22 +64,42 @@ export function filterLocal(items: readonly PalItem[], q: string): PalItem[] {
   return [...items.filter((x) => x.group !== "setting" && hit(x)).slice(0, 20 - sets.length), ...sets];
 }
 
-/** 会话全文命中：每个任务只留第一条，免得一个会话刷满面板 */
-export function sessionItems(hits: readonly SearchHit[], t: Tr = id): PalItem[] {
-  const seen = new Set<string>(), out: PalItem[] = [];
-  for (const h of hits) {
-    if (!h?.taskId || seen.has(h.taskId)) continue;
-    seen.add(h.taskId);
-    const isRoom = h.taskId.startsWith("room:");
-    const hintParts = [
-      isRoom ? t("协作室") : "",
-      h.project && (!isRoom || h.project !== "协作室") ? h.project : "",
-      h.title || h.taskId,
-    ].filter(Boolean);
-    out.push({ key: `ses:${h.taskId}`, group: "session", label: String(h.snippet || h.title || h.taskId).replace(/\s+/g, " ").slice(0, 120), hint: hintParts.join(" · ") + (h.archived ? ` · ${t("已归档")}` : ""), target: { route: { tab: "work", item: h.taskId } } });
-  }
-  return out;
+export type Category = "all" | "messages" | "items" | "library" | "commands";
+export type Source = "all" | "assistant" | "task" | "room";
+export function sourceOf(id: string): Source {
+  return id.startsWith("as:") ? "assistant" : id.startsWith("room:") ? "room" : "task";
 }
+export const sourceLabels = { all: "全部来源", assistant: "主对话", task: "任务会话", room: "协作室" };
+export const fieldLabels = { message: "正文", title: "标题", role: "角色", project: "项目", id: "编号", description: "说明" };
+
+export function sessionItems(hits: readonly SearchHit[], t: Tr = id): PalItem[] {
+  return hits.map((h) => {
+    const body = h.field === "message";
+    const hint = [t(sourceLabels[sourceOf(h.taskId)]), h.archived ? t("已归档") : "", h.roleName, h.project, h.title || h.taskId];
+    return {
+      key: body ? `msg:${h.indexKey || h.taskId}:${h.messageId ?? h.ord}` : `item:${h.taskId}`,
+      group: body ? "session" : "item", hit: h,
+      label: h.snippet, hint: [...new Set(hint.filter(Boolean))].join(" · "),
+      target: { route: { tab: "work", item: h.taskId } },
+    };
+  });
+}
+
+function localMatch(w: WorkItem, q: string): SearchHit | null {
+  const fields: [SearchHit["field"], string | undefined][] = [
+    ["title", w.headline], ["title", w.title], ["role", w.who?.roleName], ["project", w.who?.project],
+    ["id", w.id], ["description", w.reason],
+  ];
+  for (const [field, text] of fields) {
+    if (!text) continue;
+    const pos = text.toLowerCase().indexOf(q);
+    if (pos < 0) continue;
+    return { field, snippet: (pos > 12 ? "…" : "") + text.slice(Math.max(0, pos - 12)), at: w.lastAt, taskId: w.id,
+      project: w.who?.project || "", title: w.headline || w.title, roleName: w.who?.roleName || "", archived: false };
+  }
+  return null;
+}
+
 export function noteItems(hits: readonly { path: string; name?: string; dir?: string }[], vaultRoot = ""): PalItem[] {
   return hits.filter((h) => typeof h?.path === "string").slice(0, 20).map((h) => {
     const label = h.name || h.path.split("/").pop() || h.path;
@@ -109,12 +127,32 @@ export function shareItems(
   }));
 }
 
-/** 混排：本地在前；远端结果只在它对应的就是当前查询时才拼上（打字快时旧查询的回包不能混进来）；总数封顶 40 */
-export function mixResults(local: readonly PalItem[], remote: { q: string; items: readonly PalItem[] }, q: string): PalItem[] {
-  const s = q.trim().toLowerCase();
-  const tail = s.length >= 2 && remote.q === s ? remote.items : [];
-  const keys = new Set(local.map((x) => x.key));
-  return [...local, ...tail.filter((x) => !keys.has(x.key))].slice(0, 40);
+/** 各组独立限额，先筛选再截断。全部视图优先消息，事项页仍能直接搜到同名标题。 */
+export function results(local: PalItem[], remote: PalItem[], q: string, category: Category, source: Source, days: number, now: number, t: Tr = id) {
+  const needle = q.trim().toLowerCase();
+  const all = category === "all", limited = source !== "all" || days > 0;
+  if (!needle && all && !limited) return filterLocal(local, "");
+  const matches = (h: SearchHit) => (source === "all" || sourceOf(h.taskId) === source)
+    && (!days || h.at >= now - days * 86400000);
+  const messages: PalItem[] = [], items = new Map<string, PalItem>();
+  const library = remote.filter((x) => x.group === "note" || x.group === "share");
+  for (const x of remote) {
+    if (!x.hit || !matches(x.hit)) continue;
+    if (x.group === "session") messages.push(x);
+    else items.set(x.key, x);
+  }
+  const work = local.flatMap((x) => {
+    const h = x.work && localMatch(x.work, needle);
+    return h && matches(h) ? [h] : [];
+  });
+  for (const x of sessionItems(work, t)) if (!items.has(x.key)) items.set(x.key, x);
+  const commands = filterLocal(local.filter((x) => !x.work), q);
+  const sorted = [...items.values()].sort((a, b) => b.hit!.at - a.hit!.at || a.key.localeCompare(b.key));
+  if (category === "messages") return messages;
+  if (category === "items") return sorted.slice(0, 60);
+  if (category === "library") return library;
+  if (category === "commands") return commands;
+  return [...messages.slice(0, 12), ...sorted.slice(0, 8), ...(limited ? [] : [...commands, ...library.slice(0, 8)])];
 }
 
 /** 查询词高亮：切成 [文本, 是否命中] 段，不分大小写，按原文大小写输出。不用 innerHTML，组件逐段画 <mark> */

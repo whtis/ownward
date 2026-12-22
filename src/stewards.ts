@@ -3,7 +3,7 @@
 // 归属只认确定性线索（任务绑的 roleId/项目、行动项 id 段、链接路径段），不让模型猜谁管哪件事。
 import { existsSync, readdirSync, statSync } from "fs";
 import { join } from "path";
-import { listActions, type Action } from "./actions.ts";
+import type { Action } from "./actions.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { projectDir } from "./paths.ts";
 import { activeVault, listRoles, type Role } from "./roles.ts";
@@ -103,7 +103,7 @@ const RANK: Record<StewardPresence, number> = { busy: 0, attention: 1, normal: 2
 export async function listStewards(deps: StewardDeps = {}): Promise<StewardInfo[]> {
   const roles = (deps.roles || listRoles)();
   const tasks = (deps.tasks || loadTasks)();
-  const actions = (deps.actions || (() => listActions(false)))();
+  const actions = deps.actions ? deps.actions() : (await import("./today/action-view.ts")).todayActionView(false);
   const git = deps.gitStatus || gitStatus;
   const logDays = deps.daysSinceLog || ((r: Role) => logAgeDays(r));
 

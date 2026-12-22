@@ -36,13 +36,14 @@
 //      （另一份的记忆会凭空消失，是最难查的一类 bug）。
 import { writeFileAtomic } from "./fs-durable.ts";
 import { isStrictlyWithin } from "./path-within.ts";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { isAbsolute, join } from "path";
 import { ALL_SCOPES, projectsDir, roleDir, rolesDir, VAULT_ROOT, type Scope } from "./paths.ts";
 import { hasEntries, projectMemoryCore, projectMemoryDigest } from "./project-knowledge.ts";
 import { pickRelevant, queryTokens, splitEntries } from "./memory-select.ts";
 import { cfg, fmt, log } from "./util.ts";
 import { ROLE_ENGINES, roleEngineOf } from "./role-engine.ts";
+import { resolveSafeVaultPath } from "./vault-path-guard.ts";
 
 // ---- 白名单与配额（API 入参一律先过这里，不接受任意路径/任意长度） ----
 export const ROLE_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;      // 2–40 位，目录名直接用它
@@ -797,7 +798,7 @@ export function roleMemoryPack(id: string, selectedProjects?: string[], opts?: P
     const p = role.parentRoleId ? resolveRole(role.parentRoleId) : null;
     const parent = p && !isFail(p) ? `${p.role.name}（${p.role.id}）` : role.parentRoleId;
     // 角色后来换了主项目：本对话仍按绑定时那个走，但把差异说清楚，免得模型拿现在的事实纠正自己
-    const moved = isExpertNow && forced !== role.primaryProject ? `（本对话绑定时的主项目；角色现在的主项目是 ${role.primaryProject}）` : "（项目 README 是这个项目的唯一真相）";
+    const moved = isExpertNow && forced !== role.primaryProject ? `（本对话绑定时的主项目；角色现在的主项目是 ${role.primaryProject}）` : "（README.md 记定位/架构/已知陷阱，status.md 记自动现状，decisions.md 记项目决策）";
     head.push(`主项目：${forced}${moved}${parent ? ` · 上级：${parent}` : ""}`);
   } else if (isExpertNow) {
     // 旧对话遇上"角色后来变成了项目专家"：项目范围冻结在创建时的选择，不追加主项目
@@ -872,7 +873,7 @@ export function roleMemoryCore(id: string, query = ""): string {
   if (isFail(r)) throw new Error(r.msg);
   const role = r.role, dir = roleHome(role.id, role.scope), tokens = queryTokens(query);
   const head = [`### 角色：${role.name}（${role.id}） · ${roleKindLabel(role)}`];
-  if (role.type === "project" && role.primaryProject) head.push(`主项目：${role.primaryProject}（项目 README 是这个项目的唯一真相）`);
+  if (role.type === "project" && role.primaryProject) head.push(`主项目：${role.primaryProject}（README.md 记定位/架构/已知陷阱，status.md 记自动现状，decisions.md 记项目决策）`);
   if (role.description) head.push(role.description.length > 300 ? `${role.description.slice(0, 300)}…` : role.description);
   if (role.instructions) head.push("", "**职责边界**", role.instructions.length > 600 ? `${role.instructions.slice(0, 600)}…` : role.instructions);
   const parts = [head.join("\n")], index: string[] = [];
@@ -906,16 +907,26 @@ function cfgMemoryMode(): "core" | "full" {
   return cfg.roles?.memoryMode === "full" ? "full" : "core";
 }
 
-// ---- 候选记忆（人工晋升门） ----
+// ---- 候选记忆（人工晋升门，带完整物理路径校验，P0-07） ----
 function candidatesDir(role: Role): string {
   return join(roleHome(role.id, role.scope), "_candidates");
 }
 
+function safeRoleCandidatesDir(role: Role): string | null {
+  const dir = candidatesDir(role);
+  if (!insideRoles(dir, role.scope)) return null;
+  const safe = resolveSafeVaultPath(vault.root, dir, { rejectSymlink: true });
+  return safe.ok ? safe.physical : null;
+}
+
 function candidateFile(role: Role, cid: string): string | null {
   if (!CANDIDATE_ID_RE.test(cid)) return null;                      // 第一道：白名单
-  const f = join(candidatesDir(role), `${cid}.md`);
-  if (!insideRoles(f, role.scope)) return null;                     // 第二道：越界复核
-  return f;
+  const dir = safeRoleCandidatesDir(role);
+  if (!dir) return null;
+  const f = join(dir, `${cid}.md`);
+  const safe = resolveSafeVaultPath(vault.root, f, { rejectSymlink: true, mustBeMarkdown: true });
+  if (!safe.ok || (existsSync(safe.physical) && !lstatSync(safe.physical).isFile())) return null;
+  return safe.physical;
 }
 
 export function createRoleCandidate(
@@ -933,7 +944,8 @@ export function createRoleCandidate(
   const evidence = String(input?.evidence ?? "").trim().slice(0, MAX_EVIDENCE);
   const sourceChat = String(input?.sourceChatId ?? "").trim().slice(0, 64).replace(/[^\w.:-]/g, "") || "-";
 
-  const dir = candidatesDir(role);
+  const dir = safeRoleCandidatesDir(role);
+  if (!dir) return fail("invalid", "角色候选目录路径非法或包含符号链接");
   mkdirSync(dir, { recursive: true });
   if (readdirSync(dir).filter((f) => f.endsWith(".md")).length >= MAX_CANDIDATES) {
     return fail("conflict", `候选记忆已达上限 ${MAX_CANDIDATES} 条，先晋升或丢弃一些`);
@@ -970,6 +982,7 @@ export function createRoleCandidate(
 }
 
 function parseCandidate(cid: string, roleId: string, raw: string): RoleCandidate {
+  raw = raw.replace(/\r\n/g, "\n");
   const m = raw.match(/^---\n([\s\S]*?)\n---\n?/);
   const fm = new Map<string, string>();
   for (const line of (m?.[1] || "").split("\n")) {
@@ -993,14 +1006,17 @@ export function listRoleCandidates(id: string): Result<{ candidates: RoleCandida
   const r0 = resolveRole(id);
   if (isFail(r0)) return r0;
   const role = r0.role;
-  const dir = candidatesDir(role);
+  const dir = safeRoleCandidatesDir(role);
+  if (!dir) return fail("invalid", "角色候选目录路径非法或包含符号链接");
   if (!existsSync(dir)) return { ok: true, candidates: [] };
   const out: RoleCandidate[] = [];
   for (const f of readdirSync(dir)) {
     if (!f.endsWith(".md")) continue;
     const cid = f.slice(0, -3);
     if (!CANDIDATE_ID_RE.test(cid)) { log(`roles: 跳过异常候选文件 ${role.id}/${f}`); continue; }
-    try { out.push(parseCandidate(cid, role.id, readFileSync(join(dir, f), "utf8"))); }
+    const src = candidateFile(role, cid);
+    if (!src) { log(`roles: 跳过不安全的候选路径 ${role.id}/${f}`); continue; }
+    try { out.push(parseCandidate(cid, role.id, readFileSync(src, "utf8"))); }
     catch (e) { log(`roles: 候选读取失败 ${role.id}/${f}: ${e}`); }
   }
   return { ok: true, candidates: out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)) };
@@ -1021,7 +1037,7 @@ export function countRoleCandidates(id: string): number {
  *  这是三道人工审批门之一——不许被 LLM/自动流程调用。 */
 export function promoteRoleCandidate(
   id: string, candidateId: string, target: string,
-): Result<{ target: string; msg: string }> {
+): Result<{ target: string; msg: string; duplicate?: boolean }> {
   const r0 = resolveRole(id);
   if (isFail(r0)) return r0;
   const role = r0.role;
@@ -1032,38 +1048,45 @@ export function promoteRoleCandidate(
   if (!src) return fail("invalid", "候选 id 不合法");
   if (!existsSync(src)) return fail("not_found", "候选不存在（可能已被晋升或丢弃）");
 
-  const cand = parseCandidate(String(candidateId), role.id, readFileSync(src, "utf8"));
+  const raw = readFileSync(src, "utf8");
+  const cand = parseCandidate(String(candidateId), role.id, raw);
   const dest = join(roleHome(role.id, role.scope), `${target}.md`);
-  if (!insideRoles(dest, role.scope)) return fail("invalid", "目标路径越界");
+  const safe = resolveSafeVaultPath(vault.root, dest, { rejectSymlink: true, mustBeMarkdown: true });
+  if (!safe.ok || !insideRoles(dest, role.scope) || (existsSync(dest) && !lstatSync(dest).isFile()))
+    return fail("invalid", "目标路径越界或含不安全链接");
 
   const date = fmt(new Date(), "date");
+  const line = (s: string) => s.replace(/<!--\s*cand:[\s\S]*?-->/gi, "").replace(/[\r\n]+/g, " ").trim();
+  const bullet = `- ${line(cand.text)}`;
+  if (!line(cand.text)) return fail("invalid", "候选内容为空");
+  const marker = `<!-- cand:${candidateId} -->`;
   const entry = [
-    `- ${cand.text.replace(/\n+/g, " ").trim()}`,
-    `  - 来源：对话 ${cand.sourceChat} · 晋升于 ${date}`,
-    ...(cand.evidence ? [`  - 证据：「${cand.evidence.replace(/\n+/g, " ").trim()}」`] : []),
+    `${bullet} ${marker}`,
+    `  - 来源：对话 ${line(cand.sourceChat)} · 晋升于 ${date}`,
+    ...(cand.evidence ? [`  - 证据：「${line(cand.evidence)}」`] : []),
     "",
   ].join("\n");
-  // 正常情况种子文件一直在；这里的兜底是给"人手删了文件又来晋升"留的
   const title = { principles: "原则", decisions: "决策", backlog: "待办" }[target as PromoteTarget];
   const body = existsSync(dest) ? readFileSync(dest, "utf8").replace(/\s*$/, "\n") : `# ${title}\n`;
-  // 临时文件 + rename（同 writeManifest）：整份重写崩在半路会把角色记忆截断成半份
-  const tmp = `${dest}.tmp`;
+  // 写入与删除候选分两步。重试只清理已经写入的同一条，手工改过则保留双方。
+  const prior = body.split(/\r?\n/).find((s) => s.startsWith("- ") && s.endsWith(` ${marker}`));
+  if (prior && prior !== `${bullet} ${marker}`) return fail("conflict", "同一条候选已写入但内容有变化，请核对后处理");
   try {
-    writeFileSync(tmp, `${body}\n${entry}`);
-    renameSync(tmp, dest);
+    if (!prior) writeFileAtomic(safe.physical, `${body}\n${entry}`, { mode: 0o600 });
   } catch (e) {
-    try { rmSync(tmp, { force: true }); } catch { /* 清不掉就留着，正式文件没被动过 */ }
     log(`roles: 晋升写入失败 ${role.id}/${target}.md: ${e}`);
-    return fail("conflict", `写 ${target}.md 失败（候选还在，可重试）：${String(e).slice(0, 120)}`);
+    return fail("conflict", `写 ${target}.md 失败（候选还在，可重试）`);
   }
-  // 删候选失败不当成功报：不然下次晋升会把同一条再追加一遍
-  try { rmSync(src); } catch (e) {
+  try {
+    if (readFileSync(src, "utf8") !== raw) return fail("conflict", `已写入 ${target}.md，候选已变化，请刷新核对`);
+    rmSync(src);
+  } catch (e) {
     log(`roles: 候选删除失败 ${role.id}/${candidateId}: ${e}`);
-    return { ok: true, target, msg: `已晋升到 ${target}.md，但候选文件没删掉（${String(e).slice(0, 80)}）——请手动丢弃，否则会重复晋升` };
+    return fail("conflict", `已写入 ${target}.md，清理候选失败，请重试`);
   }
   log(`roles: promoted ${scopeTag(role.scope)}${role.id}/${candidateId} → ${target}.md`);
   // 只回目标名，不回绝对路径：客户端拿不到 vault 的磁盘布局（要打开文件走 /api/vault/file）
-  return { ok: true, target, msg: `已晋升到 ${target}.md` };
+  return { ok: true, target, msg: `已晋升到 ${target}.md`, ...(prior ? { duplicate: true } : {}) };
 }
 
 /** 丢弃候选：也是人工动作，删完就没了（正式记忆没被碰过） */

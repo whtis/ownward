@@ -295,26 +295,17 @@ export async function routeWork(req: Request, url: URL): Promise<Response | null
 
   if (p === "/api/search") {
     const q = (url.searchParams.get("q") || "").trim(), limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 30));
-    if (!q) return json({ ok: true, q, hits: [] });
-    const { sessionIndex, sweepSessionIndex } = await import("../session-index.ts");
-    const { isRoomsLabEnabled } = await import("../labs.ts");
-    const { foldedRoomTaskIds, listRooms, readTimeline } = await import("../rooms/store.ts");
-    const { isArchived } = await import("../archived-sessions.ts");
-    const { assistantState, assistantName } = await import("../assistant.ts");
+    if (q && url.searchParams.get("palette") === "1") {
+      const { paletteSearch } = await import("./palette-search.ts");
+      return json(await paletteSearch(q, Math.floor(limit), url.searchParams.get("source")));
+    }
+    const history = url.searchParams.get("history") === "1";
+    if (!q && !history) return json({ ok: true, q, hits: [] });
+    // 先按范围过滤，再截取结果。空关键词的历史请求专用于主助手归档摘要。
+    const scope = history && q ? url.searchParams.get("scope") : null;
+    const archivedOnly = scope === "archived" || !q;
+    const { assistantState, assistantName, assistantSearchHistory } = await import("../assistant.ts");
     const { assistantGroupRawTitle, assistantGroups, isAssistantGroupAnchored } = await import("../work-items.ts");
-    await sweepSessionIndex({ maxAgeMs: 5_000, roots: cfg.architecture?.allowedRoots ?? [] });
-    const roomsOn = isRoomsLabEnabled();
-    const foldedTasks = foldedRoomTaskIds(DATA, roomsOn);
-    const allTasks = loadTasks();
-    const orgMainIds = new Set(allTasks.filter((t) => (t as any).kind === "org-main").map((t) => t.id));
-    const tasks = new Map(allTasks.map((t) => [t.id, t]));
-    const taskHits = sessionIndex().search(q, limit + foldedTasks.size + orgMainIds.size + 4)
-      .filter((h) => !foldedTasks.has(h.taskId) && !orgMainIds.has(h.taskId) && (tasks.get(h.taskId) as any)?.kind !== "org-main")
-      .map((h) => {
-        const t = tasks.get(h.taskId);
-        const lastAt = h.lastAt || (t?.endedAt ? Date.parse(t.endedAt) || 0 : 0) || (t?.startedAt ? Date.parse(t.startedAt) || 0 : 0);
-        return { ...h, project: t?.project ?? "", title: t?.title || String(t?.task || "").slice(0, 80), mode: t?.mode ?? "", archived: !t || isArchived(h.taskId, lastAt) };
-      });
     const qLower = q.toLowerCase();
     const clipSnippet = (text: string) => {
       const raw = text.replace(/\s+/g, " ").trim();
@@ -322,32 +313,86 @@ export async function routeWork(req: Request, url: URL): Promise<Response | null
       const start = idx >= 0 ? Math.max(0, idx - 24) : 0;
       return (start > 0 ? "…" : "") + raw.slice(start, start + 110) + (start + 110 < raw.length ? "…" : "");
     };
-    const st = assistantState();
+    const st = scope === "roles" ? null : history ? assistantSearchHistory() : assistantState();
     const asLabel = assistantName();
     const asHits: Array<{ taskId: string; sessionId: string; key: string; ord: number; role: string; name: string; ts: string; snippet: string; lastAt: number; project: string; title: string; mode: string; archived: boolean }> = [];
-    for (const g of assistantGroups(st as any)) {
+    for (const g of st ? assistantGroups(st).reverse() : []) {
       if (!isAssistantGroupAnchored(g)) continue;
+      const archIso = st.archivedThreads?.[g.key];
+      const archived = !!archIso && (!g.lastTs || g.lastTs <= archIso);
+      if (archivedOnly && !archived) continue;
       const title = assistantGroupRawTitle(g).replace(/\s+/g, " ").trim().slice(0, 80);
       const msgs = g.turns?.length
         ? g.turns.flatMap((turn) => (turn.user ? [turn.user, ...turn.items] : turn.items))
         : (g.user ? [g.user, ...g.items] : g.items);
-      const matchMsg = msgs.find((m) => String(m.text || "").toLowerCase().includes(qLower));
+      const matchMsg = q
+        ? msgs.find((m) => m.text.toLowerCase().includes(qLower))
+        : msgs.reduce((last, m) => m.ts >= last.ts ? m : last);
       const titleMatched = !matchMsg && title.toLowerCase().includes(qLower);
       if (!matchMsg && !titleMatched) continue;
       const fallbackMsg = matchMsg ?? msgs[0];
       const lastAt = Date.parse(g.lastTs || g.user?.ts || g.items[0]?.ts || "") || 0;
-      const archIso = st.archivedThreads?.[g.key];
-      const archived = !!archIso && (!g.lastTs || g.lastTs <= archIso);
       asHits.push({
         taskId: `as:${g.key}`, sessionId: "", key: `as:${g.key}`, ord: 0,
         role: fallbackMsg?.role || "user", name: "", ts: fallbackMsg?.ts || g.lastTs || "",
         snippet: clipSnippet(String(matchMsg ? matchMsg.text || "" : title)), lastAt, project: asLabel,
         title: title || `as:${g.key}`, mode: "assistant", archived,
       });
+      if (asHits.length >= limit) break;
+    }
+    // 移动端归档页只需摘要，不扫任务索引和协作室，也不用逐个请求旧话题正文。
+    if (!q || scope === "assistant") return json({ ok: true, q, hits: asHits });
+    const { sessionIndex, sweepSessionIndex } = await import("../session-index.ts");
+    const { isRoomsLabEnabled } = await import("../labs.ts");
+    const { foldedRoomTaskIds, listRooms, readTimeline } = await import("../rooms/store.ts");
+    const { isArchived } = await import("../archived-sessions.ts");
+    await sweepSessionIndex({ maxAgeMs: 5_000, roots: cfg.architecture?.allowedRoots ?? [] });
+    const roomsOn = isRoomsLabEnabled();
+    const foldedTasks = foldedRoomTaskIds(DATA, roomsOn);
+    const allTasks = loadTasks();
+    const orgMainIds = new Set(allTasks.filter((t) => (t as any).kind === "org-main").map((t) => t.id));
+    const tasks = new Map(allTasks.map((t) => [t.id, t]));
+    const latest = new Map<string, number>();
+    if (history) {
+      for (const [id, at] of sessionIndex().taskLastAts()) {
+        const task = tasks.get(id);
+        if (!task || foldedTasks.has(id) || orgMainIds.has(id)) continue;
+        const lastAt = at || Date.parse(task.endedAt || task.startedAt || "") || 0;
+        if (!archivedOnly || isArchived(id, lastAt)) latest.set(id, lastAt);
+      }
+    }
+    const visibleTaskIds = history ? [...latest.keys()] : undefined;
+    const taskHits = sessionIndex().search(q, history ? limit : limit + foldedTasks.size + orgMainIds.size + 4, visibleTaskIds)
+      .filter((h) => !foldedTasks.has(h.taskId) && !orgMainIds.has(h.taskId) && (!history || tasks.has(h.taskId)))
+      .map((h) => {
+        const t = tasks.get(h.taskId);
+        const lastAt = latest.get(h.taskId) || h.lastAt || (t?.endedAt ? Date.parse(t.endedAt) || 0 : 0) || (t?.startedAt ? Date.parse(t.startedAt) || 0 : 0);
+        return { ...h, project: t?.project ?? "", title: t?.title || String(t?.task || "").slice(0, 80), mode: t?.mode ?? "", archived: !t || isArchived(h.taskId, lastAt) };
+      });
+    // 手机按会话而非命中次数展示。旧任务不一定在最近列表里，补上仅标题、项目或角色名命中的会话。
+    const metadataHits: typeof asHits = [];
+    if (history) {
+      const matched = new Set(taskHits.map((h) => h.taskId));
+      const words = qLower.split(/\s+/);
+      for (const [taskId, lastAt] of latest) {
+        const task = tasks.get(taskId);
+        if (!task || matched.has(taskId)) continue;
+        const title = task.title || String(task.task || "").slice(0, 80);
+        const project = task.project || "";
+        const label = [task.roleName, project].filter(Boolean).join(" · ");
+        const text = [title, label, taskId].join(" ").toLowerCase();
+        if (!words.every((word) => text.includes(word))) continue;
+        const ts = task.endedAt || task.startedAt || "";
+        metadataHits.push({
+          taskId, sessionId: "", key: taskId, ord: 0, role: "", name: task.roleName || "", ts,
+          snippet: label || title, lastAt, project, title, mode: task.mode || "", archived: isArchived(taskId, lastAt),
+        });
+      }
     }
     const roomHits: typeof asHits = [];
     if (roomsOn) {
       for (const r of listRooms({ includeArchived: true, dataRoot: DATA })) {
+        if (archivedOnly && !r.archived) continue;
         const metaTexts = [r.title, r.goal, r.summary || "", r.project || "", r.id, ...r.participants.map((x) => x.roleName)];
         let matchedText = metaTexts.find((s) => s && s.toLowerCase().includes(qLower)) || "";
         let matchEv: import("../rooms/types.ts").RoomTimelineEvent | undefined;
@@ -367,7 +412,8 @@ export async function routeWork(req: Request, url: URL): Promise<Response | null
         });
       }
     }
-    const hits = [...taskHits, ...asHits, ...roomHits].sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0)).slice(0, limit);
+    const sorted = [...taskHits, ...metadataHits, ...asHits, ...roomHits].sort((a, b) => b.lastAt - a.lastAt);
+    const hits = sorted.slice(0, limit);
     return json({ ok: true, q, hits });
   }
   if (p === "/api/index/status") {
@@ -389,7 +435,7 @@ export async function routeWork(req: Request, url: URL): Promise<Response | null
     const snap = await W.workItemsSnapshot();
     if (!role) return json(snap);
     const items = W.filterByRole(snap.items, role);
-    return json({ items, columns: W.workColumns(items), generatedAt: snap.generatedAt });
+    return json({ items, columns: W.workColumns(items), generatedAt: snap.generatedAt, instanceId: snap.instanceId, revision: snap.revision });
   }
   if (p === "/api/work/items/seen" || p === "/api/work/items/unread") {
     if (req.method !== "POST") return json({ ok: false, msg: "方法不支持" }, 405);

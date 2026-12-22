@@ -9,6 +9,8 @@ import ai.ownward.app.data.DevMsg
 import ai.ownward.app.data.ImageEncoder
 import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.WorkItemsPayload
+import ai.ownward.app.data.WorkSnapshotOrder
 import ai.ownward.app.data.PendingPerm
 import ai.ownward.app.data.ProviderUsage
 import ai.ownward.app.data.ProvidersUsage
@@ -175,6 +177,7 @@ fun TaskDetailScreen(
     val snackbar = remember { SnackbarHostState() }
 
     val cardId = itemCardId(taskId, threadIndex)
+    val workOrder = remember(client, cardId) { WorkSnapshotOrder() }
 
     // 分段与扁平化主流：只在消息 / 状态变化时算一次，绝不在 LazyColumn item 里重算
     val running = state?.turn == "running"
@@ -326,20 +329,24 @@ fun TaskDetailScreen(
         if (state?.turn == "running" || state?.hasActiveDeliveryReceipt == true) 2500L else 8000L
     }
 
-    LaunchedEffect(taskId) {
+    LaunchedEffect(client, cardId) {
         while (true) {
             try {
+                var source: WorkSnapshotOrder.Stream? = null
                 client.events().collect { (ev, data) ->
+                    if (source == null) source = workOrder.beginStream()
                     if (ev == "decision" && decisionConcerns(data, taskId)) {
                         applyDecisionEvent(data)
                         refresh(force = true)
                     }
                     if (ev == "work") {
+                        val board = runCatching { ai.ownward.app.data.AppJson.decodeFromString<WorkItemsPayload>(data) }
+                            .getOrNull() ?: return@collect
+                        if (workOrder.receive(board, stream = source) != WorkSnapshotOrder.Result.APPLY) return@collect
                         if (state?.hasActiveDeliveryReceipt == true) {
                             refresh(force = true)
                         }
-                        val card = runCatching { ai.ownward.app.data.AppJson.decodeFromString<ai.ownward.app.data.WorkItemsPayload>(data) }
-                            .getOrNull()?.items?.firstOrNull { it.id == cardId }
+                        val card = board.items.firstOrNull { it.id == cardId }
                         val cur = detail?.card
                         if (card != null && (cur == null || card.lastAt != cur.lastAt || card.column != cur.column || card.pending != cur.pending || card.collaboration != cur.collaboration || card.seen != cur.seen || card.manualUnread != cur.manualUnread)) {
                             refreshDetail()

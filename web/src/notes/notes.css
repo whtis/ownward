@@ -550,7 +550,8 @@ html[data-wp] .nt-bar {
   color: var(--text-primary);
   font-size: 12.5px;
 }
-.nt-banner[data-kind="new"] {
+.nt-banner[data-kind="new"],
+.nt-banner[data-kind="readonly"] {
   background: var(--surface-2);
   border-bottom-color: var(--border-subtle);
 }
@@ -781,5 +782,9 @@ html[data-wp] .nt-text {
   }
   .nt-text {
     padding: 16px 14px 32px;
+  }
+  .nt-banner-actions .nx-btn.sm {
+    min-height: 44px;
+    padding: 0 12px;
   }
 }

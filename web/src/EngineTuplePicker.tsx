@@ -98,13 +98,17 @@ export function EngineTuplePicker({
       setPos(clampPopoverPos(anchor, w));
     };
     sync();
+    // 切换派发引擎后，异步返回的账号窗口可能让侧栏额度行增高，菜单须随之让位。
+    const observer = mode === "global" && typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    if (anchor) observer?.observe(anchor);
     window.addEventListener("resize", sync);
     window.addEventListener("scroll", sync, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
     };
-  }, [anchor, provider, model, c.source]);
+  }, [anchor, provider, model, c.source, mode]);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {

@@ -80,9 +80,9 @@
     "project"
   ],
   "projectTargets": [
-    "README",
     "decisions",
-    "operations"
+    "operations",
+    "pitfalls"
   ],
   "dispatchRole": true,
   "autoRole": true

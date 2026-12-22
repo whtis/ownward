@@ -35,6 +35,7 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   "/labs": ["labs", "experiments"],
   // 接到外面
   "/connectors": ["connectors", "main"],
+  "/connectors/lark/bots": ["connectors", "bots"],
   "/vault": ["vault", "main"],
   "/share": ["vault", "share"],
   "/memory": ["vault", "memory"],
@@ -85,9 +86,9 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
     defaults: { title: "派发默认值", desc: "派发表单的默认目录与权限、自动匹配项目 Owner、多久巡检一次任务", models: ["/dispatch/defaults/provider", "/dispatch/defaults/model", "/dispatch/defaults/effort"], names: ["引擎", "模型", "深度"] },
     worktrees: { title: "Worktree", desc: "编码任务的隔离目录；删目录不删分支" },
     watchdog: { title: "卡住巡检", desc: "会话多久没动静算卡住：先推一把，还卡再找你", adv: true },
-    compact: { title: "上下文压缩", desc: "会话上下文快满时自动压缩", adv: true },
+    compact: { title: "上下文压缩", desc: "按窗口比例与绝对上限取较低值自动压缩（Claude / Antigravity / CodeBuddy 轮间发 /compact，主会话上限 100k；Codex 启动时下发原生自动压缩阈值）", adv: true },
     autoApprove: { title: "自动放行", desc: "任务在自己工作区里的读改测、提交、开 PR 由策略自动放行；推 / 合进受保护分支仍要问你", adv: true },
-    gitHygiene: { title: "Git 清理提醒", desc: "每天定时扫描多项目仓库与 Worktree 的未提交改动、未推送提交与可清理分支", adv: true },
+    gitHygiene: { title: "Git 清理提醒", desc: "定期扫描多项目仓库与 Worktree 的未提交改动、未推送提交与可清理分支（默认每周五 17:00）", adv: true },
     more: { title: "Worktree 根目录与其它", adv: true },
   },
   labs: {
@@ -95,6 +96,7 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
   },
   connectors: {
     creds: { title: "凭据与状态", custom: true },
+    bots: { title: "飞书机器人绑定", desc: "为主助手与各角色绑定独立飞书机器人（支持 lark-cli profile 或直接填写 App ID / App Secret）", custom: true },
     main: { title: "连接器配置", desc: "开关与轮询参数；保存后实时生效" },
   },
   vault: {

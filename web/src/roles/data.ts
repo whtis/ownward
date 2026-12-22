@@ -9,13 +9,13 @@ import type { RoleDetailResponse, RoleFull, RoleProjectsResponse, RolesListRespo
 export const showArchived = signal(false);
 export const fullRoles = signal<RoleFull[] | null>(null);
 export const fullError = signal("");
-export const projectTargets = signal<string[]>(["README", "decisions", "operations"]);
+export const projectTargets = signal<string[]>(["decisions", "operations", "pitfalls"]);
 export const roleTargets = signal<string[]>(["principles", "decisions", "backlog"]);
 export const roleIcons = signal<string[]>([]);
 export const scopes = signal<{ on: boolean; list: string[] }>({ on: false, list: [""] });
 export const suggestions = signal<RoleSuggestion[]>([]);
 
-const KNOWN_PROJ = ["README", "decisions", "operations"], KNOWN_ROLE = ["principles", "decisions", "backlog"];
+const KNOWN_PROJ = ["decisions", "operations", "pitfalls", "README"], KNOWN_ROLE = ["principles", "decisions", "backlog"];
 
 let seq = 0;
 export async function loadFullRoles(): Promise<void> {
@@ -65,10 +65,15 @@ export async function loadRoleDetail(id: string): Promise<{ data: RoleDetailResp
 const enc = encodeURIComponent;
 async function after<T>(p: Promise<PostResult<T>>): Promise<PostResult<T>> {
   const r = await p;
-  if (r.ok) { void loadFullRoles(); void loadRoles(); }
+  if (r.ok || (r as { partial?: boolean }).partial) { void loadFullRoles(); void loadRoles(); }
   return r;
 }
-type Msg = { msg?: string };
+type Msg = {
+  msg?: string; partial?: boolean; accepted?: number; duplicates?: number; missing?: string[];
+  target?: string; dest?: string;
+  conflicted?: Array<{ id: string; text: string; existing: string; reason: string }>;
+  projectStatus?: import("./types.ts").ProjectStatusSummary;
+};
 export const api = {
   create: (body: Record<string, unknown>) => after(postResult<Msg & { role?: RoleFull }>("/api/roles", body)),
   update: (id: string, body: Record<string, unknown>) => after(postResult<Msg & { role?: RoleFull }>(`/api/roles/${enc(id)}/update`, body)),
@@ -83,4 +88,6 @@ export const api = {
   dismissProjBatch: (id: string, ids: string[]) => after(postResult<Msg>(`/api/roles/${enc(id)}/project-candidates/dismiss-batch`, { ids })),
   acceptProjBatch: (id: string, ids: string[]) => after(postResult<Msg>(`/api/roles/${enc(id)}/project-candidates/accept-batch`, { ids })),
   undoAuto: (id: string, autoId: string) => postResult<Msg>(`/api/roles/${enc(id)}/auto-decisions/${enc(autoId)}/undo`, {}),
+  refreshProjStatus: (id: string, force = false) => postResult<Msg>(`/api/roles/${enc(id)}/project-status/refresh`, force ? { force: true } : {}),
+  toggleProjStatus: (id: string, paused: boolean) => postResult<Msg>(`/api/roles/${enc(id)}/project-status/toggle`, { paused }),
 };

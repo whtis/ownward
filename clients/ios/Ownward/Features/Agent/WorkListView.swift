@@ -12,19 +12,47 @@ final class WorkListStore {
     var toast: ActionToast?
     var timezone: String?
 
+    private let order = WorkSnapshotOrder()
+    private var pinRequest = 0
+    private var optimisticBase: WorkItemsPayload?
+
     init(client: OwnwardClient) { self.client = client }
 
+    private func receive(_ next: WorkItemsPayload, request: WorkSnapshotOrder.Request? = nil, stream: WorkSnapshotOrder.Stream? = nil) {
+        switch order.receive(next, request: request, stream: stream) {
+        case .apply:
+            payload = next
+            if let p = next.pinned {
+                pinRequest += 1
+                pinned = p
+            }
+        case .unchanged:
+            // 写入失败后的整拉可能命中同版缓存。只撤销乐观修改，不采信同版返回的另一份正文。
+            if let optimisticBase { payload = optimisticBase }
+        case .confirmed:
+            error = nil
+            return
+        case .ignore: return
+        }
+        optimisticBase = nil
+        error = nil
+    }
+
     func refresh() async {
+        let request = order.beginRequest()
         do {
             let next = try await client.workItems()
-            payload = next
-            if let p = next.pinned { pinned = p }
-            error = nil
-        } catch { self.error = error.userMessage }
+            guard !Task.isCancelled else { return }
+            receive(next, request: request)
+        } catch {
+            if !Task.isCancelled, order.isCurrent(request) { self.error = error.userMessage }
+        }
     }
 
     func refreshPinned() async {
-        if let r = try? await client.pinnedSessions() { pinned = r.pinned }
+        pinRequest += 1
+        let request = pinRequest
+        if let r = try? await client.pinnedSessions(), !Task.isCancelled, request == pinRequest { pinned = r.pinned }
     }
 
     func loadTimezone() async {
@@ -35,13 +63,13 @@ final class WorkListStore {
     func stream() async {
         while !Task.isCancelled {
             do {
+                var source: WorkSnapshotOrder.Stream?
                 for try await ev in client.events() {
                     if Task.isCancelled { break }
+                    if source == nil { source = order.beginStream() }
                     guard ev.event == "work" else { continue }
                     if let next = try? JSONDecoder().decode(WorkItemsPayload.self, from: Data(ev.data.utf8)) {
-                        payload = next
-                        if let p = next.pinned { pinned = p }
-                        error = nil
+                        receive(next, stream: source)
                     } else { await refresh() }
                 }
             } catch {}
@@ -51,6 +79,7 @@ final class WorkListStore {
 
     private func applyOptimisticSeen(_ ids: Set<String>, seen: Bool) {
         guard var p = payload else { return }
+        if optimisticBase == nil { optimisticBase = p }
         p.items = p.items.map { it in
             guard ids.contains(it.id) else { return it }
             var next = it
@@ -178,6 +207,7 @@ final class WorkListStore {
         let targetId = mobileArchiveTargetId(it)
         guard !targetId.isEmpty else { return }
         if var p = payload {
+            if optimisticBase == nil { optimisticBase = p }
             p.items.removeAll { $0.id == it.id || $0.id == targetId || mobileArchiveTargetId($0) == targetId }
             p.archivedCount = (p.archivedCount ?? 0) + 1
             payload = p

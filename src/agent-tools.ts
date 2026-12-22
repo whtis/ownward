@@ -197,11 +197,12 @@ export function codexAgentToolArgs(url: string, opts: { toolTimeoutMs?: number }
 }
 
 /** Codex CLI 读取入口 */
-export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string>; noShell: boolean } | null {
+export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string>; noShell: boolean; kind?: string } | null {
   const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
   if (!parsed) return null;
   return {
     noShell: parsed.noShell,
+    ...(parsed.kind ? { kind: parsed.kind } : {}),
     args: codexAgentToolArgs(parsed.url, { toolTimeoutMs: parsed.timeout }),
     env: { [AGENT_TOKEN_ENV]: parsed.token },
   };

@@ -36,6 +36,11 @@
     "dailyExtract": {
       "enabled": true,
       "time": "00:05"
+    },
+    "autoStatus": {
+      "enabled": true,
+      "staleDays": 14,
+      "expireDays": 30
     }
   },
   "share": {
@@ -45,8 +50,9 @@
   },
   "gitHygiene": {
     "enabled": true,
-    "schedule": "23:00",
-    "weekdaysOnly": false,
+    "frequency": "weekly",
+    "weekday": "fri",
+    "schedule": "17:00",
     "includeRoots": [
       "~/workspace/work",
       "~/workspace/private"
@@ -133,7 +139,14 @@
   },
   "engine": {
     "autoCompact": true,
-    "compactAtTokens": 200000
+    "compactAtTokens": 180000,
+    "compactWindowPercent": 70,
+    "compactByProvider": {
+      "claude": 0,
+      "agy": 0,
+      "codex": 220000,
+      "codebuddy": 0
+    }
   },
   "architecture": {
     "allowFullAccess": true,
@@ -179,7 +192,9 @@
   "connectors": {
     "lark": {
       "enabled": false,
+      "inboxSync": false,
       "groupPolicy": "unmuted",
+      "bots": [],
       "eventKeys": [
         {
           "key": "im.message.receive_v1",

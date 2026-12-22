@@ -98,11 +98,8 @@ UI/Components.swift	+\(q.images) 图
 UI/Components.swift	\(q.images) 张图片
 UI/Components.swift	⚠ 数据可能过期（Runner 不可达\(errorCode.map { "：\($0)" } ?? "")）
 UI/Components.swift	全部完成
-UI/Components.swift	复制
 UI/Components.swift	排队中 \(queued.count) 条 · 本轮结束自动发出
 UI/Components.swift	（空）
-UI/Composer.swift	发消息…
-UI/Composer.swift	无法输入
 UI/Roles.swift	\(cross.reason)，这次只带主项目的记忆
 UI/Roles.swift	\(role.projects.count) 个项目
 UI/Roles.swift	\(s.count) 次任务同时动了这几个项目\(scope.isEmpty ? "" : " · \(scope)")，还没有角色同时管它们

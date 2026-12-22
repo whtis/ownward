@@ -23,6 +23,10 @@ export interface ShiftRunLog {
 
 export interface ShiftRuntimeState {
   nextRunAtMs: number | null;
+  /** 派发者退出后按 runningMutationId 找回执行，不重放。收到回执即清除。 */
+  dispatchingPid?: number;
+  /** 结算沿用派发时的名称与投递方式。运行期间的改期或换角色只对以后生效。 */
+  runningConfig?: { name: string; delivery: ShiftDelivery; targetChanged?: true; rescheduled?: true };
   runningAtMs?: number | null;
   runningTaskId?: string | null;
   runningMutationId?: string | null;

@@ -31,11 +31,19 @@ export interface RoleRef { id: string; name: string; icon: string; color: string
 export interface RoleOrg { parent: RoleRef | null; parentMissing: boolean; parentMsg: string; children: RoleRef[] }
 /** 角色候选（roles.ts RoleCandidate）：晋升进 principles / decisions / backlog */
 export interface RoleCandidate { id: string; role: string; text: string; evidence: string; sourceChat: string; createdAt: string; status: string }
-/** 项目候选（project-memory.ts ProjectCandidate）：晋升进 README / decisions / operations */
+/** 项目候选（project-memory.ts ProjectCandidate）：晋升进 decisions / operations / pitfalls（兼容旧 README） */
 export interface ProjectCandidate {
   id: string; project: string; scope: string; text: string; evidence: string; sourceChat: string; sourceRole: string; createdAt: string;
-  /** 候选说的事发生在哪天（YYYY-MM-DD）：日报分来的取日报日期，其余取入库日期 */
+  /** 候选说的事发生在哪天（YYYY-MM-DD）：显式来源日 / 日报日期 / 入库日期 */
   sourceDate: string; status: string;
+  kind?: string; sourceType?: string; sourceId?: string;
+  conflictsWith?: string; conflictReason?: string; conflictKind?: "exact" | "conflict";
+}
+/** 自动项目现状摘要（project-status.ts ProjectStatusSummary） */
+export interface ProjectStatusSummary {
+  exists: boolean; managed: boolean; paused: boolean; globalEnabled: boolean; externallyEdited: boolean;
+  asOf: string; generatedAt: string; freshness: "fresh" | "stale" | "expired" | "empty";
+  ageDays: number | null; staleDays?: number; expireDays?: number; preview: string; relPath: string;
 }
 /** project-memory.ts AutoDecision：近 14 天自动记入 decisions.md 的，可撤销 */
 export interface AutoDecision { id: string; text: string; source: string; addedAt: string }
@@ -44,6 +52,7 @@ export interface RoleDetailResponse {
   ok: boolean; msg?: string; code?: string;
   role?: RoleFull; candidates?: RoleCandidate[]; org?: RoleOrg;
   projectCandidates?: ProjectCandidate[]; projectCandidatesMsg?: string; autoDecisions?: AutoDecision[];
+  projectStatus?: ProjectStatusSummary;
 }
 /** GET /api/roles/suggestions 的一条（role-auto.ts RoleSuggestion） */
 export interface RoleSuggestion { key: string; scope: string; slugs: string[]; labels: string[]; dirs: string[]; count: number; lastAt: string; name: string }

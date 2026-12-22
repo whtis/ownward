@@ -476,7 +476,13 @@ struct AssistantModelTests {
         #expect(shareValidityInfo(resp.shares[1], nowMs: nowMs).tone == "expired")
         let bundle = formatShareCopyBundle(resp.shares[0])
         #expect(bundle.contains("架构评审报告"))
+        #expect(bundle.contains("https://example.com/share/code/tok1#code=654321"))
         #expect(bundle.contains("654321"))
+        #expect(bundle.contains("点链自动填入"))
+        #expect(shareDirectUrl(resp.shares[0]) == "https://example.com/share/code/tok1#code=654321")
+        #expect(sharePlainUrl(resp.shares[0]) == "https://example.com/share/code/tok1")
+        #expect(shareDirectUrl(resp.shares[1]) == "https://example.com/share/link/tok0")
+        #expect(formatShareExpiryDate("2026-12-12T03:00:00.000Z", timezone: "UTC") == "2026-12-12")
         #expect(formatShareBytes(2048) == "2.0 KB")
     }
 

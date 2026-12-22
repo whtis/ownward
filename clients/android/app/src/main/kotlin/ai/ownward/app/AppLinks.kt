@@ -157,14 +157,18 @@ fun appRouteNav(r: AppRoute): String = when (r) {
     is AppRoute.Item -> {
         val thread = Regex("^(.+)#(\\d+)$").matchEntire(r.id)
         when {
-            r.id.startsWith("as:") -> "assistant?focus=" + navEnc(r.id.removePrefix("as:"))
+            r.id.startsWith("as:") -> assistantRoute(r.id.removePrefix("as:"))
             r.id == "assistant" -> "assistant"
             r.id.startsWith("pr:") -> "work"
-            thread != null -> taskRoute(thread.groupValues[1], view = r.view, thread = thread.groupValues[2].toInt())
+            thread != null -> taskRoute(thread.groupValues[1], view = r.view, thread = thread.groupValues[2].toIntOrNull())
             else -> taskRoute(r.id, view = r.view)
         }
     }
 }
+
+/** 详情需要独立路径。可选查询参数会让 NavHost 把无参首页也匹配成详情。 */
+internal fun assistantRoute(key: String): String =
+    if (key.isBlank()) "assistant" else "assistant/thread/" + navEnc(key)
 
 /** 路由参数编码（与 android.net.Uri.encode 同口径：只放过 unreserved 字符），JVM 单测里也能用 */
 internal fun navEnc(s: String): String = buildString {

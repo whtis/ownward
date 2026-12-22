@@ -207,6 +207,39 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     expect(s.messages[0].text).toBe("false\n(exit 1)");
   });
 
+  test("Codex 历史任务卡移除 stdin 启动提示，保留两次独立失败和 MCP 返回的拒绝原因", () => {
+    const s = project([
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { id: "item_6", command: "ls missing", exit_code: 1 } } },
+      { type: "message-completed", body: { role: "tool", type: "mcp_tool_call", item: {
+        id: "item_10", server: "ownward", tool: "shift_update", status: "failed", error: null,
+        result: { content: [{ type: "text", text: "找不到属于当前角色的 Shift" }] },
+      } } },
+      { type: "provider-notice", body: { category: "provider_warning", source: "stderr", message: "Reading additional input from stdin. Close stdin to start the turn." } },
+      { type: "completed" },
+    ], "codex");
+    expect(s.messages).toMatchObject([
+      { role: "tool", callId: "item_6", outcome: "error", exitCode: 1 },
+      { role: "tool", callId: "item_10", outcome: "error", text: "找不到属于当前角色的 Shift" },
+    ]);
+    expect(s.turnEnds[0].type).toBe("completed");
+  });
+
+  test("仅忽略 Codex stderr 的完整提示行，保留同名结构化警告、近似诊断及真实退出码", () => {
+    const hint = "Reading additional input from stdin. Close stdin to start the turn.";
+    const warning = (message: string) => ({ type: "provider-notice", body: { category: "provider_warning", source: "stderr", message } });
+    const mixed = project([warning(`first\r\n${hint}\r\nlast`)], "codex");
+    expect(mixed.messages[0].text).toEndWith("first last");
+    expect(project([warning(`${hint} Unexpected EOF`)], "codex").messages[0].text).toContain(hint);
+    expect(project([warning(hint)], "claude").messages).toHaveLength(1);
+    expect(project([{ type: "provider-notice", body: { category: "provider_warning", message: hint } }], "codex").messages).toHaveLength(1);
+    const failed = project([
+      { type: "provider-notice", body: { category: "stderr", source: "stderr", tail: hint + "\n" } },
+      { type: "failed", reason: "provider_exit", exitCode: 143 },
+    ], "codex");
+    expect(failed.messages).toHaveLength(1);
+    expect(failed.messages[0].text).toContain("provider_exit（exit 143）");
+  });
+
   test("codex MCP 图文结果按原顺序投影，图片独立成行避免被工具折叠", () => {
     const image = "/api/agent-image/s1/aaaaaaaaaaaaaaaa.png";
     const s = project([{ type: "message-completed", body: { role: "tool", type: "mcp_tool_call", item: {
@@ -292,6 +325,63 @@ describe("notice 分类不许被吞", () => {
 
 // notice 噪音治理：空详情 api_error 是旧 adapter 误标的 status 帧（历史 journal 里还有），不许渲染
 describe("notice 渲染边界", () => {
+  test("Codex 重连后拒绝模型，字符串和结构化终态只解释一次，主助手带回可操作的原因", async () => {
+    const { reportFromCommand } = await import("../../command-report.ts");
+    const message = "The 'example-model' model is not supported when using Codex with a ChatGPT account.";
+    for (const reconnect of [false, true]) {
+      const s = project([
+        { type: "started" },
+        ...(reconnect ? [{ type: "provider-notice", body: { category: "api_error", message: "Reconnecting... 3/5" } }] : []),
+        { type: "provider-notice", body: { category: "api_error", message } },
+        { type: "provider-notice", body: { category: "api_error", error: { message, request: "private-data" } } },
+        { type: "failed", reason: "provider_result_error" },
+      ], "codex");
+      expect(s.messages.filter(m => m.text.includes("不支持"))).toHaveLength(1);
+      const result = reportFromCommand("failed", s.messages, "2026-08-20T00:00:00Z", "2026-08-20T00:01:00Z");
+      expect(result.outcome).toBe("failed");
+      expect(result.report).toContain("当前 ChatGPT 账号不支持所选模型");
+      expect(result.report).toContain("切换");
+      expect(result.report).not.toMatch(/private-data|object Object|Reconnecting/);
+    }
+  });
+  test("只投影可用的诊断文字，过滤敏感信息，空对象不能盖掉有效原因", () => {
+    const s = project([
+      { type: "provider-notice", body: { category: "api_error", message: " ", error: {
+        message: "请求失败 https://example.org/?key=private-url\nAuthorization: Bearer private-header\napi_key=private-key\nsk-private-secret",
+        stack: "private-stack", request: { cookie: "private-cookie" },
+      } } },
+      { type: "provider-notice", body: { category: "api_error", error: { unknown: "private-field" } } },
+      { type: "failed", reason: "provider_result_error" },
+    ], "codex");
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0].text).toContain("请求失败");
+    expect(s.messages[0].text).not.toMatch(/private|object Object/);
+    const opaque = project([
+      { type: "provider-notice", body: { category: "api_error", error: { request: "private" } } },
+      { type: "failed", reason: "provider_result_error" },
+    ], "codex");
+    expect(opaque.messages[0].text).toContain("未返回可显示的原因");
+    expect(opaque.messages[0].text).not.toMatch(/private|object Object/);
+  });
+  test("同文警告不能吞掉真正的失败，保留方括号开头的状态", () => {
+    const message = "[HTTP 503] upstream unavailable";
+    const s = project([
+      { type: "provider-notice", body: { category: "provider_warning", message } },
+      { type: "provider-notice", body: { category: "api_error", error: { message } } },
+      { type: "failed", reason: "provider_result_error" },
+    ], "codex");
+    expect(s.messages.at(-1)).toMatchObject({ name: "error", text: "⚠️ " + message });
+  });
+  test("stderr 在正常收尾转为提示时仍保持脱敏", () => {
+    for (const tail of ["Authorization: Bearer private-demo", "codex_core::tools::router: rejected: api_key=private-demo"]) {
+      const s = project([
+        { type: "provider-notice", body: { category: "stderr", tail } },
+        { type: "completed" },
+      ], "codex");
+      expect(s.messages[0].name).toBe("warning");
+      expect(s.messages[0].text).not.toContain("private-demo");
+    }
+  });
   test("空详情 api_error 跳过；带详情的照常透出", () => {
     const s = project([
       { type: "provider-notice", body: { category: "api_error" } },

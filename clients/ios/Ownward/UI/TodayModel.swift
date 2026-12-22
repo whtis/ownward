@@ -24,9 +24,9 @@ func signoffActionIds(_ decisions: [Decision]) -> Set<String> {
     return ids
 }
 
-/// 今日页「需要你处理」的行动项：open / snoozed，去掉任务类、旧 routine 与已桥接为拍板 Decision 的行动卡；approve 排前面，其余保持服务端顺序
+/// 今日页「需要你处理」的行动项：open，去掉任务类、旧 routine 与已桥接为拍板 Decision 的行动卡；approve 排前面，其余保持服务端顺序
 func todayActions(_ list: [ActionItem], excluding bridged: Set<String> = []) -> [ActionItem] {
-    let open = list.filter { ($0.state == "open" || $0.state == "snoozed") && !isTaskClass($0.id) && !isLegacyRoutine($0.id) && !bridged.contains($0.id) }
+    let open = list.filter { $0.state == "open" && !isTaskClass($0.id) && !isLegacyRoutine($0.id) && !bridged.contains($0.id) }
     // 稳定排序：Swift 的 sort 不保证稳定，带上原下标
     return open.enumerated().sorted { x, y in
         let ax = x.element.kind == "approve" ? 0 : 1, ay = y.element.kind == "approve" ? 0 : 1

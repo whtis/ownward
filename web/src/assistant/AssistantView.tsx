@@ -6,7 +6,9 @@
 import { Fragment } from "preact";
 import { signal, useComputed } from "@preact/signals";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { mutationId, postResult } from "../api.ts";
+import { focusFor, type SearchFocus } from "../palette/focus.ts";
+import { useLocate } from "../palette/locate.ts";
+import { getJSON, mutationId, postResult } from "../api.ts";
 import { assistant, assistantError, pollAssistant, refreshAssistant, watchAssistant } from "./store.ts";
 import { TurnControls } from "./TurnControls.tsx";
 import { activeTurnCompactSummary } from "./turn-progress.ts";
@@ -86,6 +88,8 @@ import {
   type ThreadTurn,
 } from "./model.ts";
 import { assistantName, setAssistantName } from "../state/assistant-name.ts";
+import { botForAssistant, ensureLarkBotsLoaded, larkBots } from "../lark/bots-store.ts";
+import { LazyLarkBotModal } from "../lark/LarkBotModalHost.tsx";
 import { roomsLabEnabled, visibleWorkItems } from "../state/labs.ts";
 import { daemonState } from "../state.ts";
 import { WelcomeCard } from "./WelcomeCard.tsx";
@@ -182,14 +186,21 @@ function AskCard({ m, resolved, onChoose }: { m: AssistantMsg; resolved: boolean
   );
 }
 
-function Report({ m, go }: { m: AssistantMsg; go: (taskId: string) => void }) {
-  const [open, setOpen] = useState(false);
+/** 每次点命中都重新展开，之后仍允许手工收起；不重挂整张卡或未提交的表单。 */
+function useSearchExpand(focus?: SearchFocus) {
+  const [manual, setManual] = useState<{ focus?: SearchFocus; open: boolean }>({ open: false });
+  return [focus && manual.focus !== focus ? true : manual.open,
+    (open: boolean) => setManual({ focus, open })] as const;
+}
+
+function Report({ m, go, selected }: { m: AssistantMsg; selected?: SearchFocus; go: (taskId: string) => void }) {
+  const [open, setOpen] = useSearchExpand(selected);
   const r = m.report!, f = reportFold(m.text);
   const tail = ({ interrupted: " · 被停掉了", unknown: " · 结果未知", cancelled: " · 没有下发" } as Record<string, string>)[r.outcome] || "";
   return (
-    <div class="nx-role-report" data-share-report="" data-outcome={r.outcome}>
+    <div class="nx-role-report" data-search-hit={!!selected || undefined} data-share-report="" data-outcome={r.outcome}>
       <div class="nx-rr-head"><b>{t("{0} 的结论", r.roleName || r.project || t("角色"))}</b><span class="nx-rr-st mono">{hhmm(m.ts)}{t(tail)}</span></div>
-      <Md text={f.folded && !open ? f.short : m.text} />
+      <Md outputFiles text={f.folded && !open ? f.short : m.text} />
       <div class="nx-as-foot">
         {(f.folded || open) && <button type="button" class="nx-btn sm ghost" onClick={() => setOpen(!open)}>{t(open ? "收起" : "展开全文")}</button>}
         {r.truncated && <span class="nx-dim">{t("内容较长，这里只有前面一部分")}</span>}
@@ -297,18 +308,20 @@ function ConsultCard({ list, other }: { list: AssistantActivity[]; other?: boole
   );
 }
 
-function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnswer }: {
+function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnswer, match }: {
+  match?: SearchFocus;
   turn: ThreadTurn; st: AssistantState; consults: AssistantActivity[]; resolved: ReadonlySet<string>;
   go: (taskId: string) => void;
   onChoose: (a: string, r: string) => void; onResend: (id: string) => void; onAnswer: OnAnswer;
 }) {
-  const [qOpen, setQOpen] = useState(false);
+  const matchId = match?.hit.messageId;
+  const [qOpen, setQOpen] = useSearchExpand(turn.user?.id === matchId ? match : undefined);
   const u = turn.user, long = !!u && (u.text.length > 300 || u.text.split("\n").length > 6);
   const canRetry = !!u && !u.answers && !st.messages.some((m) => m.resendOf === u.id);
   return (
     <>
       {u ? (
-        <div class="nx-msg" data-role="user">
+        <div class="nx-msg" data-role="user" data-search-hit={u.id === matchId || undefined}>
           <Sq me name={t("我")} />
           <div class="nx-cv-body nx-cv-mine">
             <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(u.ts)}</span></div>
@@ -330,17 +343,17 @@ function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnsw
       {consults.length > 0 && <ConsultCard list={consults} />}
       {turn.items.map((m) => {
         const bodyText = m.shift ? shiftMessageBody(m) : m.text;
-        return isRealErrorMsg(m) && !m.roleProposal ? <div key={m.id} class="nx-alert" data-kind="error" role="alert">{bodyText}
+        return isRealErrorMsg(m) && !m.roleProposal ? <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-alert" data-kind="error" role="alert">{bodyText}
           {(m.delivery === "breaker-rejected" || m.delivery === "engine-rejected") && u && canRetry && <button type="button" class="nx-btn sm ghost" disabled={!!st.breaker} onClick={() => onResend(u.id)}>{t("重发")}</button>}
         </div>
-        : isShiftAlertMsg(m) && !m.roleProposal ? <div key={m.id} class="nx-alert nx-as-shift-alert" data-kind="warning" role="status"><Md text={bodyText} class="nx-doc" /></div>
-        : m.report ? <Report key={m.id} m={m} go={go} />
+        : isShiftAlertMsg(m) && !m.roleProposal ? <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-alert nx-as-shift-alert" data-kind="warning" role="status"><Md text={bodyText} class="nx-doc" /></div>
+        : m.report ? <Report key={m.id} selected={m.id === matchId ? match : undefined} m={m} go={go} />
         : (
-          <div key={m.id} class="nx-msg" data-role="assistant">
+          <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-msg" data-role="assistant">
             <Sq assistant name={assistantName()} />
             <div class="nx-cv-body">
               <div class="nx-cv-who"><b>{assistantName()}</b><span class="mono">{hhmm(m.ts)}</span>{m.mode === "simple" && <span class="nx-as-simple" title={t(SIMPLE_WHY)}>{t("简化模式")}</span>}</div>
-              {m.roleProposal ? <RoleProposal m={m} go={go} /> : m.askUser ? <AskUser m={m} onAnswer={onAnswer} /> : <Md text={bodyText} class="nx-doc" />}
+              {m.roleProposal ? <RoleProposal m={m} go={go} /> : m.askUser ? <AskUser m={m} onAnswer={onAnswer} /> : <Md outputFiles text={bodyText} class="nx-doc" />}
               {m.dispatch && <DispatchCard d={m.dispatch} go={go} />}
               {m.ask && <AskCard m={m} resolved={resolved.has(m.id)} onChoose={onChoose} />}
             </div>
@@ -678,6 +691,10 @@ function FocusedCardView({
   const allCardMsgs = turns.flatMap(({ user, items }) => (user ? [user, ...items] : items));
   const follow = useFollow(`${turns.length}|${allCardMsgs.length}|${g.lastTs}|${hasTurn ? 1 : 0}`, `as:${g.key}`);
   const focusScrollRef = follow.ref;
+  const focus = focusFor(`as:${g.key}`);
+  const [foldedFor, setFoldedFor] = useState<SearchFocus | null>(null);
+  const matchId = focus?.hit.messageId;
+  useLocate(focusScrollRef, focus, true, follow.locate);
 
   return (
     <section class="nx-item nx-assistant nx-as-focus" aria-labelledby="nx-item-title">
@@ -746,7 +763,8 @@ function FocusedCardView({
             {turns.map((turn, idx) => {
               const hasLaterReply = turns.slice(idx + 1).some((x) => x.items.length > 0);
               const foldable = turns.length > 1 && turnAutoFoldable(turn, st, hasLaterReply, taskLookup);
-              const turnOpen = openTurns[turn.key] ?? !foldable;
+              const matched = !!matchId && (turn.user?.id === matchId || turn.items.some((m) => m.id === matchId));
+              const turnOpen = (matched && foldedFor !== focus) || (openTurns[turn.key] ?? !foldable);
               const firstLabel = !turn.user && turn.items.some((m) => !m.divider && !m.replyTo) ? t("主动提醒") : t("初问");
               if (!turnOpen) {
                 const sum = turnFoldSummary(turn);
@@ -764,10 +782,10 @@ function FocusedCardView({
                   {(idx > 0 || foldable) && (
                     <div class="nx-as-turn-sep">
                       <span>{idx === 0 ? firstLabel : t("第 {0} 轮", idx + 1)}</span>
-                      {foldable && <button type="button" class="nx-link" onClick={() => setOpenTurns((p) => ({ ...p, [turn.key]: false }))}>{t("收起这轮")}</button>}
+                      {foldable && <button type="button" class="nx-link" onClick={() => { if (matched) setFoldedFor(focus); setOpenTurns((p) => ({ ...p, [turn.key]: false })); }}>{t("收起这轮")}</button>}
                     </div>
                   )}
-                  <TurnBody turn={turn} st={st} consults={activityForTurn(consults, turn.key, idx === 0, turnKeys)} resolved={resolved} go={go} onChoose={onChoose} onResend={onResend} onAnswer={onAnswer} />
+                  <TurnBody turn={turn} match={matched ? focus! : undefined} st={st} consults={activityForTurn(consults, turn.key, idx === 0, turnKeys)} resolved={resolved} go={go} onChoose={onChoose} onResend={onResend} onAnswer={onAnswer} />
                 </Fragment>
               );
             })}
@@ -775,7 +793,7 @@ function FocusedCardView({
           {assistantError.value && <div class="nx-stale">{t("刷新失败，下面是上一次拿到的内容：{0}", assistantError.value)}</div>}
         </div>
         <JumpLatest f={follow} />
-        <SelectionShare key={`focus:${g.key}`} scroll={focusScrollRef} context={() => ({ title: title || assistantName(), messages: allCardMsgs.map((x) => ({ role: x.role, text: x.text, ts: x.ts, images: (x.images || []).map((i) => i.file) })) })} />
+        <SelectionShare key={`focus:${g.key}`} scroll={focusScrollRef} context={() => ({ messages: allCardMsgs.map((x) => ({ role: x.role, text: x.text, ts: x.ts, images: (x.images || []).map((i) => i.file) })) })} />
       </div>
       {controls.map(c => c.active?.sessionId && <Dock key={c.active.sessionId} sessionId={c.active.sessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />)}
       <Composer
@@ -825,6 +843,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
   const [roleExpandedKeys, setRoleExpandedKeys] = useState<Record<string, boolean>>({});
   const [continuing, setContinuing] = useState<{ key: string; title: string } | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [larkBindOpen, setLarkBindOpen] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [seenAt] = useState(takeSeen);
@@ -921,7 +940,29 @@ export function AssistantView({ itemId }: { itemId: string }) {
     };
   }, [continuing, composerOpen]);
 
-  const st = assistant.value;
+  // 最近 200 条可能只含话题根或裁短的长正文。搜索进入时单取完整话题，不覆盖全局卡片墙。
+  const focus = focusFor(itemId);
+  const recentState = assistant.value;
+  const [thread, setThread] = useState<{ key: string; state: AssistantState | null } | null>(null);
+  const [threadRetry, retryThread] = useState(0);
+  const threadKey = focus ? focusKey : "";
+  useEffect(() => {
+    if (!threadKey) { setThread(null); return; }
+    // 重试时清掉旧错误，刷新时保留已加载的完整话题及输入状态。
+    setThread((old) => old?.key === threadKey && old.state ? old : null);
+    const ctrl = new AbortController();
+    void getJSON<AssistantState>(`/api/assistant?threadId=${encodeURIComponent(threadKey)}`, { signal: ctrl.signal })
+      .then((state) => {
+        if (!ctrl.signal.aborted) setThread({ key: threadKey, state });
+      }, () => {
+        if (ctrl.signal.aborted) return;
+        setThread((old) => old?.key === threadKey ? old : { key: threadKey, state: null });
+        if (thread?.key === threadKey && thread.state) toast(t("话题加载失败，请重试"), "bad");
+      });
+    return () => ctrl.abort();
+  }, [threadKey, recentState, focus, threadRetry]);
+  const threadFailed = thread?.key === threadKey && thread.state === null;
+  const st = threadKey ? (thread?.key === threadKey ? thread.state : null) : recentState;
   // 主对话 Bento 卡片墙始终完整呈现全部事项卡片（与 iOS / Android 同口径），不被历史 /new 分隔线清空首页
   const threads = st ? asThreads(st) : [];
   const consults = activityByThread(st), asking = runningRoles(st);
@@ -1052,6 +1093,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
         items: curWork.items.map((it) => (it.id === askId ? { ...it, seen: archived, fresh: !archived } : it)),
       };
     }
+    const optimisticWork = workItems.peek(), optimisticAs = assistant.peek();
     const body: Record<string, unknown> = { threadId: g.key, archived };
     if (!archived && undoScope) {
       if (undoScope.taskIds) body.taskIds = undoScope.taskIds;
@@ -1059,8 +1101,9 @@ export function AssistantView({ itemId }: { itemId: string }) {
     }
     const r = await postResult<{ msg?: string; syncedTaskIds?: string[]; syncedRoomIds?: string[] }>("/api/assistant/archive", body);
     if (!r.ok) {
-      if (prevAs) assistant.value = prevAs;
-      if (prevWork) workItems.value = prevWork;
+      // 归档期间收到新看板或新对话时，失败只能撤销仍是本次乐观更新的那一份。
+      if (prevAs && assistant.peek() === optimisticAs) assistant.value = prevAs;
+      if (prevWork && workItems.peek() === optimisticWork) workItems.value = prevWork;
       toast(t(r.msg || "操作失败"), "bad");
       await Promise.all([refreshAssistant(), refreshWork()]);
       return;
@@ -1246,7 +1289,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
   const busy = hasTurn || (st?.busy || []).length > 0;
 
   const shareContext = (messages = st?.messages || []) => ({
-    title: assistantName(),
     messages: messages.map((x) => ({ role: x.role, text: x.text, ts: x.ts, images: (x.images || []).map((i) => i.file) })),
   });
   const share = async (customMsgs?: AssistantMsg[]) => {
@@ -1269,6 +1311,10 @@ export function AssistantView({ itemId }: { itemId: string }) {
     setRenaming(false);
     toast(t("已改名为「{0}」", finalName));
   };
+
+  const asBot = botForAssistant();
+  const larkEnabled = larkBots.value?.enabled === true;
+  useEffect(() => { ensureLarkBotsLoaded(); }, []);
 
   const showNewCardEditor = composerOpen || (!!st && !hasAnyDeskCards) || (!!st?.breaker && !continuing);
 
@@ -1294,7 +1340,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
 
   // 从通知刚跳入一张新事卡时，本地缓存的 assistant 可能尚未轮询到最新一条：先补拉一次，避免误报「找不到这张事卡」
   useEffect(() => {
-    if (!focusKey) { refreshedFocusKey.current = ""; setFocusRefreshing(false); return; }
+    if (!focusKey || threadKey) { refreshedFocusKey.current = ""; setFocusRefreshing(false); return; }
     if (focusedThread) { setFocusRefreshing(false); return; }
     if (!st || refreshedFocusKey.current === focusKey) return;
     refreshedFocusKey.current = focusKey;
@@ -1302,7 +1348,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
     setFocusRefreshing(true);
     void refreshAssistant().finally(() => { if (alive) setFocusRefreshing(false); });
     return () => { alive = false; };
-  }, [focusKey, st, !!focusedThread]);
+  }, [focusKey, threadKey, st, !!focusedThread]);
 
   if (focusKey) {
     const focused = focusedThread;
@@ -1310,7 +1356,9 @@ export function AssistantView({ itemId }: { itemId: string }) {
       return (
         <section class="nx-item nx-assistant nx-as-focus" aria-label={assistantName()}>
           <div class="nx-main nx-scroll"><div class="nx-main-col">
-            {assistantError.value
+            {threadFailed ? <div class="nx-state" data-state="error" role="alert">
+              {t("话题加载失败，请重试")} <button type="button" class="nx-link" onClick={() => retryThread((n) => n + 1)}>{t("重试")}</button>
+            </div> : assistantError.value
               ? <div class="nx-state" data-state="error">{t("主助手暂时无法载入：{0}", assistantError.value)}</div>
               : <ListSkeleton rows={4} variant="two" label={t("正在载入…")} />}
           </div></div>
@@ -1466,6 +1514,16 @@ export function AssistantView({ itemId }: { itemId: string }) {
                   <button type="button" class="nx-btn sm ghost" data-act="rename-assistant" title={t("自定义管家称呼")}
                     onClick={() => { setDraftName(assistantName()); setRenaming(true); }}>{t("改名")}</button>
                 )}
+                <button
+                  type="button"
+                  class="nx-btn sm ghost nx-lb-btn"
+                  data-act="assistant-lark-bind"
+                  title={asBot ? t("管理主助手绑定的飞书机器人") : t("为主助手快捷绑定飞书机器人")}
+                  onClick={() => setLarkBindOpen(true)}
+                >
+                  {asBot && <span class="nx-lb-dot" data-on={asBot.enabled && larkEnabled ? "true" : undefined} aria-hidden="true" />}
+                  <span>{asBot ? t("飞书 · {0}", asBot.label || asBot.profile) : t("绑定飞书")}</span>
+                </button>
                 {threads.length > 0 && (
                   <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
                     onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void share()}>{t("分享")}</button>
@@ -1642,6 +1700,14 @@ export function AssistantView({ itemId }: { itemId: string }) {
         />
       </div>
       {controls.map(c => c.active?.sessionId && <Dock key={c.active.sessionId} sessionId={c.active.sessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />)}
+      {larkBindOpen && (
+        <LazyLarkBotModal
+          target={{ kind: "assistant" }}
+          targetName={assistantName()}
+          editing={asBot}
+          onClose={() => setLarkBindOpen(false)}
+        />
+      )}
     </section>
   );
 }

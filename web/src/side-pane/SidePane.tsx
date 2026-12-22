@@ -96,7 +96,7 @@ function ShareTabView({ tab }: { tab: SidePaneShareTab }) {
         <iframe
           key={`${tab.id}:${reloadSeq}`}
           class="nx-sp-iframe"
-          sandbox="allow-scripts allow-popups allow-downloads"
+          sandbox="allow-scripts allow-popups allow-downloads allow-modals"
           referrerpolicy="no-referrer"
           src={tab.previewPath}
           title={tab.title}
@@ -514,6 +514,7 @@ export function SidePaneHost({ stageRef, wideTab }: SidePaneHostProps) {
             <LocalFileView
               key={tab!.id}
               path={tab!.path}
+              output={tab!.output}
               label={tab!.title}
               lineStart={tab!.lineStart}
               lineEnd={tab!.lineEnd}

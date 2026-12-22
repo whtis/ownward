@@ -1,0 +1,33 @@
+/* 候选审核在今日卡片里就地展开。长文件名、证据与确认提示必须完整可读。 */
+.nx-mem-panel, .nx-mem-item, .nx-mem-receipt {
+  display: flex; flex-direction: column; gap: 8px; margin-top: 12px;
+  font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere;
+}
+.nx-mem-line, .nx-mem-line label {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-variant-numeric: tabular-nums;
+}
+.nx-mem-line .nx-segctl { max-width: 100%; flex-wrap: wrap; }
+.nx-mem-item { margin-top: 0; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.nx-mem-panel label, .nx-mem-item summary, .nx-mem-panel .nx-td-pick, .nx-mem-sources summary { cursor: pointer; }
+.nx-mem-item summary { width: fit-content; }
+.nx-mem-sources .nx-link { display: block; text-align: left; overflow-wrap: anywhere; max-width: 100%; }
+.nx-mem-text { font-size: 13px; color: var(--text-primary); white-space: pre-wrap; }
+.nx-mem-warn { color: var(--attention-ink); }
+.nx-mem-panel select {
+  max-width: 100%; padding: 4px 8px; color: var(--text-primary); background: var(--surface-2);
+  font: inherit; border: 1px solid var(--border-default); border-radius: var(--radius-control);
+}
+.nx-mem-path { font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere; min-width: 0; }
+.nx-mem-panel .nx-confirm { min-width: 0; padding: 8px; }
+.nx-mem-panel .nx-confirm .nx-mem-path { flex-basis: 100%; }
+.nx-mem-receipt { gap: 4px; padding: 8px 12px; border-left: 2px solid var(--border-default); }
+.nx-mem-receipt .nx-link, .nx-mem-item .nx-link, .nx-td-card[data-kind="memory-review"] .nx-btn {
+  text-align: left; height: auto; min-height: 24px; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .nx-td-card[data-kind="memory-review"] .nx-td-g { display: none; }
+  .nx-mem-panel .nx-segctl button, .nx-mem-item summary, .nx-mem-panel label, .nx-mem-panel select, .nx-mem-sources summary,
+  .nx-mem-receipt button, .nx-td-card[data-kind="memory-review"] button.nx-btn,
+  .nx-td-card[data-kind="memory-review"] button.nx-link, .nx-mem-receipt button.nx-link { min-height: 44px; min-width: 44px; }
+  .nx-mem-item summary { box-sizing: border-box; padding-block: 12px; }
+}

@@ -79,7 +79,11 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
     expect(leafLabel("/approval/precheck/timeoutSec")).toBe("审批预审超时（秒）");
     expect(leafLabel("/share/defaultVisibility")).toBe("分享链接默认访问方式（凭码 / 免登 / 私密）");
+    expect(leafLabel("/gitHygiene/frequency")).toBe("Git 清理提醒频率");
+    expect(leafLabel("/gitHygiene/weekday")).toBe("Git 清理提醒星期（每周触发）");
     expect(SELECT_OPTIONS.engine.map(([k]) => k)).toEqual(["claude", "codex", "agy", "codebuddy"]);
+    expect(SELECT_OPTIONS.frequency.map(([k]) => k)).toEqual(["weekly", "weekdays", "daily"]);
+    expect(SELECT_OPTIONS.weekday.map(([k]) => k)).toEqual(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
     expect(SELECT_OPTIONS.defaultVisibility).toEqual([
       ["passcode", "凭码访问（/share/code/…）"],
       ["link", "持链免登（/share/link/…）"],

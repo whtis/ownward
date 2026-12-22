@@ -84,6 +84,7 @@ export interface WorkTask {
   lastCompactCtx?: number;
   modelInput?: boolean;   // 收到过模型写的话（不可撤销）：t.task 和收割条目不算人的决策证据（红线 4）
   automation?: { occurrenceId: string; ruleId: string; scope: import("./paths.ts").Scope; sessionId?: string; commandId?: string; runId?: string };
+  shiftRunId?: string;    // 本次 Shift 派发的唯一标识，供进程退出后找回首轮任务
   shiftJobId?: string;    // V4 Shift 定时任务归属 id（侧栏归入自动例行，失败/待批时冒泡需要你）
   mainRequestId?: string; // 由主会话开的任务：台账里的请求 id，崩溃后靠它查回来
   mainMemoryHash?: string; // 主会话上次带给模型的记忆指纹，变了就重新带
@@ -189,6 +190,7 @@ export interface WorkOptions {
   roomSeat?: "spec" | "dev" | "qa" | "guest";
   /** 由 Shift 定时调度器触发的任务 ID：在落盘与首轮提交前即写入，彻底消除递归建 Shift 竞态窗口。 */
   shiftJobId?: string;
+  shiftRunId?: string;
 }
 
 export async function startWork(projectDir: string, task: string, opts: WorkOptions): Promise<WorkTask> {
@@ -296,7 +298,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
     ...(opts.delegation ? { delegation: opts.delegation } : {}),
     ...(opts.roomId ? { roomId: opts.roomId, ...(opts.roomSeat ? { roomSeat: opts.roomSeat } : {}) } : {}),
-    ...(opts.shiftJobId ? { shiftJobId: opts.shiftJobId } : {}),
+    ...(opts.shiftJobId ? { shiftJobId: opts.shiftJobId, ...(opts.shiftRunId ? { shiftRunId: opts.shiftRunId } : {}) } : {}),
   };
   if (baseNote) {
     log(`work [${id}] ${project}: ${baseNote}`);
@@ -330,7 +332,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
         await loadAgentTools();
         grantAgentTools(session.id, DATA, false, { kind: t.roomId ? "room-member" : "task" });
       }
-      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接（默认凭码访问，修改本任务已有分享时默认传原 share_id 原地更新复用原链接与访问码，仅明确要求另出一版时新建；回复时注明版本或可见性，凭码需附访问码与有效期），读取原资料使用准确路径。\n\n` : "";
+      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接（默认凭码访问，返回 #code= 带码直达链接可一步免输打开；修改本任务已有分享时默认传原 share_id 原地更新复用原链接与访问码，仅明确要求另出一版时新建；回复时附带直达链接并注明版本或可见性，凭码一并附访问码与有效期），读取原资料使用准确路径。\n\n` : "";
       const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
@@ -540,11 +542,17 @@ export async function forkTask(originTaskId: string): Promise<WorkTask> {
   if (!session) throw new Error("原任务没有会话记录");
   if (!existsSync(session.cwd)) throw new Error(`原工作目录不存在: ${session.cwd}`);
   const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
+  const inheritedModelInput = origin.modelInput || !!origin.shiftJobId || !!origin.automation || origin.kind === "routine";
   const t: WorkTask = {
     id, project: origin.project, projectDir: origin.projectDir, cwd: session.cwd, branch: origin.branch,
     task: `分叉：${(origin.title || origin.task).slice(0, 80)}`, mode: origin.mode, engine: true, kind: "forked", forkOf: origin.id,
     model: session.model, effort: session.effort, extraDirs: session.extraDirs?.length ? [...session.extraDirs] : undefined,
     startHead: origin.startHead, gitIdentity: origin.gitIdentity,
+    ...(origin.roleId ? { roleId: origin.roleId } : {}),
+    ...(origin.roleName ? { roleName: origin.roleName } : {}),
+    ...(origin.roleProject ? { roleProject: origin.roleProject } : {}),
+    ...(origin.roleScope !== undefined ? { roleScope: origin.roleScope } : {}),
+    ...(inheritedModelInput ? { modelInput: true } : {}),
     startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
   };
   addTask(t);
@@ -573,7 +581,7 @@ export function dispatchEngine(engine?: { provider: NonNullable<WorkOptions["pro
   return engine && { provider: engine.provider, model: engine.model ?? "", effort: engine.effort ?? "" };
 }
 
-export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; shiftJobId?: string }): Promise<WorkTask> {
+export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; shiftJobId?: string; shiftRunId?: string }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
@@ -582,7 +590,7 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy", "pi"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
-  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, shiftJobId: input.shiftJobId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
+  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, shiftJobId: input.shiftJobId, shiftRunId: input.shiftRunId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 function isCompactCommand(
@@ -663,7 +671,7 @@ export function reapExitedAt(dataRoot = DATA): WorkTask[] {
       // Keep it out of daemon's terminal/flight/harvest pipeline until a later query
       // proves a real terminal or the owner explicitly settles it.
       if (!t.uncertain || t.commandId !== runner.commandId || t.runId !== runner.runId) { const patch = runnerTaskPatch(runner)!; Object.assign(t, patch); patches.set(t.id, patch); patchGuards.set(t.id, { commandId: runner.commandId, runId: runner.runId }); }
-      openAction({ id: `runner-uncertain:${t.id}`, kind: "decide", source: "runner", title: `任务结果待确认：${t.title || t.task.slice(0, 50)}`, reason: `Runner 无法证明 command ${runner.commandId} 的最终结果；请查询命令或人工收敛。`, ref: { task_id: t.id, note: `command:${runner.commandId}` } });
+      openAction({ id: `runner-uncertain:${t.id}:${runner.commandId}`, kind: "decide", source: "runner", title: `任务结果待确认：${t.title || t.task.slice(0, 50)}`, reason: `Runner 无法证明 command ${runner.commandId} 的最终结果，请核查本轮并查看任务产出。`, ref: { task_id: t.id, note: `command:${runner.commandId}` } });
       continue;
     }
     if (t.engine && runner && ["completed", "failed", "interrupted"].includes(runner.status)) {

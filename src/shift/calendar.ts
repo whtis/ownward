@@ -1,7 +1,8 @@
 // 将 V4 Shift 定时任务与历史运行投影为前端日历视图（AutomationCalendarOverview），无缝兼容今日·日历面板。
 import { listRoles } from "../roles.ts";
-import { DATA } from "../util.ts";
-import { listOccurrencesInRange } from "./schedule.ts";
+import { wallClockToUtcMs } from "../wall-clock.ts";
+import { DATA, resolveTimezone } from "../util.ts";
+import { defaultTimeZone, listOccurrencesInRange } from "./schedule.ts";
 import { loadShifts } from "./store.ts";
 import type { ShiftSchedule } from "./types.ts";
 
@@ -14,14 +15,22 @@ function toLegacySchedule(s: ShiftSchedule): any {
 
 export function buildShiftCalendarOverview(opts: {
   from?: string;
+  timezone?: string;
   days?: number;
   root?: string;
   nowMs?: number;
 } = {}) {
   const nowMs = opts.nowMs ?? Date.now();
   const days = Math.max(1, Math.min(62, Math.floor(Number(opts.days) || 7)));
-  const startMs = opts.from && Number.isFinite(Date.parse(opts.from)) ? Date.parse(opts.from) : nowMs - 86_400_000;
-  const endMs = startMs + days * 86_400_000;
+  let startMs = opts.from && Number.isFinite(Date.parse(opts.from)) ? Date.parse(opts.from) : nowMs - 86_400_000;
+  let endMs = startMs + days * 86_400_000;
+  // 按工作台日历日取两次当地午夜。夏令时切换日可能只有 23 小时或长达 25 小时。
+  if (opts.from && /^\d{4}-\d{2}-\d{2}$/.test(opts.from) && Number.isFinite(Date.parse(opts.from))) {
+    const tz = resolveTimezone(opts.timezone || defaultTimeZone());
+    const [y, m, d] = opts.from.split("-").map(Number) as [number, number, number];
+    startMs = wallClockToUtcMs(y, m, d, 0, 0, 0, 0, tz);
+    endMs = wallClockToUtcMs(y, m, d + days, 0, 0, 0, 0, tz) - 1;
+  }
 
   const jobs = loadShifts(opts.root ?? DATA);
   const allRoles = listRoles();
@@ -127,7 +136,9 @@ export function buildShiftCalendarOverview(opts: {
 
     if (job.enabled) {
       const futureStart = Math.max(startMs, nowMs);
-      for (const ts of listOccurrencesInRange(job.schedule, futureStart, endMs, 60)) {
+      const plan = job.schedule.kind === "every" && job.state.nextRunAtMs != null
+        ? { ...job.schedule, anchorMs: job.state.nextRunAtMs } : job.schedule;
+      for (const ts of listOccurrencesInRange(plan, futureStart, endMs, 60)) {
         const iso = new Date(ts).toISOString();
         entries.push({
           id: `${job.id}:plan:${ts}`,

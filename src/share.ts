@@ -1,3 +1,4 @@
+import { wallClockToUtcMs } from "./wall-clock.ts";
 // Ownward 外部可访问静态 HTML 分享托管：
 // 非项目类产物（调研报告、数据对比、专题分析、复盘简报等）统一落盘到 ~/.ownward/share/（可配置），
 // 三档权限与高熵随机链接：
@@ -29,7 +30,7 @@ import { BRAND_FAVICON_LINK_TAG, injectShareBrandHead } from "./brand-icon.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { getRole } from "./roles.ts";
 import { extractShareTokensFromText, type ShareContextBrief } from "./share-envelope.ts";
-import { cfg, DATA, ensureDir, expandHome, log, workbenchUrl } from "./util.ts";
+import { cfg, DATA, ensureDir, expandHome, log, TZ, workbenchUrl } from "./util.ts";
 
 export type ShareVisibility = "private" | "passcode" | "link";
 export type ShareRouteMode = ShareVisibility | "auth" | "legacy";
@@ -118,6 +119,7 @@ export interface ShareAdminItem {
   visibility: ShareVisibility;
   visibilityLabel: string;
   url: string;
+  plainUrl: string;
   path: string;
   previewPath: string;
   isDir: boolean;
@@ -160,6 +162,7 @@ export interface PublishShareInput {
   visibility?: ShareVisibility | "auth";
   passcode?: string;
   expiresDays?: number;
+  expiresAt?: string | null;
   roleId?: string;
   taskId?: string;
   source?: ShareSource;
@@ -178,6 +181,7 @@ export interface PublishShareResult {
   previousRevision?: number;
   revisionsCount: number;
   url: string;
+  plainUrl: string;
   localPath: string;
   visibilityLabel: string;
   passcode?: string;
@@ -238,6 +242,7 @@ const MAX_SINGLE_HTML_BYTES = 20 * 1024 * 1024;
 const MAX_DIR_TOTAL_BYTES = 30 * 1024 * 1024;
 const MAX_DIR_FILES = 100;
 const DAY_MS = 86_400_000;
+export const MAX_SHARE_EXPIRE_DAYS = 36_500;
 const VISITOR_COOKIE_MAX_SEC = 24 * 3600;
 const ASSET_GRANT_TTL_SEC = 30 * 60;
 const PREVIEW_GRANT_TTL_SEC = 15 * 60;
@@ -281,6 +286,25 @@ export function sharePathFor(visibility: ShareVisibility, token: string): string
   return `/share/private/${token}`;
 }
 
+/** 将访问码以 Hash 片段（#code=<passcode>）拼到分享链接末尾，避免落入服务端日志与 Referer；已有 Hash 时替换。 */
+export function appendSharePasscodeHash(url: string, passcode?: string | null): string {
+  const base = String(url || "").trim();
+  const code = typeof passcode === "string" ? passcode.trim() : "";
+  if (!base || !code) return base;
+  const hashIdx = base.indexOf("#");
+  const cleanBase = hashIdx >= 0 ? base.slice(0, hashIdx) : base;
+  return `${cleanBase}#code=${encodeURIComponent(code)}`;
+}
+
+/** 生成默认对外分享直达链接：凭码分享且可取回明文码时附带 #code=<passcode>；其余档位或历史仅存哈希记录返回纯链。 */
+export function shareDirectUrlFor(
+  plainUrl: string,
+  visibility: ShareVisibility,
+  passcode?: string | null,
+): string {
+  return visibility === "passcode" && passcode ? appendSharePasscodeHash(plainUrl, passcode) : plainUrl;
+}
+
 export function shareVisibilityLabel(visibility: ShareVisibility): string {
   if (visibility === "link") return "免登";
   if (visibility === "passcode") return "凭码";
@@ -289,8 +313,148 @@ export function shareVisibilityLabel(visibility: ShareVisibility): string {
 
 export function shareVisibilityHint(visibility: ShareVisibility): string {
   if (visibility === "link") return "持链免登可访问（可直接外发）";
-  if (visibility === "passcode") return "凭码访问（单页隔离，需输入访问码后查看）";
+  if (visibility === "passcode") return "凭码访问（单页隔离；直达链接附带 #code 自动解锁，也可凭纯链手动输入访问码）";
   return "私密分享（仅工作台本人已登录可查看）";
+}
+
+function isValidCalendarDate(y: number, m: number, d: number): boolean {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function safeShareTimeZone(timeZone?: string): string {
+  const tz = (timeZone || TZ || "").trim();
+  if (tz) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: tz });
+      return tz;
+    } catch { /* fall through */ }
+  }
+  return "UTC";
+}
+
+/** 解析用户指定的到期时间：
+ *  - YYYY-MM-DD 按目标时区当日 23:59:59.999 解析（允许选今天）；
+ *  - YYYY-MM-DD[T ]HH:mm[:ss[.SSS]]（无时区后缀）按目标时区本地墙钟解析；
+ *  - 带时区偏移（Z / ±HH:MM）的完整 ISO 时间按精确时间戳解析，同时严格校验日历日期合法性。 */
+export function parseShareExpiresAt(raw: string, timeZone?: string): number | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  const tz = safeShareTimeZone(timeZone);
+
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnly) {
+    const y = Number(dateOnly[1]), m = Number(dateOnly[2]), d = Number(dateOnly[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
+    return wallClockToUtcMs(y, m, d, 23, 59, 59, 999, tz);
+  }
+
+  const localDt = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(trimmed);
+  if (localDt) {
+    const y = Number(localDt[1]), m = Number(localDt[2]), d = Number(localDt[3]);
+    const hh = Number(localDt[4]), mm = Number(localDt[5]), ss = Number(localDt[6] ?? "0");
+    const msPart = localDt[7] ? Number(localDt[7].padEnd(3, "0")) : 0;
+    if (!isValidCalendarDate(y, m, d) || hh > 23 || mm > 59 || ss > 59) return null;
+    return wallClockToUtcMs(y, m, d, hh, mm, ss, msPart, tz);
+  }
+
+  const isoPrefix = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]|$)/.exec(trimmed);
+  if (isoPrefix) {
+    const y = Number(isoPrefix[1]), m = Number(isoPrefix[2]), d = Number(isoPrefix[3]);
+    if (!isValidCalendarDate(y, m, d)) return null;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  const yr = new Date(ms).getUTCFullYear();
+  if (yr < 1970 || yr > 9999) return null;
+  return ms;
+}
+
+export function formatShareDateInTz(iso: string | null | undefined, timeZone?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const tz = safeShareTimeZone(timeZone);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(ms));
+  const v = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value || "";
+  return `${v("year")}-${v("month")}-${v("day")}`;
+}
+
+function resolveShareExpiryPatch(
+  patch: Pick<UpdateShareInput, "permanent" | "expiresAt" | "expiresDays" | "extendDays">,
+  curExpiresAt: string | null,
+  now: number,
+  timeZone?: string,
+): { ok: true; changed: boolean; expiresAt?: string | null } | { ok: false; status: number; msg: string } {
+  const hasAny = patch.permanent !== undefined
+    || patch.expiresAt !== undefined
+    || patch.expiresDays !== undefined
+    || patch.extendDays !== undefined;
+  if (!hasAny) return { ok: true, changed: false };
+
+  if (patch.permanent !== undefined && typeof patch.permanent !== "boolean") {
+    return { ok: false, status: 400, msg: "permanent 须为布尔值" };
+  }
+  if (patch.permanent === true) {
+    return { ok: true, changed: true, expiresAt: null };
+  }
+
+  if (patch.expiresAt !== undefined) {
+    if (patch.expiresAt === null) {
+      return { ok: true, changed: true, expiresAt: null };
+    }
+    if (typeof patch.expiresAt !== "string") {
+      return { ok: false, status: 400, msg: "无效的过期时间" };
+    }
+    const ms = parseShareExpiresAt(patch.expiresAt, timeZone);
+    if (ms === null) {
+      return { ok: false, status: 400, msg: "无效的过期时间（请使用 YYYY-MM-DD 或 ISO 日期时间）" };
+    }
+    if (ms <= now) {
+      return { ok: false, status: 400, msg: "到期时间不能早于当前时间" };
+    }
+    return { ok: true, changed: true, expiresAt: new Date(ms).toISOString() };
+  }
+
+  if (patch.expiresDays !== undefined) {
+    if (
+      typeof patch.expiresDays !== "number"
+      || !Number.isFinite(patch.expiresDays)
+      || !Number.isInteger(patch.expiresDays)
+      || patch.expiresDays < 0
+      || patch.expiresDays > MAX_SHARE_EXPIRE_DAYS
+    ) {
+      return { ok: false, status: 400, msg: `有效天数须为 0–${MAX_SHARE_EXPIRE_DAYS} 的整数（0 表示永久有效）` };
+    }
+    if (patch.expiresDays === 0) {
+      return { ok: true, changed: true, expiresAt: null };
+    }
+    return { ok: true, changed: true, expiresAt: new Date(now + patch.expiresDays * DAY_MS).toISOString() };
+  }
+
+  if (patch.extendDays !== undefined) {
+    if (
+      typeof patch.extendDays !== "number"
+      || !Number.isFinite(patch.extendDays)
+      || !Number.isInteger(patch.extendDays)
+      || patch.extendDays < 1
+      || patch.extendDays > MAX_SHARE_EXPIRE_DAYS
+    ) {
+      return { ok: false, status: 400, msg: `续期天数须为 1–${MAX_SHARE_EXPIRE_DAYS} 的正整数` };
+    }
+    const curMs = curExpiresAt ? Date.parse(curExpiresAt) : NaN;
+    const baseMs = Number.isFinite(curMs) && curMs > now ? curMs : now;
+    return { ok: true, changed: true, expiresAt: new Date(baseMs + patch.extendDays * DAY_MS).toISOString() };
+  }
+
+  return { ok: false, status: 400, msg: "取消永久有效时请指定新的有效天数或到期时间" };
 }
 
 export function parseShareRoutePath(pathname: string): ParsedShareRoute | null {
@@ -832,11 +996,12 @@ export function isShareExpired(entry: Pick<ShareEntry, "expiresAt">, now = Date.
  *  绝对无法携带工作台的 ownward_token / ownward_ui_session Cookie 或调用同源 /api/*。 */
 export function buildShareHtmlCsp(
   shareAssetPrefix?: string,
-  opts: { allowFrame?: boolean; allowBaseUri?: boolean; allowAssetConnect?: boolean } = {},
+  opts: { allowFrame?: boolean; allowBaseUri?: boolean; allowAssetConnect?: boolean; desktop?: boolean } = {},
 ): string {
   const assetSrc = shareAssetPrefix ? ` ${shareAssetPrefix}` : "";
   const directives = [
-    "sandbox allow-scripts allow-popups allow-downloads",
+    // window.print() 受 modals 控制，资料库和侧栏 iframe 也必须允许。仍禁止同源、表单和顶层导航。
+    "sandbox allow-scripts allow-popups allow-downloads" + (opts.desktop ? "" : " allow-modals"),
     "default-src 'none'",
     `style-src 'unsafe-inline'${assetSrc}`,
     `script-src 'unsafe-inline'${assetSrc}`,
@@ -850,6 +1015,28 @@ export function buildShareHtmlCsp(
   ];
   return directives.join("; ");
 }
+
+// macOS 壳的 WKWebView 不处理 window.print()。仅在响应中提供页内指引，不开放原生弹窗或桌面桥接。
+const DESKTOP_PRINT_HINT = `<script>
+window.print = function () {
+  if (!document.body || document.querySelector("dialog[data-ownward-print][open]")) return;
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("data-ownward-print", "");
+  dialog.style.cssText = "max-width:min(24rem,80vw);padding:20px;border:none;border-radius:10px;line-height:1.6";
+  const message = document.createElement("p");
+  message.textContent = "桌面端无法直接打印。" + (window === window.top
+    ? "请按 ⌥⌘O 在浏览器中打开此页，再点打印或按 ⌘P 保存为 PDF。"
+    : "请在预览上方点「新标签打开」，在新窗口按 ⌥⌘O 用浏览器打开，再按 ⌘P 打印或保存为 PDF。");
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "知道了";
+  close.onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.append(message, close);
+  document.body.append(dialog);
+  dialog.showModal();
+};
+</script>`;
 
 /** 独立打开 SVG 子资源时的只读沙箱 CSP（禁脚本、无 allow-same-origin）。 */
 export function buildShareSvgCsp(): string {
@@ -1043,7 +1230,7 @@ function assertShareUpdateOwnership(
 
 export function publishShare(
   input: PublishShareInput,
-  opts: { root?: string; dataRoot?: string; now?: number; baseUrl?: string } = {},
+  opts: { root?: string; dataRoot?: string; now?: number; baseUrl?: string; timeZone?: string } = {},
 ): PublishShareResult {
   const hasHtml = typeof input.html === "string" && input.html.trim().length > 0;
   const hasSource = typeof input.sourcePath === "string" && input.sourcePath.trim().length > 0;
@@ -1125,9 +1312,18 @@ export function publishShare(
     }
 
     let expiresAt = cur.expiresAt;
-    if (input.expiresDays !== undefined) {
-      const expiresDays = Number.isFinite(input.expiresDays) ? input.expiresDays : 30;
-      expiresAt = expiresDays > 0 ? new Date(nowMs + expiresDays * DAY_MS).toISOString() : null;
+    if (input.expiresAt !== undefined || input.expiresDays !== undefined) {
+      const expRes = resolveShareExpiryPatch(
+        {
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+          ...(input.expiresDays !== undefined ? { expiresDays: input.expiresDays } : {}),
+        },
+        cur.expiresAt,
+        nowMs,
+        opts.timeZone,
+      );
+      if (expRes.ok === false) throw new Error(expRes.msg);
+      if (expRes.changed) expiresAt = expRes.expiresAt ?? null;
     }
 
     const prevRevision = normalizeShareRevision(cur.revision);
@@ -1210,7 +1406,8 @@ export function publishShare(
     }
 
     const pathPart = sharePathFor(nextVis, updatedEntry.token);
-    const url = opts.baseUrl ? `${opts.baseUrl.replace(/\/+$/, "")}${pathPart}` : workbenchUrl(pathPart);
+    const plainUrl = opts.baseUrl ? `${opts.baseUrl.replace(/\/+$/, "")}${pathPart}` : workbenchUrl(pathPart);
+    const url = shareDirectUrlFor(plainUrl, nextVis, plainPasscode);
     return {
       action: "updated",
       entry: updatedEntry,
@@ -1218,6 +1415,7 @@ export function publishShare(
       previousRevision: prevRevision,
       revisionsCount: keptRevs.length,
       url,
+      plainUrl,
       localPath: join(staged.finalDir, staged.entryName),
       visibilityLabel: shareVisibilityLabel(nextVis),
       visibilityChanged,
@@ -1275,9 +1473,30 @@ export function publishShare(
     : "";
   const summary = explicitSummary || staged.extractedSummary;
 
-  const rawExpire = input.expiresDays ?? (typeof cfg.share?.defaultExpireDays === "number" ? cfg.share.defaultExpireDays : 30);
-  const expiresDays = Number.isFinite(rawExpire) ? rawExpire : 30;
-  const expiresAt = expiresDays > 0 ? new Date(nowMs + expiresDays * DAY_MS).toISOString() : null;
+  let expiresAt: string | null;
+  if (input.expiresAt !== undefined || input.expiresDays !== undefined) {
+    const expRes = resolveShareExpiryPatch(
+      {
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        ...(input.expiresDays !== undefined ? { expiresDays: input.expiresDays } : {}),
+      },
+      null,
+      nowMs,
+      opts.timeZone,
+    );
+    if (expRes.ok === false) {
+      try {
+        const realRoot = realpathSync(root);
+        safeRemoveShareRelDir(realRoot, relDir);
+      } catch { /* ignore */ }
+      throw new Error(expRes.msg);
+    }
+    expiresAt = expRes.expiresAt ?? null;
+  } else {
+    const rawExpire = typeof cfg.share?.defaultExpireDays === "number" ? cfg.share.defaultExpireDays : 30;
+    const expiresDays = Number.isFinite(rawExpire) ? rawExpire : 30;
+    expiresAt = expiresDays > 0 ? new Date(nowMs + expiresDays * DAY_MS).toISOString() : null;
+  }
   const source = normalizeSource(input.source, input.roleId, input.taskId);
 
   const entry: ShareEntry = {
@@ -1318,13 +1537,15 @@ export function publishShare(
   }
 
   const pathPart = sharePathFor(visibility, token);
-  const url = opts.baseUrl ? `${opts.baseUrl.replace(/\/+$/, "")}${pathPart}` : workbenchUrl(pathPart);
+  const plainUrl = opts.baseUrl ? `${opts.baseUrl.replace(/\/+$/, "")}${pathPart}` : workbenchUrl(pathPart);
+  const url = shareDirectUrlFor(plainUrl, visibility, plainPasscode);
   return {
     action: "created",
     entry,
     revision: 1,
     revisionsCount: 0,
     url,
+    plainUrl,
     localPath: join(staged.finalDir, staged.entryName),
     visibilityLabel: shareVisibilityLabel(visibility),
     ...(plainPasscode ? { passcode: plainPasscode } : {}),
@@ -1338,7 +1559,7 @@ function buildAdminItem(
   const visibility = normalizeShareVisibility(entry.visibility);
   const expired = isShareExpired(entry, opts.now);
   const pathPart = sharePathFor(visibility, entry.token);
-  const url = opts.base ? `${opts.base}${pathPart}` : workbenchUrl(pathPart);
+  const plainUrl = opts.base ? `${opts.base}${pathPart}` : workbenchUrl(pathPart);
   let dirFlag = entry.isDir === true || entry.entry.includes("/");
   if (entry.isDir === undefined && !dirFlag) {
     try {
@@ -1349,6 +1570,7 @@ function buildAdminItem(
   const previewPath = `${pathPart}${dirFlag ? "/" : ""}?preview=1`;
   const hasPasscode = Boolean(entry.passcodeHash);
   const passcode = hasPasscode ? decryptSharePasscode(entry.passcodeCipher, entry.token, opts.dataRoot) : null;
+  const url = shareDirectUrlFor(plainUrl, visibility, passcode);
   const revision = normalizeShareRevision(entry.revision);
   const revisions: ShareRevisionAdminItem[] = (entry.revisions ?? []).map((r) => ({
     revision: normalizeShareRevision(r.revision),
@@ -1371,6 +1593,7 @@ function buildAdminItem(
     visibility,
     visibilityLabel: shareVisibilityLabel(visibility),
     url,
+    plainUrl,
     path: pathPart,
     previewPath,
     isDir: dirFlag,
@@ -1515,7 +1738,7 @@ export function listAdminShares(opts: {
 export function updateShare(
   token: string,
   patch: UpdateShareInput,
-  opts: { root?: string; dataRoot?: string; now?: number; baseUrl?: string } = {},
+  opts: { root?: string; dataRoot?: string; now?: number; baseUrl?: string; timeZone?: string } = {},
 ): { ok: true; share: ShareAdminItem; generatedPasscode?: boolean } | { ok: false; status: number; msg: string } {
   if (!SHARE_TOKEN_RE.test(token)) return { ok: false, status: 400, msg: "无效的分享 ID" };
   const root = shareRoot(opts.root);
@@ -1587,19 +1810,9 @@ export function updateShare(
     generatedPasscode = true;
   }
 
-  if (patch.permanent === true || patch.expiresAt === null || patch.expiresDays === 0) {
-    cur.expiresAt = null;
-  } else if (typeof patch.extendDays === "number" && Number.isFinite(patch.extendDays) && patch.extendDays > 0) {
-    const curMs = cur.expiresAt ? Date.parse(cur.expiresAt) : NaN;
-    const baseMs = Number.isFinite(curMs) && curMs > now ? curMs : now;
-    cur.expiresAt = new Date(baseMs + Math.floor(patch.extendDays) * DAY_MS).toISOString();
-  } else if (typeof patch.expiresDays === "number" && Number.isFinite(patch.expiresDays) && patch.expiresDays > 0) {
-    cur.expiresAt = new Date(now + Math.floor(patch.expiresDays) * DAY_MS).toISOString();
-  } else if (typeof patch.expiresAt === "string" && patch.expiresAt.trim()) {
-    const ms = Date.parse(patch.expiresAt);
-    if (!Number.isFinite(ms)) return { ok: false, status: 400, msg: "无效的过期时间" };
-    cur.expiresAt = new Date(ms).toISOString();
-  }
+  const expRes = resolveShareExpiryPatch(patch, cur.expiresAt, now, opts.timeZone);
+  if (expRes.ok === false) return expRes;
+  if (expRes.changed) cur.expiresAt = expRes.expiresAt ?? null;
 
   cur.updatedAt = new Date(now).toISOString();
   index.items[idx] = cur;
@@ -1929,6 +2142,7 @@ export function resolveShareRequest(
     ownerAuthed?: boolean;
     passcodeCookie?: string;
     previewMode?: boolean;
+    desktop?: boolean;
     assetGrant?: { kind: "a" | "p"; grant: string };
     now?: number;
     requestOrigin?: string;
@@ -2127,6 +2341,7 @@ export function resolveShareRequest(
         html = injectDirectoryAssetBase(html, baseHref);
         const assetPrefix = origin ? `${origin}${grantRootPath}` : undefined;
         csp = buildShareHtmlCsp(assetPrefix, {
+          desktop: opts.desktop,
           allowFrame: previewAllowed,
           allowBaseUri: true,
           allowAssetConnect: true,
@@ -2134,17 +2349,21 @@ export function resolveShareRequest(
       } else {
         const assetPrefix = origin ? `${origin}${canonicalBasePath}/` : undefined;
         csp = buildShareHtmlCsp(assetPrefix, {
+          desktop: opts.desktop,
           allowFrame: previewAllowed,
           allowAssetConnect: isDir,
         });
       }
-      bin = Buffer.from(html, "utf8");
+      bin = Buffer.from(opts.desktop ? html + DESKTOP_PRINT_HINT : html, "utf8");
     } else {
       csp = ext === ".svg" ? buildShareSvgCsp() : undefined;
       bin = readFileSync(realTarget);
     }
 
-    const etag = `"sh-r${normalizeShareRevision(entry.revision)}-${createHash("sha256").update(bin).digest("hex").slice(0, 16)}"`;
+    // 同一 HTML 的直链和预览策略不同；沙箱变更时也不能 304 复用旧 CSP。
+    const hash = createHash("sha256").update(bin);
+    if (isHtml && csp) hash.update("\0").update(csp);
+    const etag = `"sh-r${normalizeShareRevision(entry.revision)}-${hash.digest("hex").slice(0, 16)}"`;
     const noStore = isAssetReq || needsAssetGrant;
 
     return {
@@ -2238,7 +2457,7 @@ export function registerShareTools(): void {
     kinds: ["task", "org-main"],
     description: [
       "将非项目类产出（调研报告、数据对比、专题分析、复盘简报、可视化展示等）以自包含 HTML 发布到 Ownward share 目录，返回按权限档位区分的分享链接：",
-      "- passcode（默认）：凭码访问（/share/code/<token>），自动生成 6 位访问码、单页隔离，不暴露 Ownward 主令牌；",
+      "- passcode（默认）：凭码访问（直达链接 /share/code/<token>#code=<passcode>，点击一步自动解锁并清理地址栏，同时保留纯链 /share/code/<token> 与明文访问码用于兼容场景；单页隔离，不暴露 Ownward 主令牌）；",
       "- link：持链免登（/share/link/<token>），适合公开或直接外发；",
       "- private：私密分享（/share/private/<token>），仅工作台本人已登录可查看。",
       "【重要·修改默认原地更新】：",
@@ -2246,7 +2465,7 @@ export function registerShareTools(): void {
       "- **仅当用户明确要求「另出一版 / 保留旧版 / 单独新链」时**，才省略 share_id 新建链接；",
       "- 若不记得原 share_id，先调 list_shares({ scope: \"current\" }) 获取，绝不要瞎猜或传其他任务的 share_id。",
       "与具体代码项目直接相关的文档/设计仍应写入对应项目目录或项目知识库的 .md 文件，不要滥用此工具。",
-      "请提供 html（完整自包含 HTML 字符串，内联 CSS/JS 且适配手机与桌面端）或 source_path（工作区内已生成的 .html 文件或静态站点目录）。回传给用户时：原地更新请标明「已更新原链接（vN）」；新建请附链接并注明可见性（「凭码」「免登」或「私密」；凭码需附访问码与有效期）。",
+      "请提供 html（完整自包含 HTML 字符串，内联 CSS/JS 且适配手机与桌面端）或 source_path（工作区内已生成的 .html 文件或静态站点目录）。回传给用户时：原地更新请标明「已更新原链接（vN）」；新建请直接附上工具返回的带码直达链接 url，并注明可见性（「凭码」「免登」或「私密」；凭码一并附上访问码与有效期，点链自动填入无需手输）。",
     ].join("\n"),
     inputSchema: {
       type: "object",
@@ -2265,7 +2484,8 @@ export function registerShareTools(): void {
           description: "可选：新建时默认 passcode；原地更新时建议省略以保持原权限与访问码不变，仅在明确要求切换权限时传入",
         },
         passcode: { type: "string", description: "可选：仅 visibility=passcode 时生效，自定义 4–32 位访问码；原地更新时不传则保留原访问码与访客会话" },
-        expires_days: { type: "integer", description: "可选：有效天数（新建默认 30，0 表示永久有效；原地更新时不传则保留原有效期）" },
+        expires_days: { type: "integer", description: "可选：从当前起算的有效天数（新建默认 30，0 表示永久有效；原地更新时直接覆盖原有效期，不传则保留）" },
+        expires_at: { type: "string", description: "可选：直接指定到期日期或 ISO 时间（如 2027-01-15 或 2027-01-15T18:00:00+08:00；传 permanent 表示永久有效；须晚于当前时间）" },
       },
       additionalProperties: false,
     },
@@ -2277,6 +2497,12 @@ export function registerShareTools(): void {
           ? rawVis
           : undefined;
         const shareId = typeof args.share_id === "string" ? args.share_id.trim() : "";
+        const rawExpiresAt = args.expires_at;
+        const parsedExpiresAt = rawExpiresAt === null
+          ? null
+          : typeof rawExpiresAt === "string"
+            ? (rawExpiresAt.trim().toLowerCase() === "permanent" ? null : rawExpiresAt)
+            : undefined;
         const res = publishShare({
           ...(shareId ? { shareId } : {}),
           ...(typeof args.title === "string" ? { title: args.title } : {}),
@@ -2289,13 +2515,18 @@ export function registerShareTools(): void {
           ...(visibility ? { visibility } : {}),
           ...(typeof args.passcode === "string" ? { passcode: args.passcode } : {}),
           ...(typeof args.expires_days === "number" ? { expiresDays: args.expires_days } : {}),
+          ...(parsedExpiresAt !== undefined ? { expiresAt: parsedExpiresAt } : {}),
           ...(ctx.source ? { source: ctx.source, callerSource: ctx.source } : {}),
           callerIsOrgMain: ctx.isOrgMain,
           allowedTaskIds: ctx.allowedTaskIds,
           allowedShareIds: ctx.allowedShareIds,
         });
-        const expText = res.entry.expiresAt ? `有效期至 ${res.entry.expiresAt.slice(0, 10)}` : "永久有效";
-        const codePart = res.passcode ? `（访问码：${res.passcode}，${expText}）` : `（${expText}）`;
+        const expText = res.entry.expiresAt ? `有效期至 ${formatShareDateInTz(res.entry.expiresAt)}` : "永久有效";
+        const codePart = res.passcode
+          ? `（访问码：${res.passcode}，点链免输，${expText}）`
+          : res.entry.visibility === "passcode"
+            ? `（历史访问码仅存哈希，需手动输入或重置，${expText}）`
+            : `（${expText}）`;
         const revTag = `v${res.revision}`;
         const unchangedNote = !res.visibilityChanged && !res.passcodeChanged ? "，原链接、权限与访问码保持不变" : "";
         const updateNotice = res.action === "updated"
@@ -2311,6 +2542,8 @@ export function registerShareTools(): void {
           share_id: res.entry.token,
           token: res.entry.token,
           url: res.url,
+          plain_url: res.plainUrl,
+          direct_url: res.url,
           local_path: res.localPath,
           visibility: res.entry.visibility,
           visibility_label: res.visibilityLabel,

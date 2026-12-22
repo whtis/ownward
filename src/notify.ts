@@ -102,13 +102,17 @@ export async function notify(text: string, opts: NotifyOptions = {}): Promise<bo
 
   // 2. 飞书：只接 act 级，且发成带上下文和按钮的卡片（离开电脑也能当场处理）
   if (decision.lark) {
-    const { sendNoticeCard } = await import("./lark-cards.ts");
+    const [{ sendNoticeCard }, { resolveAssistantLarkBot, resolveBotForTask }] = await Promise.all([
+      import("./lark-cards.ts"),
+      import("./lark-bots.ts"),
+    ]);
+    const bot = opts.taskId ? resolveBotForTask(opts.taskId) : resolveAssistantLarkBot();
     const id = await sendNoticeCard({
       text,
       context: opts.context || [],
       actions: opts.actions?.length ? opts.actions : target.link ? [{ text: "打开", url: target.link, primary: true }] : [],
       source,
-    });
+    }, bot ? { profile: bot.profile, ownerOpenId: bot.ownerOpenId } : undefined);
     if (id) channels.push("lark");
   }
 

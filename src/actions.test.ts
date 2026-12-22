@@ -88,7 +88,7 @@ test("/api/actions/state 批量端点：ids 优先、空/超量/坏 state 被挡
     const actions = JSON.stringify(join(import.meta.dir, "actions.ts")),
       wb = JSON.stringify(join(import.meta.dir, "workbench.ts")),
       script = `const{openAction,listActions}=await import(${actions});const base={kind:"review",source:"github",title:"x",reason:"x",ref:{}};` +
-        `for(const id of["a","b","c"])openAction({id,...base});` +
+        `for(const id of["a","b","c","runner-uncertain:t","memory:candidates","memory:goals:2000-W01"])openAction({id,...base});` +
         `const{handleWorkbench}=await import(${wb});` +
         `const post=async(body)=>{const u=new URL("http://localhost/api/actions/state");` +
         `const r=await handleWorkbench(new Request(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}),u);` +
@@ -97,6 +97,9 @@ test("/api/actions/state 批量端点：ids 优先、空/超量/坏 state 被挡
         `out.badState=await post({ids:["a"],state:"nope"});` +
         `out.empty=await post({ids:[],state:"resolved"});` +
         `out.tooMany=await post({ids:Array.from({length:501},(_,i)=>"x"+i),state:"resolved"});` +
+        `out.mixed=await post({ids:["memory:candidates","b"],state:"resolved"});` +
+        `out.unsafe=await post({ids:["runner-uncertain:t","b"],state:"resolved"});` +
+        `out.past=await post({id:"memory:goals:2000-W01",state:"resolved"});` +
         `out.partial=await post({ids:["a","ghost"],state:"resolved"});` +
         // ids 与 id 同时给：ids 优先，b 不应被动到
         `out.idsWin=await post({ids:["c"],id:"b",state:"dismissed"});` +
@@ -110,6 +113,10 @@ test("/api/actions/state 批量端点：ids 优先、空/超量/坏 state 被挡
     expect(r.empty.status).toBe(400);
     expect(r.tooMany.status).toBe(400);
     expect(r.noId.status).toBe(400);
+    expect(r.unsafe.status).toBe(400);
+    expect(r.mixed.status).toBe(400);
+    expect(r.past.body.ok).toBe(false);
+    expect(by("memory:goals:2000-W01").state).toBe("open");
     expect(r.partial.body).toMatchObject({ ok: true, changed: 1 });
     expect(r.partial.body.msg).toContain("已不在待办中");   // 不假装两条都成功
     expect(r.idsWin.body).toMatchObject({ ok: true, changed: 1 });

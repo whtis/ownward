@@ -3,22 +3,23 @@
 import { expect, test } from "bun:test";
 import { useDomHarness } from "../../test/dom-harness.ts";
 
-const { win, act, sleep } = useDomHarness({
+const { win, act, sleep, click, btnByText, inputValue } = useDomHarness({
   url: "http://127.0.0.1:4517/next/?tab=work&item=x&drawer=task",
 });
 
 const MSGS = [{ role: "user", text: "q1" }, { role: "assistant", text: "a1" }, { role: "user", text: "q2 在 /Users/alice/x" }, { role: "assistant", text: "a2" }];
+const titleInput = () => document.querySelector<HTMLInputElement>("#nx-share-title")!;
 
 test("分享浮层：默认最近一问一答；点选切换；全不选后提示去选；画不出来照实说", async () => {
   const { openShare, closeShare } = await import("./ShareSheet.tsx");
   // 模拟一个没有图片剪贴板的浏览器（happy-dom 自带 ClipboardItem）
   const ci = (win as any).ClipboardItem; delete (win as any).ClipboardItem;
-  await act(async () => { openShare({ title: "登录页闪退", project: "app", provider: "claude", messages: MSGS as any, omitted: 0 }); await sleep(10); });
+  await act(async () => { openShare({ project: "app", provider: "claude", messages: MSGS, omitted: 0 }); await sleep(10); });
   const root = document.querySelector(".nx-share")!;
   expect(root).not.toBeNull();
   const picked = () => [...root.querySelectorAll('.nx-share-msg[data-picked="true"] .nx-share-txt')].map((x) => x.textContent);
   expect(picked()).toEqual(["q2 在 /Users/alice/x", "a2"]);
-  expect((root.querySelector("#nx-share-title") as HTMLInputElement).value).toBe("登录页闪退");
+  expect(titleInput().value).toBe("q2 在 ~/x");
   expect((root.querySelector('input[type="checkbox"]') as HTMLInputElement).checked).toBe(true);   // 脱敏默认开
   await act(async () => { (root.querySelectorAll(".nx-share-msg")[0] as HTMLElement).click(); await sleep(5); });
   expect(picked()).toEqual(["q1", "q2 在 /Users/alice/x", "a2"]);
@@ -32,10 +33,42 @@ test("分享浮层：默认最近一问一答；点选切换；全不选后提�
   expect(btns).toContain("下载 PNG");
   await act(async () => { ([...root.querySelectorAll("button")].find((b) => b.textContent === "全不选") as HTMLElement).click(); await sleep(5); });
   expect(picked()).toEqual([]);
+  expect(titleInput().value).toBe("");
   expect(root.querySelector(".nx-share-preview")?.textContent).toContain("左边选几条消息");
   await act(async () => { closeShare(); });
   (win as any).ClipboardItem = ci;
   expect(document.querySelector(".nx-share")).toBeNull();
+});
+
+test("多轮分享：跟随划选、点选和单独回复，手填或清空后不再覆盖，重开重新取题", async () => {
+  const { openShare, closeShare } = await import("./ShareSheet.tsx");
+  const messages = [
+    { role: "user", text: "https://example.org/share/private/old\n更新活动报名链接" },
+    { role: "assistant", text: "报名链接已更新" },
+    { role: "user", text: "汇总接口是什么？" },
+    { role: "assistant", text: "汇总接口是 **weekly-summary**。\n\n## 超时原因\n还需排查。" },
+  ];
+  const switchTo = (label: string) => click(btnByText(document, label));
+  try {
+    await act(() => openShare({ messages, omitted: 20, fragments: [{ role: "assistant", text: "## 超时原因", partial: true }] }));
+    expect(titleInput().value).toBe("超时原因");
+    await switchTo("改成点选消息");
+    expect(titleInput().value).toBe("汇总接口是什么");
+    await click('.nx-share-msg[data-role="user"][data-picked="true"]');
+    expect(titleInput().value).toBe("汇总接口是 weekly-summary");
+    await switchTo("回到划选的那段");
+    expect(titleInput().value).toBe("超时原因");
+    await inputValue(titleInput(), "我写的标题");
+    await switchTo("改成点选消息");
+    expect(titleInput().value).toBe("我写的标题");
+    await inputValue(titleInput(), "");
+    await switchTo("回到划选的那段");
+    expect(titleInput().value).toBe("");
+    await act(() => openShare({ messages: [{ role: "user", text: "如何导出图片？" }, { role: "assistant", text: "点下载 PNG" }] }));
+    expect(titleInput().value).toBe("如何导出图片");
+  } finally {
+    await act(() => closeShare());
+  }
 });
 
 test("划选分享：只处理当前对话正文，点击保留选区并打开预览，清除选区后收起", async () => {
@@ -69,7 +102,7 @@ test("划选分享：只处理当前对话正文，点击保留选区并打开�
   });
   const button = () => root.querySelector<HTMLButtonElement>('[data-act="share-selection"]');
   try {
-    await act(async () => { render(h(SelectionShare, { scroll: { current: root }, context: () => ({ title: "测试", messages: MSGS as any }) }), host); });
+    await act(async () => { render(h(SelectionShare, { scroll: { current: root }, context: () => ({ messages: MSGS }) }), host); });
     await select(outside.firstChild!, 0, 2);
     expect(button()).toBeNull();
     await select(message.querySelector("b")!.firstChild!, 0, 2);
@@ -104,6 +137,7 @@ test("划选分享：只处理当前对话正文，点击保留选区并打开�
     expect(down.defaultPrevented).toBe(true);
     await act(async () => { button()!.click(); await sleep(25); });
     expect(document.querySelector(".nx-share-txt")?.textContent).toBe("只选这段");
+    expect(titleInput().value).toBe("只选这段");
     await act(async () => { closeShare(); });
 
     const report = document.createElement("div");
@@ -114,6 +148,7 @@ test("划选分享：只处理当前对话正文，点击保留选区并打开�
     expect(button()).not.toBeNull();
     await act(async () => { button()!.click(); await sleep(25); });
     expect(document.querySelector(".nx-share-txt")?.textContent).toBe("结论");
+    expect(titleInput().value).toBe("结论");
 
     const collapsed = message.querySelector<HTMLElement>(".nx-msg-text")!;
     collapsed.dataset.clamp = "true";

@@ -3,7 +3,7 @@
 // 工作台待处理件数与角色定时任务状态收成顶部单行直达条，不再和「工作」页或「定时排期」页签重复铺两遍。
 // 由 app.tsx import() 懒加载（单独一个 chunk）；Projects 等导出仍供大管家今日简报复用。
 import { useEffect, useState } from "preact/hooks";
-import { postResult } from "../api.ts";
+import { getJSON, postResult } from "../api.ts";
 import { dayKey } from "../calendar/model.ts";
 import { useCalendar, useNow } from "../calendar/store.ts";
 import { safeUrl } from "../conversation/md.ts";
@@ -24,7 +24,7 @@ import {
   activeShiftRows, doneToday, isGoalsAction, needsSummary, nextMeetingIn, type NeedsSummary, personalNeeds, PROJECTS_SHOW, projectParts, projectRows,
   scheduleRows, tzCity, type ProjectRow, type WorkItemX,
 } from "./model.ts";
-import { NeedsYou } from "./NeedsYou.tsx";
+import { alertDelayed, NeedsYou } from "./NeedsYou.tsx";
 import { openReportDraft, ReportDraftDialog } from "./ReportDraftDialog.tsx";
 import { loadToday, meetings, setActionState, today } from "./store.ts";
 
@@ -87,27 +87,62 @@ export function QuickNote() {
 
 /* ---------------- 待你审的草稿 ---------------- */
 
+type GoalPreview = { ok: boolean; msg?: string; week: string; version: string; text: string };
+
 function DraftGoals({ a }: { a: ActionView }) {
+  const [draft, setDraft] = useState<GoalPreview | null>(null);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    setError("");
+    void getJSON<GoalPreview>("/api/today/goals").then((r) => {
+      if (!alive) return;
+      if (!r?.ok || a.id !== "memory:goals:" + r.week) { setError(r?.msg || t("周次已变动，请刷新核对")); return; }
+      setDraft(r);
+      setText(r.text);
+    }, () => { if (alive) setError(t("读取失败，请打开笔记核对")); });
+    return () => { alive = false; };
+  }, [a.id, reload]);
+  const valid = !!text.replace(/[\s*-]/g, "") && text.length <= 32_000;
   const confirm = async () => {
-    const r = await postResult("/api/memory/goals/confirm", {});
-    toast(r.ok ? (r as { msg?: string }).msg || t("已确认本周目标") : r.msg, r.ok ? "info" : "bad");
-    await loadToday({ quiet: true });
+    if (!draft || busy || !valid) return;
+    setError("");
+    setBusy(true);
+    const r = await postResult<{ msg?: string }>("/api/memory/goals/confirm", { week: draft.week, version: draft.version, text });
+    if (r.ok) {
+      toast(r.msg || t("已确认本周目标"));
+      await loadToday({ quiet: true });
+    } else setError(r.msg || t("操作失败"));
+    setBusy(false);
   };
   return (
-    <Card glyph="doc" dataKind="goals" title={a.title} why={a.reason}
+    <Card glyph="doc" dataKind="goals" title={a.title} why={draft ? draft.week + dot + t("每行一个目标，确认后存为 goals.md 待办，历史目标保留") : a.reason}
       acts={<>
+        {draft && <button type="button" class="nx-btn sm primary" disabled={busy || !valid} onClick={confirm}>{t(text === draft.text ? "确认本周目标" : "保存并确认")}</button>}
         {a.ref?.note && <button type="button" class="nx-btn sm" onClick={() => navigate(noteRoute(String(daemonState.value?.vaultRoot || ""), a.ref.note!))}>{t("打开笔记")}</button>}
-        <button type="button" class="nx-btn sm" onClick={confirm}>{t("沿用上周目标")}</button>
-        <ConfirmButton cls="nx-btn sm ghost" label={t("本周不提醒")} ask={t("这周不再提醒确认目标？")} onConfirm={() => setActionState(a.id, "dismissed")} />
-      </>} />
+        {error && <ConfirmButton label={t("重新读取")} ask={t("重新读取会放弃本页修改，继续？")} onConfirm={() => { setDraft(null); setReload(reload + 1); }} />}
+        <ConfirmButton disabled={busy} cls="nx-btn sm ghost" label={t("本周不提醒")} ask={t("仅关闭本周提醒，不会保存修改。继续？")} onConfirm={() => setActionState(a.id, "dismissed")} />
+      </>}>
+      {draft && <textarea class="nx-td-edit" aria-label={t("本周目标")} rows={Math.min(9, Math.max(3, text.split("\n").length + 1))} disabled={busy} value={text} onInput={(e) => { setText(e.currentTarget.value); setError(""); }} />}
+      {error && <div class="nx-td-err" role="alert">{error}</div>}
+    </Card>
   );
 }
 
 function DraftReport({ d }: { d: ReportDraftSummaryView }) {
   const [busy, setBusy] = useState(false);
   const docUrl = safeUrl(d.docUrl);
-  const statusText = d.status === "writing" ? t("写入中…") : t("草稿待审");
-  const why = [statusText, d.diffSummary, d.roleName, ageText(d.updatedAt, Date.now(), t)].filter(Boolean).join(dot);
+  const statusText = d.status === "writing"
+    ? t("正在写入飞书，完成后自动收口")
+    : d.lastError
+      ? t("写入未完成，待处理")
+      : t("草稿待审");
+  const todayKey = dayKey(Date.now(), currentTimeZone() || Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const stale = Date.parse(todayKey) - Date.parse(d.date) > 86_400_000;
+  const why = [stale && d.status === "pending" ? t("{0} 的旧草稿，请先核对日期和原文", d.date) : "", statusText, d.diffSummary, d.roleName, ageText(d.updatedAt, Date.now(), t)].filter(Boolean).join(dot);
 
   const approve = async () => {
     if (busy) return;
@@ -117,7 +152,7 @@ function DraftReport({ d }: { d: ReportDraftSummaryView }) {
         `/api/report-drafts/${encodeURIComponent(d.jobId)}/${encodeURIComponent(d.date)}/approve`,
         {},
       );
-      toast(r.ok ? (r.msg || t("已派发写入任务")) : (r.msg || t("派发失败")), r.ok ? "info" : "bad");
+      toast(r.ok ? (r.msg || t("已开始写入飞书，完成后自动收口")) : (r.msg || t("派发失败")), r.ok ? "info" : "bad");
       if (r.ok) await loadToday({ quiet: true });
     } finally {
       setBusy(false);
@@ -148,21 +183,24 @@ function DraftReport({ d }: { d: ReportDraftSummaryView }) {
       why={why}
       acts={
         <>
-          <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void openReportDraft(d.jobId, d.date)}>
-            {t("预览 / 编辑")}
-          </button>
-          {d.status === "writing" && d.writeTaskId ? (
-            <button type="button" class="nx-btn sm" onClick={() => navigate({ tab: "work", item: d.writeTaskId! })}>
-              {t("查看写入任务")}
+          {d.status === "writing" ? (
+            <button type="button" class="nx-btn sm" disabled={busy} onClick={() => void openReportDraft(d.jobId, d.date)}>
+              {t("预览 / 编辑")}
             </button>
           ) : (
-            <ConfirmButton
-              cls="nx-btn sm"
-              disabled={busy}
-              label={t("确认写入飞书文档")}
-              ask={t("将派发任务把这份已审阅草稿局部写入飞书文档并回读核验，确定？")}
-              onConfirm={approve}
-            />
+            <>
+              {!stale && <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void approve()}>
+                {busy ? t("写入中…") : d.lastError ? t("重试写入飞书") : t("写入飞书")}
+              </button>}
+              <button type="button" class={stale ? "nx-btn sm primary" : "nx-btn sm"} disabled={busy} onClick={() => void openReportDraft(d.jobId, d.date)}>
+                {t("预览 / 编辑")}
+              </button>
+            </>
+          )}
+          {d.writeTaskId && (d.status === "writing" || !!d.lastError) && (
+            <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ tab: "work", item: d.writeTaskId! })}>
+              {t("查看写入任务")}
+            </button>
           )}
           {docUrl && <a class="nx-btn sm ghost" href={safeUrl(d.docUrl)} target="_blank" rel="noopener">{t("打开原文档")}</a>}
           {d.sourceTaskId && (
@@ -171,7 +209,7 @@ function DraftReport({ d }: { d: ReportDraftSummaryView }) {
             </button>
           )}
           <span class="nx-spacer" />
-          <ConfirmButton cls="nx-btn sm ghost" disabled={busy} label={t("跳过")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
+          <ConfirmButton cls="nx-btn sm ghost" disabled={busy || d.status === "writing"} label={t("跳过")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
         </>
       }
     >
@@ -193,7 +231,8 @@ export function Drafts() {
 
   if (d.loading) return <ReportDraftDialog />;
   const reports = d.reportDrafts;
-  const goals = d.actions.filter((a) => isGoalsAction(a) && (a.state === "open" || a.state === "snoozed"));
+  // 一份滚动笔记只对应最新一周。最新卡已被推迟/关闭也不退回上一周。
+  const goals = d.actions.filter(isGoalsAction).sort((a, b) => b.id.localeCompare(a.id)).slice(0, 1).filter((a) => a.state === "open");
   if (!reports.length && !goals.length) return <ReportDraftDialog />;
   return (
     <>
@@ -283,7 +322,7 @@ export function RoutineReports() {
   };
   return (
     <section class="nx-td-sec" id="nx-td-routines" aria-labelledby="nx-td-routines-t">
-      <SectionHead id="nx-td-routines-t" label={t("定时任务")} count={rows.length}>
+      <SectionHead id="nx-td-routines-t" label={t("定时任务")} count={t("{0} 条启用规则", rows.length)}>
         <span class="nx-spacer" />
         <button type="button" class="nx-link nx-td-h2-act" onClick={() => navigate(TODAY_CALENDAR)}>{t("管理 ›")}</button>
       </SectionHead>
@@ -369,7 +408,7 @@ export function useTodayData() {
   // 行动项 / 货架变了服务端推 inbox（broadcastInbox）：跟着刷，不等 60s
   const rev = inboxRev.value;
   useEffect(() => { if (rev) void loadToday({ quiet: true }); }, [rev]);
-  const summary = d.loading ? EMPTY_NEEDS : needsSummary(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), pendingDecisions.value, d.actions, Date.now());
+  const summary = d.loading ? EMPTY_NEEDS : needsSummary(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => !alertDelayed(it)), pendingDecisions.value, d.actions, Date.now());
 
   return { data: d, summary };
 }
@@ -429,14 +468,15 @@ function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: {
 function Todos() {
   const { data: d, summary } = useTodayData();
   const [inlineWork, setInlineWork] = useState(false);
-  const shownSummary = inlineWork ? summary : personalNeeds(summary);
+  const personal = personalNeeds(summary);
+  const shownSummary = inlineWork ? summary : personal;
   const runningCount = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => it.column === "running" && (!it.family || it.family.latest === true)).length;
   return (
     <>
-      <OverviewStrip workNeeds={summary.work} workRunning={runningCount} inlineOpen={inlineWork} onToggleInline={() => setInlineWork((v) => !v)} />
+      <OverviewStrip workNeeds={summary.work - personal.work} workRunning={runningCount} inlineOpen={inlineWork} onToggleInline={() => setInlineWork((v) => !v)} />
       <div class="nx-td-layout">
         <div class="nx-td-col" aria-label={t("需要你处理")}>
-          <NeedsYou summary={shownSummary} loading={d.loading} error={!!d.errors.actions} boardError={inlineWork ? workError.value : ""} />
+          <NeedsYou summary={shownSummary} loading={d.loading} error={!!d.errors.actions} boardError={workError.value} />
           <Drafts />
         </div>
         <aside class="nx-td-col nx-td-side" aria-label={t("侧栏")}>

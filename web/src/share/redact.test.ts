@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { redact } from "./redact.ts";
 import { REDACT_EXACT, REDACT_SENTENCE } from "../../../test/share-redact-cases.ts";
 import { blocks, inline, wrap } from "./text.ts";
-import { cardKey, defaultPicks, fileName, pickables, toCard } from "./model.ts";
+import { cardKey, defaultPicks, defaultShareTitle, fileName, pickables, toCard } from "./model.ts";
 
 describe("脱敏（默认开）：预期表与旧 web 共用 test/share-redact-cases.ts（规则 12）", () => {
   test("一整句：路径 / key=value / Bearer / password 全遮", () => {
@@ -54,6 +54,36 @@ describe("选择逻辑", () => {
     expect(toCard(p, [4, 0]).map((x) => x.text)).toEqual(["q1", "a2"]);
   });
   test("文件名", () => { expect(fileName(new Date(2026, 10, 4, 9, 5))).toBe("ownward-20261104-0905.png"); });
+});
+
+describe("分享图默认标题", () => {
+  const reply = (text: string) => defaultShareTitle([{ role: "assistant", text }]);
+  test("从回复开头提取短标题，保留完整标识符，不拿下面的小标题", () => {
+    expect(reply("“汇总接口”就是周报平台的 **weekly-summary（按周统计报名人数）接口**。\n\n## 它是什么"))
+      .toBe("“汇总接口”就是周报平台的 weekly-summary");
+    expect(reply("好的。\n## `weekly-summary` 超时原因\n\n说明")).toBe("weekly-summary 超时原因");
+  });
+  test("跳过裸链接，Markdown 链接只用标签，先脱敏再截断", () => {
+    expect(reply("https://example.org/share/private/abc\n[报名人数](https://example.org/share/private/def) 如何计算？")).toBe("报名人数 如何计算");
+    expect(reply("为什么超时？资料见 https://example.org/report")).toBe("为什么超时");
+    expect(reply("https://example.org/report?ref=private")).toBe("");
+    expect(reply("[导出](https://example.org/report(123)/private/abc)")).toBe("");
+    expect(reply("这次使用的密钥 sk-" + "a".repeat(60) + "\n\n**新的调用方式**")).toBe("新的调用方式");
+  });
+  test("Markdown 标记隔开的密钥字段在取题前再次脱敏", () => {
+    expect(reply("**token**: abcdefghijklmnopqrstuvwxyz")).toBe("");
+    expect(reply("**Bearer** abcdefghijklmnopqrstuvwxyz\n\n授权说明")).toBe("授权说明");
+  });
+  test("空选区、纯链接、附件和代码块都不补入别处的标题", () => {
+    expect(defaultShareTitle([])).toBe("");
+    for (const s of ["<https://example.org/private/path>", "**www.example.org**", "/share/code/abc#code=123", "~~~ts\nconst key = 1\n~~~", "---\n…"]) {
+      expect(reply(s)).toBe("");
+    }
+    expect(defaultShareTitle([{ role: "user", text: "📎×1\n\n[附件]\n- /Users/alice/report.pdf (34KB)" }])).toBe("");
+  });
+  test("所选提问无主题时用同在图中的回答", () => {
+    expect(defaultShareTitle([{ role: "user", text: "继续" }, { role: "assistant", text: "## 排查步骤" }])).toBe("排查步骤");
+  });
 });
 
 test("评审 L6 cardKey：同长度不同内容的键不同；同内容同键；角色也算进去", () => {

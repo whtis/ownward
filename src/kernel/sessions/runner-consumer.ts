@@ -2,7 +2,9 @@ import { randomUUID } from "crypto";
 import { realpathSync, statSync } from "fs";
 import { isAbsolute, relative } from "path";
 import { expandCodexHome } from "../../sessions/provider-home.ts";
-import { RunnerClient } from "../../runner/client.ts";
+import { RunnerClient, type RunnerWriteGuard } from "../../runner/client.ts";
+import { stripCodexStdinHint } from "../../runner/codex-stderr.ts";
+import { cleanMessage } from "../observability/contracts.ts";
 import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { codexMcpOutputParts, contentImageUrls } from "../../runner/agent-images.ts";
 import type { DevMsg, ToolOutcome, TurnEnd } from "./types.ts";
@@ -95,7 +97,7 @@ export class RunnerSessionConsumer {
       return { released: response.body.released !== false, deferred: response.body.deferred === true };
     } finally { client.close(); }
   }
-  async submit(taskId: string, session: SessionRecord, kind: "start-run" | "resume-run" | "send-input" | "add-dir" | "set-access" | "set-options" | "new-session", input: unknown, identity?: RunnerCommandReceipt): Promise<RunnerCommandReceipt> {
+  async submit(taskId: string, session: SessionRecord, kind: "start-run" | "resume-run" | "send-input" | "add-dir" | "set-access" | "set-options" | "new-session", input: unknown, identity?: RunnerCommandReceipt, guard?: RunnerWriteGuard): Promise<RunnerCommandReceipt> {
     const receipt = { commandId: identity?.commandId ?? this.uuid(), runId: identity?.runId ?? this.uuid() };
     const expected = { ...receipt, kind, sessionId: session.id, providerId: session.providerId };
     const serialized = JSON.stringify(input);
@@ -124,7 +126,7 @@ export class RunnerSessionConsumer {
       } else {
         try {
           client = this.openClient();
-          const ack = await client.request("submit", { ...expected, input: serialized });
+          const ack = await client.request("submit", { ...expected, input: serialized }, undefined, guard);
           if (ack.kind !== "accepted" || (isTurnCommand(kind) && ack.body?.commandId !== receipt.commandId)) {
             throw new KernelMutationError("RUNNER_REQUEST_OUTCOME_UNKNOWN", "Runner 命令回执不一致", receipt, true);
           }
@@ -279,14 +281,39 @@ const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextToken
 export const DEFAULT_MESSAGE_TEXT_LIMIT = 64_000;
 /** 已正常 completed 的轮次里遗留的普通 stderr（如历史 journal 中 Codex 工具路由被策略拒单的 Rust tracing 行）：
  *  降级为温和 warning 并提炼人可读原因，不再挂大红失败框、带重试按钮或把主助手汇报翻盘成「没办成」。 */
-function formatCompletedStderrWarning(detail: string): string {
-  if (/codex_core::tools::router:/i.test(detail)) {
-    const rejected = detail.match(/rejected:\s*([^"`\\]+)/i)?.[1]?.trim();
+function formatCompletedStderrWarning(raw: string, detail: string): string {
+  if (/codex_core::tools::router:/i.test(raw)) {
+    const rejected = safeNoticeDetail(raw.slice(0, 4000).match(/rejected:\s*([^"`\\]+)/i)?.[1]?.trim() ?? "");
     return rejected
       ? `⚠️ Codex 工具执行提示（本轮已完成）：部分命令被安全策略拒绝（${rejected}），模型已改用其他方式继续`
       : "⚠️ Codex 工具执行提示（本轮已完成）：中途有命令被策略拒绝或执行失败，模型已改用其他方式继续";
   }
-  return `⚠️ stderr 诊断（本轮已完成）：${detail.slice(0, 500)}`;
+  return `⚠️ stderr 诊断（本轮已完成）：${detail}`;
+}
+
+// Codex 会先发 error.message，再在 turn.failed 里用 error: { message } 重发。
+// 只取约定的文本，不把请求头、堆栈或整个错误对象转成主助手回话。
+function noticeDiagnostic(body: Record<string, unknown>): string {
+  for (const field of [body.message, body.error, body.result, body.tail]) {
+    const value = field && typeof field === "object" ? (field as Record<string, unknown>).message : field;
+    if (typeof value !== "string" || !value.trim() || value.trim() === "[object Object]") continue;
+    if (body.category === "api_error" && /model is not supported when using Codex with a ChatGPT account/i.test(value)) {
+      return "Codex 提示当前 ChatGPT 账号不支持所选模型，请切换到可用模型后重试。";
+    }
+    return value;
+  }
+  return "";
+}
+
+function safeNoticeDetail(text: string): string {
+  // 先脱敏再截断，避免在 URL、密钥或多行凭据中间截断导致漏过滤。
+  if (text.length > 4096 || /^\s*(?:\{|\[\s*["{\[])|-----BEGIN .*PRIVATE KEY-----/i.test(text)) {
+    return "服务返回了诊断数据，详情已隐藏。";
+  }
+  return cleanMessage(text
+    .replace(/https?:\/\/\S+/gi, "[URL]")
+    .replace(/\b(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w.-]+/gi, "[REDACTED]")
+    .replace(/\b(?:authorization|cookie|password|passcode|api[_-]?key|[\w-]{0,48}token|secret)["']?\s*[:=][^\r\n]*/gi, "[REDACTED]"));
 }
 
 export class RunnerAgentStateProjector {
@@ -395,6 +422,7 @@ export class RunnerAgentStateProjector {
         // 跑了半天才死的（已经出过消息）不能说「没跑起来」：用户会去查启动参数，而真相是进程中途被杀（exit 143 = SIGTERM）
         const text = reason === "provider_busy" ? "⚠️ 这条没送到 agent：上一轮还没释放会话（消息已放回队列重发）"
           : event.type === "unknown-outcome" ? `⚠️ 这一轮结局未知${reason ? `：${reason}` : ""}——按原 commandId 查证后再决定重发`
+          : reason === "provider_result_error" ? `⚠️ ${PROVIDER_LABEL[this.session.providerId]} 执行失败，未返回可显示的原因。请检查账号和模型设置后重试。`
           : `⚠️ ${this.progressed.has(event.commandId) ? "这一轮中途退出" : "这一轮没跑起来"}${reason ? `：${reason}` : ""}${exit}`;
         this.messages.push({ role: "system", name: "error", text, ts: event.at });
       }
@@ -403,7 +431,7 @@ export class RunnerAgentStateProjector {
         if (stderrs) {
           for (const entry of stderrs) {
             entry.msg.name = "warning";
-            entry.msg.text = formatCompletedStderrWarning(entry.detail);
+            entry.msg.text = entry.detail;
           }
         }
       }
@@ -622,9 +650,14 @@ export class RunnerAgentStateProjector {
       const name = [server, tool].filter(Boolean).join("/") || "MCP";
       const isErr = item.status === "failed" || Boolean(item.error);
       if (isErr) {
-        const errDetail = typeof item.error === "string" ? item.error
+        let errDetail = typeof item.error === "string" ? item.error
           : item.error && typeof item.error === "object" && typeof item.error.message === "string" ? item.error.message
           : typeof item.error === "object" && item.error ? JSON.stringify(item.error) : "";
+        // MCP 的业务拒绝可能只有 status=failed，原因在 result.content 里，error 为 null。
+        if (!errDetail.trim()) {
+          const part = codexMcpOutputParts(item.result).find((p) => p.type === "text" && p.text.trim());
+          if (part?.type === "text") errDetail = part.text;
+        }
         this.messages.push({
           role: "tool",
           name: `⚠️ ${name}`,
@@ -650,8 +683,14 @@ export class RunnerAgentStateProjector {
    *  「用户对着死寂的会话不知道撞了限流」是 SELF.md 点名的血泪，投影层不许再吞。 */
   private applyNotice(body: any, at: string, commandId?: string): void {
     if (!body || typeof body !== "object" || typeof body.category !== "string") return;
-    const rawDetail = String(body.message ?? body.error ?? body.result ?? body.tail ?? "").replace(/\s+/g, " ");
-    const detail = rawDetail.slice(0, 500);
+    // 旧 Runner 已把启动提示写进 journal。按原始行处理，避免截断或合并空白后误删真正的诊断。
+    let diagnostic = noticeDiagnostic(body);
+    if (this.session.providerId === "codex" && body.source === "stderr" && (body.category === "provider_warning" || body.category === "stderr")) {
+      const remaining = stripCodexStdinHint(diagnostic);
+      if (remaining !== diagnostic && !remaining.trim()) return;
+      diagnostic = remaining;
+    }
+    const detail = safeNoticeDetail(diagnostic).replace(/\s+/g, " ").trim();
     // 空详情的 api_error 是旧 adapter 把未知 status 帧误标出来的（历史 journal 里还躺着一批）——
     // 没有任何可给用户看的内容，渲染出来只会让人以为坏了。真错误（限流/掉登录/带信息的
     // api_error）都有 detail，照常透出
@@ -698,19 +737,20 @@ export class RunnerAgentStateProjector {
     // 用户消息是在投影完事件后才按时间戳合并进 messages 的，若跨 commandId 去重，后续轮次再次撞上同一错误
     // （如 worktree 已清理的 cwd 报错、重复限流）会被静默吞掉，用户消息下面一片空白（2026-12-14 实撞）。
     const sameCommand = !!this.lastNotice && this.lastNotice.msg === last && this.lastNotice.commandId === commandId;
-    if (last && last.role === "system" && sameCommand) {
+    const name = informational ? undefined : bgCurrent ? "background" : warning ? "warning" : "error";
+    if (last && last.role === "system" && sameCommand && last.name === name) {
       const cleanPrev = last.text.replace(/^[⚠️⏳✅]\s*/, "");
       const cleanCur = text.replace(/^[⚠️⏳✅]\s*/, "");
       if (cleanPrev === cleanCur || (detail && (cleanPrev.includes(detail) || detail.includes(cleanPrev)))) {
         return;
       }
     }
-    const msg: DevMsg = { role: "system", ...(informational ? {} : { name: bgCurrent ? "background" : warning ? "warning" : "error" }), text, ts: at };
+    const msg: DevMsg = { role: "system", ...(name ? { name } : {}), text, ts: at };
     this.messages.push(msg);
     this.lastNotice = { msg, commandId };
     if (body.category === "stderr" && commandId) {
       const list = this.turnStderr.get(commandId) ?? [];
-      list.push({ msg, detail: rawDetail.slice(0, 4000) });
+      list.push({ msg, detail: formatCompletedStderrWarning(diagnostic, detail) });
       this.turnStderr.set(commandId, list);
     }
   }

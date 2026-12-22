@@ -30,7 +30,8 @@ struct MainShell: View {
     @State private var pendingDraftKey: String? = nil
     @State private var morePath: [Route] = []
     @State private var approvalCenter: ApprovalCenter
-    @State private var workBadgeCount = 0
+    @State private var badgeOrder = WorkSnapshotOrder(polling: true)
+    @State private var badgeItems: [WorkItem] = []
     @State private var showApprovalSheet = false
     @State private var showNew = false
     @State private var workFocus: WorkFocus?
@@ -99,18 +100,26 @@ struct MainShell: View {
             ))
     }
 
+    private func refreshWorkBadge() async -> Duration {
+        let request = badgeOrder.beginRequest()
+        if let board = try? await client.workItems(), !Task.isCancelled,
+           badgeOrder.receive(board, request: request) == .apply {
+            badgeItems = board.items
+        }
+        return .seconds(30)
+    }
+
     @ViewBuilder
     private var tabShell: some View {
-        let totalNeeds = max(workBadgeCount, Set(pendingSessionIds.filter { !$0.isEmpty }).count)
+        let totalNeeds = needsYouBadgeCount(badgeItems, pendingSessionIds: pendingSessionIds)
         TabView(selection: $tab) {
             Tab(AppTab.assistant.title, systemImage: AppTab.assistant.systemImage, value: .assistant) {
                 NavigationStack(path: $assistantPath) {
-                    AssistantView(
+                    ChatListView(
                         client: client,
-                        isRootTab: true,
-                        openItem: { id in if let r = itemRoute(id, view: .chat) { assistantPath.append(r) } },
-                        openDispatch: { assistantPath.append(.dispatch) },
-                        openNew: { presentOW { showNew = true } }
+                        pendingSessionIds: pendingSessionIds,
+                        open: { assistantPath.append($0) },
+                        newChat: { presentOW { showNew = true } }
                     )
                     .navigationDestination(for: Route.self) { destination($0, path: $assistantPath) }
                 }
@@ -122,10 +131,10 @@ struct MainShell: View {
                         client: client,
                         openTask: { workPath.append(.task($0)) },
                         openDispatch: { presentOW { showNew = true } },
-                        openRoles: { tab = .more; morePath = [.roles] },
+                        openChats: { query, archived in workPath.append(.chatSearch(query: query, archived: archived)) },
                         openThread: { workPath.append(.taskThread(id: $0, thread: $1)) },
                         openAssistant: { focus in
-                            if let focus, !focus.isEmpty { tab = .assistant; assistantPath = [.assistant(focus: focus)] }
+                            if let focus, !focus.isEmpty { workPath.append(.assistant(focus: focus)) }
                             else { tab = .assistant; assistantPath = [] }
                         },
                         pendingSessionIds: pendingSessionIds,
@@ -187,27 +196,21 @@ struct MainShell: View {
         .sheet(isPresented: $showNew) {
             NewSheet(client: client) { contact in
                 presentOW { showNew = false }
+                let draft: Route
                 switch contact.key {
                 case .assistant:
-                    tab = .assistant
-                    assistantPath = []
+                    draft = .draft(.assistant)
                 case .role(let id):
-                    let r = contact.role
-                    tab = .work
-                    workPath.append(.draft(.role(id: id, name: contact.name, sub: contact.sub, color: r.map(roleHue) ?? roleColor(contact.name))))
+                    draft = .draft(.role(id: id, name: contact.name, sub: contact.sub, color: contact.role.map(roleHue) ?? roleColor(contact.name)))
                 case .dir:
-                    tab = .work
-                    workPath.append(.dispatch)
+                    draft = .dispatch
                 }
+                if tab == .assistant { assistantPath.append(draft) }
+                else { workPath.append(draft) }
             }
         }
         .poll(id: "approval-center") { await approvalCenter.tick() }
-        .poll(id: "shell-work-badge") {
-            if let w = try? await client.workItems() {
-                workBadgeCount = needsYouBadgeCount(w.items, pendingSessionIds: pendingSessionIds)
-            }
-            return .seconds(30)
-        }
+        .poll(id: "shell-work-badge") { await refreshWorkBadge() }
         .task { await approvalCenter.stream() }
         .onAppear {
             guard let r = settings.routeAfterRebuild else { return }
@@ -268,6 +271,10 @@ struct MainShell: View {
     @ViewBuilder
     private func destination(_ route: Route, path: Binding<[Route]>) -> some View {
         switch route {
+        case .chatSearch(let query, let archived):
+            ChatListView(client: client, pendingSessionIds: pendingSessionIds, initialQuery: query, archiveOnly: archived,
+                         open: { path.wrappedValue.append($0) })
+                .toolbar(.hidden, for: .tabBar)
         case .task(let id):
             TaskDetailView(client: client, taskId: id) { nextId in
                 if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
@@ -305,16 +312,20 @@ struct MainShell: View {
             AssistantView(
                 client: client,
                 focusKey: focus ?? "",
-                isRootTab: false,
                 openItem: { id in if let r = itemRoute(id, view: .chat) { path.wrappedValue.append(r) } },
                 openDispatch: { path.wrappedValue.append(.dispatch) }
             )
         case .draft(let target):
             DraftView(client: client, target: target,
                       openAssistant: { tab = .assistant; assistantPath = [] }) { focus in
-                path.wrappedValue = []
-                tab = .work
-                workFocus = focus
+                guard path.wrappedValue.last == route else { return }
+                if case .id(let id) = focus, let route = itemRoute(id, view: .chat) {
+                    path.wrappedValue = replacingLast(path.wrappedValue, with: route)
+                } else {
+                    path.wrappedValue = []
+                    tab = .work
+                    workFocus = focus
+                }
             }
         case .notes:
             NotesView(

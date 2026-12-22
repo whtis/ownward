@@ -97,8 +97,9 @@ let auxAt = 0, auxP: Promise<void> | null = null;
 export function loadListAux(force = false): Promise<void> {
   if (auxP) return force ? auxP.then(() => loadListAux(true)) : auxP;
   if (!force && Date.now() - auxAt < 5_000) return Promise.resolve();
+  const before = pinned.peek();
   auxP = Promise.all([
-    getJSON<{ pinned?: PinnedView[] }>("/api/sessions/pinned").then((r) => { if (Array.isArray(r?.pinned)) pinned.value = r.pinned; }, () => { /* 留着上一份 */ }),
+    getJSON<{ pinned?: PinnedView[] }>("/api/sessions/pinned").then((r) => { if (pinned.peek() === before && Array.isArray(r?.pinned)) pinned.value = r.pinned; }, () => { /* 留着上一份 */ }),
     getJSON<{ dismissed?: Record<string, number> }>("/api/projects/dismissed").then((r) => { if (r?.dismissed && typeof r.dismissed === "object") dismissed.value = r.dismissed; }, () => { /* 同上 */ }),
   ]).then(() => { auxAt = Date.now(); }).finally(() => { auxP = null; });
   return auxP;

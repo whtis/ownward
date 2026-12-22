@@ -903,3 +903,17 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
     }
   });
 });
+
+test("今日排班取本地日界，保留凌晨记录、排除次日零点，间隔计划从真实下次运行起算", () => {
+  const root = makeTmp();
+  const nowMs = Date.parse("2026-12-22T04:00:00Z");
+  const svc = new ShiftService({ root, now: () => nowMs });
+  svc.create({ name: "巡检", prompt: "巡检", schedule: { kind: "every", everyMs: 12 * 3600_000 } });
+  const saved = svc.list();
+  saved[0]!.state.nextRunAtMs = Date.parse("2026-12-22T09:04:00Z");
+  saved[0]!.recentRuns = ["2026-12-21T15:59:00Z", "2026-12-21T16:00:00Z", "2026-12-22T16:00:00Z"]
+    .map(scheduledFor => ({ scheduledFor, runAt: scheduledFor, status: "ok" }));
+  saveShifts(saved, root);
+  const days = buildShiftCalendarOverview({ root, nowMs, from: "2026-12-22", days: 1, timezone: "Asia/Shanghai" });
+  expect(days.entries.map(x => x.scheduledFor)).toEqual(["2026-12-21T16:00:00Z", "2026-12-22T09:04:00.000Z"]);
+});

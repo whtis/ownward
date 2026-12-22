@@ -5,17 +5,20 @@ import { join } from "path";
 import { findAgentTool } from "./agent-tool-registry.ts";
 import { extractShareTokensFromText } from "./share-envelope.ts";
 import {
+  appendSharePasscodeHash,
   buildShareHtmlCsp,
   checkPasscodeRateLimit,
   decryptSharePasscode,
   deleteShare,
   deleteShares,
   encryptSharePasscode,
+  formatShareDateInTz,
   generateSharePasscode,
   listAdminShares,
   listSharesForContext,
   MAX_SHARE_REVISIONS,
   normalizeShareVisibility,
+  parseShareExpiresAt,
   parseShareRoutePath,
   pruneExpiredShares,
   publishShare,
@@ -27,6 +30,7 @@ import {
   SHARE_PASSCODE_COOKIE,
   SHARE_PASSCODE_REQUIRED_TEXT,
   SHARE_PRIVATE_DENIED_TEXT,
+  shareDirectUrlFor,
   sharePathFor,
   shareVisibilityLabel,
   signPasscodeCookie,
@@ -156,7 +160,8 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       );
 
       expect(pubA.entry.visibility).toBe("passcode");
-      expect(pubA.url).toBe(`https://own.example.com/share/code/${pubA.entry.token}`);
+      expect(pubA.plainUrl).toBe(`https://own.example.com/share/code/${pubA.entry.token}`);
+      expect(pubA.url).toBe(`https://own.example.com/share/code/${pubA.entry.token}#code=${pubA.passcode}`);
       expect(pubA.visibilityLabel).toBe("凭码");
       expect(pubA.passcode).toBeTruthy();
       expect(pubA.passcode!.length).toBe(6);
@@ -171,15 +176,21 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       const ownerView = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, now, requestOrigin: "https://own.example.com" });
       expect(ownerView.kind).toBe("file");
       if (ownerView.kind === "file") {
-        expect(ownerView.csp).toContain("sandbox allow-scripts");
+        expect(ownerView.csp).toContain("sandbox allow-scripts allow-popups allow-downloads allow-modals;");
         expect(ownerView.csp).not.toContain("allow-same-origin");
         expect(ownerView.csp).toContain("frame-ancestors 'none'");
       }
       // 资料库预览模式仅对 ownerAuthed 放行 frame-ancestors 'self'
-      const ownerPreview = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, previewMode: true, now });
+      const ownerPreview = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, previewMode: true, now, requestOrigin: "https://own.example.com" });
       expect(ownerPreview.kind).toBe("file");
       if (ownerPreview.kind === "file") {
         expect(ownerPreview.allowFrame).toBe(true);
+        expect(ownerPreview.csp).toContain("allow-modals");
+        expect(ownerPreview.csp).toContain("form-action 'none'");
+        if (ownerView.kind === "file") {
+          expect(ownerPreview.bin).toEqual(ownerView.bin);
+          expect(ownerPreview.etag).not.toBe(ownerView.etag);
+        }
         expect(ownerPreview.csp).toContain("frame-ancestors 'self'");
         expect(ownerPreview.csp).not.toContain("allow-same-origin");
       }
@@ -376,7 +387,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     });
     expect(page.kind).toBe("file");
     if (page.kind !== "file") throw new Error("expected file");
-    expect(page.csp).toContain("sandbox allow-scripts");
+    expect(page.csp).toContain("sandbox allow-scripts allow-popups allow-downloads allow-modals;");
     expect(page.csp).not.toContain("allow-same-origin");
     const html = Buffer.from(page.bin).toString("utf8");
     const baseMatch = html.match(/<base href="(\/share\/code\/[^"]+\/~a\/([^/"]+)\/)">/);
@@ -409,6 +420,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(svgRes.kind).toBe("file");
     if (svgRes.kind === "file") {
       expect(svgRes.csp).toContain("sandbox;");
+      expect(svgRes.csp).not.toContain("allow-modals");
       expect(svgRes.csp).not.toContain("allow-scripts");
       expect(svgRes.csp).not.toContain("allow-same-origin");
     }
@@ -472,10 +484,13 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
         visibility_label: "凭码",
         source: { taskId: "t-share-1", sessionId: "sess-abc-123", roleId: "owner-internal", roleName: "ownward Owner" },
       });
-      expect(rDefault.url).toBe(`https://own.example.com/share/code/${rDefault.token}`);
+      expect(rDefault.plain_url).toBe(`https://own.example.com/share/code/${rDefault.token}`);
+      expect(rDefault.url).toBe(`https://own.example.com/share/code/${rDefault.token}#code=${rDefault.passcode}`);
+      expect(rDefault.direct_url).toBe(rDefault.url);
       expect(rDefault.passcode).toBeTruthy();
       expect(rDefault.passcode.length).toBe(6);
       expect(rDefault.share_summary).toContain("[凭码]");
+      expect(rDefault.share_summary).toContain(`#code=${rDefault.passcode}`);
       expect(rDefault.share_summary).toContain(rDefault.passcode);
 
       expect(rLink).toMatchObject({ ok: true, visibility: "link", visibility_label: "免登", expires_at: null, passcode: null });
@@ -574,6 +589,10 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       // 1. /share/link 免登；旧 /share/<tok> 302 规范化跳到 /share/link/<tok>
       const rLink = await fetch(base + "/share/link/" + pubLink.entry.token, { headers: remoteHdr, redirect: "manual" });
       const rLinkBody = await rLink.text();
+      const desktop = await fetch(base + "/share/link/" + pubLink.entry.token, {
+        headers: { ...remoteHdr, "user-agent": "AppleWebKit OwnwardDesktop/Test", "if-none-match": rLink.headers.get("etag") },
+      });
+      const desktopBody = await desktop.text();
       const rLegacyLink = await fetch(base + "/share/" + pubLink.entry.token, { headers: remoteHdr, redirect: "manual" });
 
       // 2. private（含旧 /share/auth/ 和手工拼 /share/link/）：401 提示仅本人可查看，绝不提示或接受主 Token
@@ -647,6 +666,10 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       console.log(JSON.stringify({
         linkStatus: rLink.status,
         linkBodyOk: rLinkBody.includes("Hello Link"),
+        desktopStatus: desktop.status,
+        desktopCsp: desktop.headers.get("content-security-policy"),
+        desktopHint: desktopBody.includes("data-ownward-print") && !rLinkBody.includes("data-ownward-print"),
+        desktopVary: desktop.headers.get("vary"),
         linkCsp: rLink.headers.get("content-security-policy") || "",
         linkXfo: rLink.headers.get("x-frame-options") || "",
         legacyLinkStatus: rLegacyLink.status,
@@ -709,7 +732,12 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
 
     expect(out.linkStatus).toBe(200);
     expect(out.linkBodyOk).toBe(true);
-    expect(out.linkCsp).toContain("sandbox allow-scripts");
+    expect(out.desktopStatus).toBe(200);
+    expect(out.desktopCsp).toContain("sandbox allow-scripts");
+    expect(out.desktopCsp).not.toMatch(/allow-modals|allow-same-origin/);
+    expect(out.desktopHint).toBe(true);
+    expect(out.desktopVary).toContain("User-Agent");
+    expect(out.linkCsp).toContain("sandbox allow-scripts allow-popups allow-downloads allow-modals;");
     expect(out.linkCsp).not.toContain("allow-same-origin");
     expect(out.linkXfo).toBe("DENY");
     expect(out.legacyLinkStatus).toBe(302);
@@ -1344,5 +1372,382 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(updated.entry.token).toBe(created.entry.token);
     expect(listSharesForContext({ shareIds: [created.entry.token], root: shareDir, baseUrl: "https://own.example.com" }).map((x) => x.shareId))
       .toEqual([created.entry.token]);
+  });
+
+  test("passcode direct #code= links, special-char encoding, and legacy hash-only graceful degradation", () => {
+    const shareDir = freshDir("ownward-share-direct-");
+    const dataRoot = freshDir("ownward-share-direct-data-");
+    const now = Date.parse("2026-12-15T10:00:00Z");
+
+    expect(appendSharePasscodeHash("https://own.example.com/share/code/tok", "Z5PZ43"))
+      .toBe("https://own.example.com/share/code/tok#code=Z5PZ43");
+    expect(appendSharePasscodeHash("https://own.example.com/share/code/tok#old", "A#B+C&1"))
+      .toBe("https://own.example.com/share/code/tok#code=A%23B%2BC%261");
+    expect(shareDirectUrlFor("https://own.example.com/share/link/tok", "link", "Z5PZ43"))
+      .toBe("https://own.example.com/share/link/tok");
+    expect(shareDirectUrlFor("https://own.example.com/share/code/tok", "passcode", null))
+      .toBe("https://own.example.com/share/code/tok");
+
+    const custom = publishShare(
+      { title: "自定义特殊码", html: "<h1>Special</h1>", visibility: "passcode", passcode: "Code#2026+" },
+      { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
+    );
+    expect(custom.plainUrl).toBe(`https://own.example.com/share/code/${custom.entry.token}`);
+    expect(custom.url).toBe(`https://own.example.com/share/code/${custom.entry.token}#code=Code%232026%2B`);
+
+    const adminCustom = listAdminShares({ root: shareDir, dataRoot, now, baseUrl: "https://own.example.com", includeExpired: true }).shares[0]!;
+    expect(adminCustom.url).toBe(custom.url);
+    expect(adminCustom.plainUrl).toBe(custom.plainUrl);
+    expect(adminCustom.passcode).toBe("Code#2026+");
+
+    // 模拟历史仅存 passcodeHash、缺少 passcodeCipher 的旧记录：不报错，优雅降级为纯链，重置后恢复带码直达
+    const idxFile = join(shareDir, "index.json");
+    const rawIdx = JSON.parse(readFileSync(idxFile, "utf8"));
+    delete rawIdx.items[0].passcodeCipher;
+    writeFileSync(idxFile, JSON.stringify(rawIdx));
+
+    const adminLegacy = listAdminShares({ root: shareDir, dataRoot, now, baseUrl: "https://own.example.com", includeExpired: true }).shares[0]!;
+    expect(adminLegacy.hasPasscode).toBe(true);
+    expect(adminLegacy.passcode).toBeNull();
+    expect(adminLegacy.url).toBe(custom.plainUrl);
+    expect(adminLegacy.plainUrl).toBe(custom.plainUrl);
+
+    // 历史仅存哈希记录原地更新：仍保持纯链且不覆盖原密码哈希
+    const updLegacy = publishShare(
+      { shareId: custom.entry.token, html: "<h1>Special v2</h1>" },
+      { root: shareDir, dataRoot, now: now + 60_000, baseUrl: "https://own.example.com" },
+    );
+    expect(updLegacy.passcode).toBeUndefined();
+    expect(updLegacy.url).toBe(custom.plainUrl);
+    expect(verifyShareUnlock(custom.entry.token, "Code#2026+", { ip: "198.51.100.9", root: shareDir, dataRoot, now: now + 65_000 }).kind).toBe("ok");
+
+    // 重置访问码后立即恢复 #code= 直达链接
+    const resetRes = updateShare(custom.entry.token, { resetPasscode: true }, { root: shareDir, dataRoot, now: now + 70_000, baseUrl: "https://own.example.com" });
+    expect(resetRes.ok).toBe(true);
+    if (resetRes.ok) {
+      expect(resetRes.share.passcode).toBeTruthy();
+      expect(resetRes.share.url).toBe(`${custom.plainUrl}#code=${resetRes.share.passcode}`);
+    }
+  });
+
+  test("direct expiry modification: shorten, extend, exact date/datetime, permanent toggle, resurrect expired, and reject past/invalid values", () => {
+    const shareDir = freshDir("ownward-share-exp-");
+    const dataRoot = freshDir("ownward-share-exp-data-");
+    const tz = "Asia/Shanghai";
+    // 2026-12-15 19:00:00 +08:00 == 2026-12-15T11:00:00Z
+    const now = Date.parse("2026-12-15T11:00:00Z");
+    const DAY = 86_400_000;
+
+    // 校验 parseShareExpiresAt：纯日期按目标时区当日 23:59:59.999 解析；非法日期返回 null
+    const todayEnd = parseShareExpiresAt("2026-12-15", tz);
+    expect(todayEnd).toBe(Date.parse("2026-12-15T15:59:59.999Z"));
+    expect(formatShareDateInTz(new Date(todayEnd!).toISOString(), tz)).toBe("2026-12-15");
+    expect(parseShareExpiresAt("2026-12-20T18:30", tz)).toBe(Date.parse("2026-12-20T10:30:00.000Z"));
+    expect(parseShareExpiresAt("2026-02-30", tz)).toBeNull();
+    expect(parseShareExpiresAt("2026-02-30T10:00:00Z", tz)).toBeNull();
+    expect(parseShareExpiresAt("", tz)).toBeNull();
+
+    const pub = publishShare(
+      { title: "可调有效期报告", html: "<h1>Exp</h1>", visibility: "link", expiresDays: 30 },
+      { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com", timeZone: tz },
+    );
+    expect(pub.entry.expiresAt).toBe(new Date(now + 30 * DAY).toISOString());
+
+    // 1. 直接缩短有效期：30 天 → 1 天（覆盖，绝不累加为 31 天）
+    const shorten = updateShare(pub.entry.token, { expiresDays: 1 }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(shorten.ok).toBe(true);
+    if (shorten.ok) {
+      expect(shorten.share.expiresAt).toBe(new Date(now + 1 * DAY).toISOString());
+      expect(shorten.share.expired).toBe(false);
+    }
+
+    // 2. 直接延长：1 天 → 90 天（从 now 起算覆盖为 90 天）
+    const extend = updateShare(pub.entry.token, { expiresDays: 90 }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(extend.ok).toBe(true);
+    if (extend.ok) {
+      expect(extend.share.expiresAt).toBe(new Date(now + 90 * DAY).toISOString());
+    }
+
+    // 3. 指定具体日期（含今天：当日 23:59:59.999 在未来，合法）
+    const setToday = updateShare(pub.entry.token, { expiresAt: "2026-12-15" }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(setToday.ok).toBe(true);
+    if (setToday.ok) {
+      expect(setToday.share.expiresAt).toBe("2026-12-15T15:59:59.999Z");
+      expect(setToday.share.expired).toBe(false);
+    }
+
+    // 4. 指定完整 ISO 日期时间
+    const setIso = updateShare(pub.entry.token, { expiresAt: "2026-12-22T20:00:00+08:00" }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(setIso.ok).toBe(true);
+    if (setIso.ok) {
+      expect(setIso.share.expiresAt).toBe("2026-12-22T12:00:00.000Z");
+    }
+
+    // 5. 有限期 ↔ 永久有效 双向切换
+    const toPerm = updateShare(pub.entry.token, { permanent: true }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(toPerm.ok).toBe(true);
+    if (toPerm.ok) expect(toPerm.share.expiresAt).toBeNull();
+
+    const backTo7 = updateShare(pub.entry.token, { expiresDays: 7 }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(backTo7.ok).toBe(true);
+    if (backTo7.ok) expect(backTo7.share.expiresAt).toBe(new Date(now + 7 * DAY).toISOString());
+
+    // 通过 expiresAt: null 也可切为永久
+    const toPermNull = updateShare(pub.entry.token, { expiresAt: null }, { root: shareDir, dataRoot, now, timeZone: tz });
+    expect(toPermNull.ok).toBe(true);
+    if (toPermNull.ok) expect(toPermNull.share.expiresAt).toBeNull();
+
+    // 6. 过期复活：先缩短到 1 天，2 天后访问已过期，再通过 expiresAt / expiresDays 复活
+    updateShare(pub.entry.token, { expiresDays: 1 }, { root: shareDir, dataRoot, now, timeZone: tz });
+    const later = now + 2 * DAY;
+    expect(resolveShareRequest(pub.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "link", now: later }).kind).toBe("expired");
+    const revived = updateShare(pub.entry.token, { expiresAt: "2026-12-31" }, { root: shareDir, dataRoot, now: later, timeZone: tz });
+    expect(revived.ok).toBe(true);
+    if (revived.ok) {
+      expect(revived.share.expired).toBe(false);
+      expect(revived.share.expiresAt).toBe("2026-12-31T15:59:59.999Z");
+    }
+    expect(resolveShareRequest(pub.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "link", now: later }).kind).toBe("file");
+
+    // 7. 非法 / 过去时间边界全部明确拦截（400）
+    expect(updateShare(pub.entry.token, { expiresAt: "2026-12-14" }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { expiresAt: "2026-12-15T10:59:59Z" }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { expiresAt: "2026-02-30" }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { expiresAt: "" }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { expiresDays: -3 }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { expiresDays: 1.5 }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { extendDays: 0 }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    expect(updateShare(pub.entry.token, { permanent: false }, { root: shareDir, dataRoot, now, timeZone: tz })).toMatchObject({ ok: false, status: 400 });
+    // publishShare 传过去日期同样报错且不落盘孤儿目录
+    expect(() => publishShare({ title: "过去时间", html: "<h1>past</h1>", expiresAt: "2026-12-14" }, { root: shareDir, dataRoot, now, timeZone: tz })).toThrow(/不能早于当前时间/);
+  });
+
+  test("HTTP integration: auto-unlock via #code= / ?code= / ?pwd= with history.replaceState cleanup, wrong-code fallback, CSP sha256, and PATCH direct expiry", async () => {
+    const dataRoot = freshDir("ownward-share-auto-data-");
+    const shareDir = freshDir("ownward-share-auto-root-");
+    const siteDir = freshDir("ownward-share-auto-site-");
+    mkdirSync(siteDir, { recursive: true });
+    writeFileSync(join(siteDir, "index.html"), "<!doctype html><html><body><h1>Auto Dir Home</h1></body></html>");
+
+    const script = `
+      import { createHash } from "crypto";
+      import { readFileSync } from "fs";
+      import { join } from "path";
+      import { cfg } from ${JSON.stringify(join(import.meta.dir, "util.ts"))};
+      import { publishShare } from ${JSON.stringify(join(import.meta.dir, "share.ts"))};
+      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = reservation.port;
+      reservation.stop(true);
+      cfg.dashboard = { ...(cfg.dashboard || {}), port, listen: "all" };
+      cfg.notify = { ...(cfg.notify || {}), workbenchUrl: "https://own.example.com" };
+      cfg.share = { root: ${JSON.stringify(shareDir)}, defaultVisibility: "passcode", defaultExpireDays: 30 };
+
+      const single = publishShare({ title: "单页自动解锁", html: "<h1>Auto Single OK</h1>", visibility: "passcode", passcode: "Z5PZ43" });
+      const dirShare = publishShare({ title: "目录自动解锁", sourcePath: ${JSON.stringify(siteDir)}, visibility: "passcode", passcode: "DIR789" });
+
+      const { startServer, SHARE_PASSCODE_UNLOCK_SCRIPT } = await import(${JSON.stringify(join(import.meta.dir, "server.ts"))});
+      const server = startServer({ port }), base = "http://127.0.0.1:" + server.port;
+      const apiToken = readFileSync(join(process.env.OWNWARD_DATA_ROOT, "secrets/api-token.txt"), "utf8").trim();
+      const remoteHdr = { "x-forwarded-for": "203.0.113.88", "x-forwarded-proto": "https", host: "own.example.com" };
+      const remoteHtmlHdr = { ...remoteHdr, accept: "text/html,application/xhtml+xml" };
+      const remoteAuthHdr = { ...remoteHdr, authorization: "Bearer " + apiToken };
+
+      // 1. 校验解锁页 HTML 与严格 sha256 CSP（无 unsafe-inline script）
+      const gateRes = await fetch(base + "/share/code/" + single.entry.token, { headers: remoteHtmlHdr, redirect: "manual" });
+      const gateHtml = await gateRes.text();
+      const gateCsp = gateRes.headers.get("content-security-policy") || "";
+      const scriptMatch = gateHtml.match(/<script>([\\s\\S]*?)<\\/script>/);
+      const scriptHash = scriptMatch ? createHash("sha256").update(scriptMatch[1], "utf8").digest("base64") : "";
+
+      // 2. 模拟浏览器前端运行解锁脚本（校验 #code= / ?code= / ?pwd= 自动 POST、清地址栏与错误码回退）
+      async function runGateScript(pageUrl, html) {
+        const u = new URL(pageUrl, "https://own.example.com");
+        const actionMatch = html.match(/action="([^"]+)"/);
+        const nextMatch = html.match(/name="next" value="([^"]*)"/);
+        const locked = html.includes('data-locked="1"');
+        const statusEl = { textContent: "", hidden: true };
+        const errEl = { textContent: "", hidden: true };
+        const input = { disabled: locked, value: "", focused: false, focus() { this.focused = true; } };
+        const btn = { disabled: locked };
+        const form = {
+          getAttribute(k) { return k === "action" ? (actionMatch?.[1] || "") : k === "data-locked" ? (locked ? "1" : null) : null; },
+          querySelector(sel) { return sel === 'input[name="next"]' && nextMatch ? { value: nextMatch[1] } : null; },
+        };
+        const replacedUrls = [];
+        let reloaded = false;
+        let locationReplacedTo = null;
+        let fetchCount = 0;
+        let lastCookie = "";
+        const loc = {
+          get pathname() { return u.pathname; },
+          get search() { return u.search; },
+          get hash() { return u.hash; },
+          reload() { reloaded = true; },
+          replace(next) { locationReplacedTo = next; },
+        };
+        const hist = {
+          replaceState(_s, _t, next) {
+            replacedUrls.push(next);
+            const updated = new URL(next, "https://own.example.com");
+            u.pathname = updated.pathname;
+            u.search = updated.search;
+            u.hash = updated.hash;
+          },
+        };
+        const doc = {
+          getElementById(id) {
+            if (id === "unlock-form") return form;
+            if (id === "passcode") return input;
+            if (id === "unlock-btn") return btn;
+            if (id === "auto-status") return statusEl;
+            if (id === "err-box") return errEl;
+            return null;
+          },
+        };
+        const fakeFetch = async (path, init) => {
+          fetchCount++;
+          const res = await fetch(base + path, {
+            method: init.method,
+            headers: { ...remoteHdr, ...(init.headers || {}), origin: "https://own.example.com" },
+            body: init.body,
+            redirect: "manual",
+          });
+          const sc = res.headers.get("set-cookie");
+          if (sc) lastCookie = sc.split(";")[0];
+          return res;
+        };
+        const fn = new Function("document", "location", "history", "fetch", "URLSearchParams", SHARE_PASSCODE_UNLOCK_SCRIPT);
+        fn(doc, loc, hist, fakeFetch, URLSearchParams);
+        await new Promise((r) => setTimeout(r, 120));
+        return { replacedUrls, reloaded, locationReplacedTo, fetchCount, lastCookie, errText: errEl.textContent, errHidden: errEl.hidden, inputDisabled: input.disabled, inputFocused: input.focused };
+      }
+
+      // 2a. 纯链接无码：不触发 fetch，保留手动输入
+      const pureRun = await runGateScript("/share/code/" + single.entry.token, gateHtml);
+
+      // 2b. #code=Z5PZ43（首选 Hash 方案）：自动 POST 解锁、history.replaceState 清掉 #code=、reload 并凭下发的 Cookie 200 直出正文
+      const hashRun = await runGateScript("/share/code/" + single.entry.token + "#code=Z5PZ43", gateHtml);
+      const afterHashCookie = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: hashRun.lastCookie }, redirect: "manual" });
+      const afterHashBody = await afterHashCookie.text();
+
+      // 2c. ?code=Z5PZ43&tab=2#sec1（兼容 Query）：清除 ?code= 但保留 ?tab=2#sec1
+      const queryRun = await runGateScript("/share/code/" + single.entry.token + "?code=Z5PZ43&tab=2#sec1", gateHtml);
+
+      // 2d. ?pwd=DIR789（百度网盘风格 + 目录型分享）：自动解锁并跳向目录规范路径 /share/code/<tok>/
+      const dirGateHtml = await (await fetch(base + "/share/code/" + dirShare.entry.token + "?pwd=DIR789", { headers: remoteHtmlHdr, redirect: "manual" })).text();
+      const pwdDirRun = await runGateScript("/share/code/" + dirShare.entry.token + "?pwd=DIR789", dirGateHtml);
+
+      // 2e. 错误访问码 #code=BAD999：清除地址栏无效参数，平滑回退手动输入并提示明确错误
+      const wrongRun = await runGateScript("/share/code/" + single.entry.token + "#code=BAD999", gateHtml);
+
+      // 2f. 已带有效 Cookie 再次访问 ?pwd=Z5PZ43：服务端直接 302 剥离敏感查询参数
+      const authedWithPwd = await fetch(base + "/share/code/" + single.entry.token + "?pwd=Z5PZ43&view=1", {
+        headers: { ...remoteHtmlHdr, cookie: hashRun.lastCookie },
+        redirect: "manual",
+      });
+
+      // 3. PATCH /api/shares/:id 直接修改有效期（缩短、指定日期、切永久、非法过去时间 400）
+      const patchShort = await fetch(base + "/api/shares/" + single.entry.token, {
+        method: "PATCH",
+        headers: { ...remoteAuthHdr, "content-type": "application/json" },
+        body: JSON.stringify({ expiresDays: 1 }),
+      });
+      const patchShortJson = await patchShort.json();
+
+      const patchDate = await fetch(base + "/api/shares/" + single.entry.token, {
+        method: "PATCH",
+        headers: { ...remoteAuthHdr, "content-type": "application/json" },
+        body: JSON.stringify({ expiresAt: "2027-02-14" }),
+      });
+      const patchDateJson = await patchDate.json();
+
+      const patchPast = await fetch(base + "/api/shares/" + single.entry.token, {
+        method: "PATCH",
+        headers: { ...remoteAuthHdr, "content-type": "application/json" },
+        body: JSON.stringify({ expiresAt: "2020-01-01" }),
+      });
+      const patchPastJson = await patchPast.json();
+
+      server.stop(true);
+      console.log(JSON.stringify({
+        gateStatus: gateRes.status,
+        gateCsp,
+        scriptHashMatchesCsp: Boolean(scriptHash) && gateCsp.includes("script-src 'sha256-" + scriptHash + "'"),
+        gateCspNoUnsafeScript: !/script-src[^;]*'unsafe-inline'/.test(gateCsp),
+        pureRun,
+        hashRun,
+        afterHashStatus: afterHashCookie.status,
+        afterHashOk: afterHashBody.includes("Auto Single OK"),
+        queryRun,
+        pwdDirRun,
+        wrongRun,
+        authedPwdStatus: authedWithPwd.status,
+        authedPwdLoc: authedWithPwd.headers.get("location") || "",
+        patchShortStatus: patchShort.status,
+        patchShortUrl: patchShortJson.share?.url,
+        patchShortPlainUrl: patchShortJson.share?.plainUrl,
+        patchDateStatus: patchDate.status,
+        patchDateExpiresAt: patchDateJson.share?.expiresAt,
+        patchPastStatus: patchPast.status,
+        patchPastMsg: patchPastJson.msg,
+        tokens: { single: single.entry.token, dir: dirShare.entry.token },
+      }));
+      process.exit(0);
+    `;
+
+    const proc = Bun.spawn([process.execPath, "-e", script], {
+      env: { ...process.env, OWNWARD_DATA_ROOT: dataRoot, OWNWARD_CONFIG_ROOT: dataRoot },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, stderr).toBe(0);
+    const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
+
+    expect(out.gateStatus).toBe(401);
+    expect(out.scriptHashMatchesCsp).toBe(true);
+    expect(out.gateCspNoUnsafeScript).toBe(true);
+    expect(out.gateCsp).toContain("connect-src 'self'");
+
+    expect(out.pureRun.fetchCount).toBe(0);
+    expect(out.pureRun.inputDisabled).toBe(false);
+
+    expect(out.hashRun.fetchCount).toBe(1);
+    expect(out.hashRun.replacedUrls).toEqual([`/share/code/${out.tokens.single}`]);
+    expect(out.hashRun.reloaded).toBe(true);
+    expect(out.hashRun.lastCookie).toContain(`${SHARE_PASSCODE_COOKIE}=`);
+    expect(out.afterHashStatus).toBe(200);
+    expect(out.afterHashOk).toBe(true);
+
+    expect(out.queryRun.fetchCount).toBe(1);
+    expect(out.queryRun.replacedUrls).toEqual([`/share/code/${out.tokens.single}?tab=2#sec1`]);
+    expect(out.queryRun.reloaded).toBe(true);
+
+    expect(out.pwdDirRun.fetchCount).toBe(1);
+    expect(out.pwdDirRun.replacedUrls).toEqual([`/share/code/${out.tokens.dir}`]);
+    expect(out.pwdDirRun.locationReplacedTo).toBe(`/share/code/${out.tokens.dir}/`);
+
+    expect(out.wrongRun.fetchCount).toBe(1);
+    expect(out.wrongRun.replacedUrls).toEqual([`/share/code/${out.tokens.single}`]);
+    expect(out.wrongRun.reloaded).toBe(false);
+    expect(out.wrongRun.errHidden).toBe(false);
+    expect(out.wrongRun.errText).toContain("访问码无效或已重置");
+    expect(out.wrongRun.inputDisabled).toBe(false);
+    expect(out.wrongRun.inputFocused).toBe(true);
+
+    expect(out.authedPwdStatus).toBe(302);
+    expect(out.authedPwdLoc).toBe(`/share/code/${out.tokens.single}?view=1`);
+
+    expect(out.patchShortStatus).toBe(200);
+    expect(out.patchShortUrl).toBe(`https://own.example.com/share/code/${out.tokens.single}#code=Z5PZ43`);
+    expect(out.patchShortPlainUrl).toBe(`https://own.example.com/share/code/${out.tokens.single}`);
+    expect(out.patchDateStatus).toBe(200);
+    expect(out.patchDateExpiresAt).toContain("2027-02-14");
+    expect(out.patchPastStatus).toBe(400);
+    expect(out.patchPastMsg).toContain("不能早于当前时间");
   });
 });

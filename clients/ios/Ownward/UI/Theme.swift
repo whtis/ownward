@@ -1,4 +1,4 @@
-// ChatGPT 式近单色色板（与 android ui/theme/Theme.kt 同值）：低噪声、层级靠留白与字重，
+// 移动端纸墨 / 石墨色板（与 android ui/theme/Theme.kt 同值）：低噪声、层级靠留白与字重，
 // 蓝色只用于焦点/链接/状态。动态色随系统深浅切换。
 import SwiftUI
 import UIKit
@@ -19,20 +19,21 @@ enum OW {
     private static func dyn(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: dark) : UIColor(hex: light) })
     }
-    static let bg = dyn(0xFFFFFF, 0x0D0D0E)
-    static let surface1 = dyn(0xF6F6F7, 0x171719)
-    static let surface2 = dyn(0xEFEFF1, 0x212124)
-    static let surface3 = dyn(0xE7E7EA, 0x2A2A2E)
-    static let userBubble = dyn(0xECECEE, 0x2B2B2F)
-    static let text = dyn(0x1A1A1E, 0xF1F1F2)
-    static let textDim = dyn(0x70707A, 0xA1A1A8)
-    static let outline = dyn(0xD8D8DE, 0x343438)
-    static let outlineFaint = dyn(0xE9E9EE, 0x29292C)
-    static let accent = dyn(0x2E6BD6, 0x63A8FF)
+    static let bg = dyn(0xFBFAF7, 0x0F1012)
+    static let surface1 = dyn(0xF1EFEA, 0x17191D)
+    static let surface2 = dyn(0xECE9E2, 0x202329)
+    static let surface3 = dyn(0xE7E3DB, 0x282C32)
+    static let userBubble = dyn(0xE6EFF9, 0x172539)
+    static let text = dyn(0x1B1A17, 0xE6E4DF)
+    static let textSecondary = dyn(0x5A574F, 0xA8A59E)
+    static let textDim = dyn(0x69655E, 0xA19F99)
+    static let outline = dyn(0xD6D1C7, 0x30343A)
+    static let outlineFaint = dyn(0xE6E2DA, 0x24272C)
+    static let accent = dyn(0x176FC1, 0x6EA3F0)
     static let onAccent = dyn(0xFFFFFF, 0x0A1930)
-    static let success = dyn(0x178A56, 0x56C991)
-    static let warn = dyn(0x9A7A16, 0xE4B85B)
-    static let danger = dyn(0xCC3D52, 0xF0717E)
+    static let success = dyn(0x1A7F4E, 0x56C991)
+    static let warn = dyn(0x9D501D, 0xE8AE62)
+    static let danger = dyn(0xC73342, 0xF0717E)
 }
 
 /// 排版 token（android OwnwardType）：消息正文 16/24、列表正文 15/21、辅助 13/18，

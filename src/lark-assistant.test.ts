@@ -14,13 +14,15 @@ const rows = (c: any): { text: string; url?: string; value?: any }[][] =>
   c.elements.filter((e: any) => e.tag === "action").map((e: any) => e.actions.map((b: any) => ({ text: b.text.content, url: b.url, value: b.value })));
 const bodyOf = (c: any): string => c.elements.find((e: any) => e.tag === "div").text.content;
 
-let saved: { assistant: unknown; support: unknown; owner: unknown; appLinks: unknown };
+let saved: { assistant: unknown; support: unknown; owner: unknown; appLinks: unknown; prerelease: unknown; connectors: unknown };
 let sent: { chatId: string; text?: string; md?: string; card?: any; replyTo?: string }[] = [];
 let received: { text: string; cid: string; origin: unknown }[] = [];
 let sendReply: { ok: boolean; id?: string; msg: string } = { ok: true, id: "u1", msg: "已收到" };
 
 beforeEach(() => {
-  saved = { assistant: cfg.assistant, support: cfg.support, owner: cfg.notify.larkUserId, appLinks: cfg.notify.appLinks };
+  saved = { assistant: cfg.assistant, support: cfg.support, owner: cfg.notify.larkUserId, appLinks: cfg.notify.appLinks, prerelease: cfg.prerelease, connectors: cfg.connectors };
+  cfg.prerelease = { enabled: false };
+  cfg.connectors = { lark: { enabled: true, bots: [] } };
   cfg.assistant = { lark: { enabled: true } };
   cfg.support = { enabled: true, trigger: "排查", correctionTrigger: "纠正", roles: [] };
   cfg.notify.larkUserId = OWNER;
@@ -35,7 +37,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   useLarkAssistantForTest(null);
-  cfg.assistant = saved.assistant; cfg.support = saved.support; cfg.notify.larkUserId = saved.owner; cfg.notify.appLinks = saved.appLinks;
+  cfg.assistant = saved.assistant; cfg.support = saved.support; cfg.notify.larkUserId = saved.owner; cfg.notify.appLinks = saved.appLinks; cfg.prerelease = saved.prerelease; cfg.connectors = saved.connectors;
 });
 
 describe("准入（确定性规则）", () => {

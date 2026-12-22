@@ -4,7 +4,7 @@ import { ensureApiToken } from "./api-token.ts";
 import { assistantName } from "./assistant-name.ts";
 import { BRAND_FAVICON_LINK_TAG, PUBLIC_BRAND_ICON_PATHS } from "./brand-icon.ts";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, watch } from "fs";
-import { createHmac, randomBytes } from "crypto";
+import { createHash, createHmac, randomBytes } from "crypto";
 import { hostname } from "os";
 import { join, resolve, sep } from "path";
 import { isIP } from "net";
@@ -51,6 +51,9 @@ let inboxRevision = 1;
 export function broadcastInbox(reason?: string) {
   inboxRevision++;
   broadcast("inbox", { rev: inboxRevision, at: new Date().toISOString(), reason });
+}
+export function broadcastState() {
+  broadcast("state", stateSnapshot());
 }
 
 export function formatSseEvent(event: typeof SSE_EVENT_NAMES[number], data: unknown): string {
@@ -498,13 +501,25 @@ export function browserApprovalDenial(req: Request): string | null {
 }
 export function isBrowserApprovalRequest(req: Request): boolean { return browserApprovalDenial(req) === null; }
 
+function todayHumanWrite(path: string) {
+  return path === "/api/today/memory-review" || path === "/api/memory/goals/confirm" || path === "/api/today/runner-recheck";
+}
+
 /** 只许人调用的写接口：作答审批、切审批档位 / 全部放行、往任务里记「用户的决定」、点决策卡。
  *  评审第 2 条：本机请求不带 Origin 以前一律放行，agent 能 curl 这些接口自己批自己 */
 export function isHumanOnlyRoute(method: string, path: string): boolean {
   if (method !== "POST") return false;
-  return /^\/api\/decisions\/[^/]+$/.test(path) || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
+  return path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
+    || path === "/api/approvals/revoke" || path === "/api/approvals/revoke-many"
     || /^\/api\/work\/items\/.+\/note$/.test(path) || path === "/api/actions/choose" || path === "/api/assistant/control"
     || path === "/api/assistant/role-proposal" || path === "/api/local-files/open" || path === "/api/local-files/reveal"
+    || /^\/api\/roles\/[\w-]+\/candidates\/[\w-]+\/(?:promote|dismiss)$/.test(path)
+    || /^\/api\/roles\/[\w-]+\/project-candidates\/[\w-]+\/(?:promote|dismiss)$/.test(path)
+    || /^\/api\/roles\/[\w-]+\/project-candidates\/(?:accept|dismiss)-batch$/.test(path)
+    || /^\/api\/roles\/[\w-]+\/auto-decisions\/[\w-]+\/undo$/.test(path)
+    || /^\/api\/roles\/[\w-]+\/project-status\/(?:refresh|toggle)$/.test(path)
+    || path === "/api/vault/save" || path === "/api/vault/new" || todayHumanWrite(path)
+    || /^\/api\/lark\/bots\/(?:bind|unbind|toggle|test|probe|lookup-owner|pair\/(?:start|cancel))$/.test(path)
     || /^\/api\/plugins\/[a-z0-9][a-z0-9-]{1,39}\/toggle$/.test(path)
     || /^\/api\/plugins\/(?:oauth\/(?:start|complete|disconnect)|custom-apps(?:\/remove)?|link|unlink|views(?:\/(?:pin|toggle|remove|mcp-data))?)$/.test(path);
 }
@@ -517,10 +532,10 @@ export function humanWriteDenial(req: Request, opts: { tokenAuthed: boolean }): 
   return null;
 }
 
-const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title>${BRAND_FAVICON_LINK_TAG}<style>:root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F}@media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;text-align:center}h1{margin:0 0 8px;font-size:17px;font-weight:600}p{margin:0;color:var(--muted);font-size:13.5px}</style><main><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台「资料库 → 分享」续期或联系分享者。</p></main>`;
+const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title>${BRAND_FAVICON_LINK_TAG}<style>:root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F}@media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;text-align:center}h1{margin:0 0 8px;font-size:17px;font-weight:600}p{margin:0;color:var(--muted);font-size:13.5px}</style><main><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台「资料库 → 分享」修改有效期或联系分享者。</p></main>`;
 
-const SHARE_GATE_BASE_CSS = `:root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F;--faint:#75716A;--accent:#176FC1;--pill:#F1EFEA;--err:#C73342;--err-bg:#FADFE3;--in-bg:#FBFAF7}
-@media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E;--faint:#8C8981;--accent:#6EA3F0;--pill:#202329;--err:#F0717E;--err-bg:#351B22;--in-bg:#141518}}
+const SHARE_GATE_BASE_CSS = `:root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F;--faint:#75716A;--accent:#176FC1;--accent-bg:#E6EFF9;--pill:#F1EFEA;--err:#C73342;--err-bg:#FADFE3;--in-bg:#FBFAF7}
+@media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E;--faint:#8C8981;--accent:#6EA3F0;--accent-bg:#172539;--pill:#202329;--err:#F0717E;--err-bg:#351B22;--in-bg:#141518}}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif}
 main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px}
@@ -528,11 +543,107 @@ main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--bo
 h1{margin:0 0 8px;font-size:17px;line-height:1.4;font-weight:600}
 p{margin:0 0 14px;color:var(--muted);font-size:13.5px}
 .err{padding:8px 10px;border-radius:8px;background:var(--err-bg);color:var(--err);font-size:13px;margin:0 0 12px}
+.status{padding:8px 10px;border-radius:8px;background:var(--accent-bg);color:var(--accent);font-size:13px;margin:0 0 12px}
 input{width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:var(--in-bg);color:var(--ink);font:14px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em}
 button{margin-top:10px;width:100%;padding:9px 16px;border-radius:8px;border:0;background:var(--accent);color:#fff;font-size:13.5px;font-weight:500;cursor:pointer}
+button:disabled,input:disabled{opacity:.6;cursor:not-allowed}
 .foot{margin:14px 0 0;font-size:12px;color:var(--faint)}`;
 
 const SHARE_GATE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+/** 凭码解锁页前端自动解锁脚本（静态常量，配合 CSP sha256 哈希严格放行）：
+ *  支持 #code=<码>（首选，不进服务端日志与 Referer）以及兼容 #pwd= / ?code= / ?pwd=；
+ *  静默 POST 验码写入单页 HttpOnly Cookie 后，通过 history.replaceState 清除地址栏中的敏感码参数再加载正文；
+ *  若链接携带的码无效/已重置，同样先清参数并平滑回退到手动输入界面给出明确提示。 */
+export const SHARE_PASSCODE_UNLOCK_SCRIPT = `(function(){
+var form=document.getElementById("unlock-form");
+var input=document.getElementById("passcode");
+var btn=document.getElementById("unlock-btn");
+var statusEl=document.getElementById("auto-status");
+var errEl=document.getElementById("err-box");
+if(!form||!input||!btn)return;
+function safeDecode(v){try{return decodeURIComponent(String(v||""));}catch(_){return String(v||"");}}
+function extractFromUrl(){
+var hashCode="",queryCode="",hasSensitive=false;
+var rawHash=location.hash?location.hash.slice(1):"";
+var keptHash=[];
+if(rawHash){
+var parts=rawHash.split("&");
+for(var i=0;i<parts.length;i++){
+var seg=parts[i];
+var m=/^(code|pwd|passcode)=(.*)$/i.exec(seg);
+if(m){
+hasSensitive=true;
+var key=m[1].toLowerCase();
+var val=safeDecode(m[2]).trim();
+if(val&&(!hashCode||key==="code"))hashCode=val;
+}else if(seg){keptHash.push(seg);}
+}
+}
+var sp=new URLSearchParams(location.search);
+var cleanSp=new URLSearchParams();
+sp.forEach(function(v,k){
+var kl=k.toLowerCase();
+if(kl==="code"||kl==="pwd"||kl==="passcode"){
+hasSensitive=true;
+var val=String(v||"").trim();
+if(val&&(!queryCode||kl==="code"))queryCode=val;
+}else{cleanSp.append(k,v);}
+});
+var cleanSearch=cleanSp.toString();
+cleanSearch=cleanSearch?"?"+cleanSearch:"";
+var cleanHash=keptHash.length?"#"+keptHash.join("&"):"";
+var cleanUrl=location.pathname+cleanSearch+cleanHash;
+return {code:hashCode||queryCode,hasSensitive:hasSensitive,cleanSearch:cleanSearch,cleanHash:cleanHash,cleanUrl:cleanUrl};
+}
+function clearUrl(u){try{if(history&&typeof history.replaceState==="function")history.replaceState(null,"",u);}catch(_){}}
+function showErr(msg){if(!errEl)return;errEl.textContent=msg;errEl.hidden=false;}
+function setStatus(msg){if(!statusEl)return;statusEl.textContent=msg||"";statusEl.hidden=!msg;}
+var parsed=extractFromUrl();
+if(!parsed.code){if(parsed.hasSensitive)clearUrl(parsed.cleanUrl);return;}
+if(form.getAttribute("data-locked")==="1"){clearUrl(parsed.cleanUrl);return;}
+var action=form.getAttribute("action")||location.pathname;
+var nextIn=form.querySelector('input[name="next"]');
+var nextVal=nextIn?nextIn.value:"";
+setStatus("正在自动验证访问码…");
+if(errEl)errEl.hidden=true;
+input.disabled=true;
+btn.disabled=true;
+fetch(action,{
+method:"POST",
+credentials:"same-origin",
+headers:{"Content-Type":"application/json","Accept":"application/json"},
+body:JSON.stringify({passcode:parsed.code,next:nextVal})
+}).then(function(res){
+return res.json().catch(function(){return {};}).then(function(data){return {status:res.status,ok:res.ok,data:data};});
+}).then(function(r){
+clearUrl(parsed.cleanUrl);
+if(r.ok&&r.data&&r.data.ok){
+var dest=(typeof r.data.redirect==="string"&&r.data.redirect.charAt(0)==="/"&&r.data.redirect.charAt(1)!=="/")?r.data.redirect:location.pathname;
+var target=dest+parsed.cleanSearch+parsed.cleanHash;
+if(target===parsed.cleanUrl){location.reload();}else{location.replace(target);}
+return;
+}
+setStatus("");
+if(r.status===429){showErr((r.data&&r.data.msg)||"尝试次数过多，请稍后再试");return;}
+if(r.status===410||(r.data&&r.data.expired)){showErr("该分享链接已过期，如需继续查看请联系分享者。");return;}
+showErr("链接中携带的访问码无效或已重置，请手动输入访问码");
+input.disabled=false;
+btn.disabled=false;
+input.value="";
+try{input.focus();}catch(_){}
+}).catch(function(){
+clearUrl(parsed.cleanUrl);
+setStatus("");
+showErr("自动验证失败，请手动输入访问码重试");
+input.disabled=false;
+btn.disabled=false;
+try{input.focus();}catch(_){}
+});
+})();`;
+
+const SHARE_PASSCODE_SCRIPT_HASH = createHash("sha256").update(SHARE_PASSCODE_UNLOCK_SCRIPT, "utf8").digest("base64");
+export const SHARE_PASSCODE_GATE_CSP = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${SHARE_PASSCODE_SCRIPT_HASH}'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
 
 function escGateAttr(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -559,11 +670,13 @@ function renderSharePrivateDeniedHtml(text: string): string {
 </html>`;
 }
 
-function renderSharePasscodeUnlockHtml(
+export function renderSharePasscodeUnlockHtml(
   actionPath: string,
   opts: { error?: string; nextSubPath?: string; locked?: boolean } = {},
 ): string {
-  const errNote = opts.error ? `<p class="err" role="alert">${escGateAttr(opts.error)}</p>` : "";
+  const errNote = opts.error
+    ? `<p class="err" id="err-box" role="alert">${escGateAttr(opts.error)}</p>`
+    : `<p class="err" id="err-box" role="alert" hidden></p>`;
   const nextInput = opts.nextSubPath !== undefined
     ? `<input type="hidden" name="next" value="${escGateAttr(opts.nextSubPath)}">`
     : "";
@@ -582,14 +695,16 @@ function renderSharePasscodeUnlockHtml(
     <div class="badge">凭码访问 · 单页隔离</div>
     <h1>请输入访问码查看此页面</h1>
     <p>验证仅对当前分享页生效，不会暴露工作台其他内容。</p>
+    <p class="status" id="auto-status" role="status" hidden></p>
     ${errNote}
-    <form method="POST" action="${escGateAttr(actionPath)}" autocomplete="off">
+    <form id="unlock-form" method="POST" action="${escGateAttr(actionPath)}" autocomplete="off"${opts.locked ? ' data-locked="1"' : ""}>
       ${nextInput}
       <input id="passcode" name="passcode" type="password" inputmode="text" autofocus autocomplete="one-time-code" required minlength="4" maxlength="32" placeholder="输入访问码"${opts.locked ? " disabled" : ""}>
-      <button type="submit"${opts.locked ? " disabled" : ""}>验证并查看</button>
+      <button id="unlock-btn" type="submit"${opts.locked ? " disabled" : ""}>验证并查看</button>
     </form>
-    <p class="foot">访问码由分享者提供；通过后本浏览器将在 24 小时内免重复输入（若分享者重置访问码则立即失效）。</p>
+    <p class="foot">访问码由分享者提供；带码直达链接会自动校验并清理地址栏，通过后本浏览器将在 24 小时内免重复输入（若分享者重置访问码则立即失效）。</p>
   </main>
+  <script>${SHARE_PASSCODE_UNLOCK_SCRIPT}</script>
 </body>
 </html>`;
 }
@@ -614,7 +729,7 @@ function sanitizeShareRedirectSearch(search: URLSearchParams): string {
   const clean = new URLSearchParams();
   for (const [k, v] of search) {
     const kl = k.toLowerCase();
-    if (kl === "token" || kl === "code" || kl === "passcode" || kl === "password") continue;
+    if (kl === "token" || kl === "code" || kl === "pwd" || kl === "passcode" || kl === "password") continue;
     clean.append(k, v);
   }
   const s = clean.toString();
@@ -651,9 +766,11 @@ async function tryServeShareRoute(
   if (!parsed) return null;
 
   const clientIp = opts.clientIp || "local";
-  const wantsHtml = (req.headers.get("accept") || "").includes("text/html");
+  const acceptHdr = req.headers.get("accept") || "";
+  const wantsHtml = acceptHdr.includes("text/html");
+  const wantsJson = !wantsHtml && acceptHdr.includes("application/json");
 
-  // 凭码解锁提交：严格只接受 POST，绝不从 URL Query 读取访问码
+  // 凭码解锁提交：严格只接受 POST，绝不从 URL Query 直接在服务端放行
   if (req.method === "POST") {
     if (parsed.assetGrant) return new Response("not found", { status: 404, headers: { "X-Robots-Tag": "noindex, nofollow" } });
     const origin = req.headers.get("origin");
@@ -698,7 +815,7 @@ async function tryServeShareRoute(
       if (wantsHtml) {
         return new Response(renderSharePasscodeUnlockHtml(canonicalBase, { error: msg, nextSubPath: safeNext, locked: true }), {
           status: 429,
-          headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": SHARE_GATE_CSP, "Referrer-Policy": "same-origin" },
+          headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": SHARE_PASSCODE_GATE_CSP, "Referrer-Policy": "same-origin" },
         });
       }
       return new Response(JSON.stringify({ ok: false, msg, retryAfterSec: unlock.retryAfterSec }), {
@@ -712,7 +829,7 @@ async function tryServeShareRoute(
       if (wantsHtml) {
         return new Response(renderSharePasscodeUnlockHtml(canonicalBase, { error: msg, nextSubPath: safeNext }), {
           status: 401,
-          headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": SHARE_GATE_CSP, "Referrer-Policy": "same-origin" },
+          headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": SHARE_PASSCODE_GATE_CSP, "Referrer-Policy": "same-origin" },
         });
       }
       return new Response(JSON.stringify({ ok: false, msg }), {
@@ -721,6 +838,12 @@ async function tryServeShareRoute(
       });
     }
     if (unlock.kind === "expired") {
+      if (wantsJson) {
+        return new Response(JSON.stringify({ ok: false, expired: true, msg: "该分享链接已过期" }), {
+          status: 410,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" },
+        });
+      }
       return new Response(SHARE_EXPIRED_HTML, {
         status: 410,
         headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Content-Security-Policy": SHARE_GATE_CSP },
@@ -737,6 +860,17 @@ async function tryServeShareRoute(
         ? `${canonicalBase}/`
         : canonicalBase;
     const cookie = `${SHARE_PASSCODE_COOKIE}=${unlock.cookieValue}; Path=${canonicalBase}; HttpOnly; SameSite=Lax${opts.secureCookie || ""}; Max-Age=${unlock.maxAgeSec}`;
+    if (wantsJson) {
+      return new Response(JSON.stringify({ ok: true, redirect: nextLoc }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Set-Cookie": cookie,
+          "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow",
+        },
+      });
+    }
     return new Response(null, {
       status: 303,
       headers: {
@@ -756,6 +890,7 @@ async function tryServeShareRoute(
     ownerAuthed: opts.authed,
     passcodeCookie,
     previewMode,
+    desktop: /\bOwnwardDesktop\//i.test(req.headers.get("user-agent") ?? ""),
     assetGrant: parsed.assetGrant,
     routeMode: parsed.mode,
     hasTrailingSlash: parsed.hasTrailingSlash,
@@ -796,7 +931,7 @@ async function tryServeShareRoute(
           headers: {
             ...extra,
             "Content-Type": "text/html; charset=utf-8",
-            "Content-Security-Policy": SHARE_GATE_CSP,
+            "Content-Security-Policy": SHARE_PASSCODE_GATE_CSP,
             "Referrer-Policy": "same-origin",
             "Cache-Control": "no-store",
             "X-Robots-Tag": "noindex, nofollow",
@@ -845,6 +980,26 @@ async function tryServeShareRoute(
     });
   }
   if (opts.authed) opts.onAuthOk?.();
+  if (req.method === "GET" && resolved.isHtml) {
+    let hasSensitiveQuery = false;
+    for (const [k] of url.searchParams) {
+      const kl = k.toLowerCase();
+      if (kl === "code" || kl === "pwd" || kl === "passcode" || kl === "password") {
+        hasSensitiveQuery = true;
+        break;
+      }
+    }
+    if (hasSensitiveQuery) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          "Location": url.pathname + sanitizeShareRedirectSearch(url.searchParams),
+          "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow",
+        },
+      });
+    }
+  }
   const cacheControl = resolved.noStore ? "private, no-store" : "private, no-cache, must-revalidate";
   if (!resolved.noStore && resolved.etag) {
     const inm = req.headers.get("if-none-match");
@@ -855,6 +1010,7 @@ async function tryServeShareRoute(
           status: 304,
           headers: {
             "ETag": resolved.etag,
+            ...(resolved.isHtml ? { "Vary": "User-Agent" } : {}),
             "Cache-Control": cacheControl,
             "X-Robots-Tag": "noindex, nofollow",
           },
@@ -871,6 +1027,7 @@ async function tryServeShareRoute(
     "X-Frame-Options": resolved.allowFrame ? "SAMEORIGIN" : "DENY",
   };
   if (resolved.etag) headers["ETag"] = resolved.etag;
+  if (resolved.isHtml) headers["Vary"] = "User-Agent";
   if (resolved.csp) headers["Content-Security-Policy"] = resolved.csp;
   return new Response(req.method === "HEAD" ? null : resolved.bin, { headers });
 }
@@ -1066,7 +1223,9 @@ location.replace(next.href);
 
       if (isHumanOnlyRoute(req.method, p)) {
         const needsIssuedSession = p === "/api/assistant/control" || p === "/api/assistant/role-proposal"
-          || p === "/api/local-files/open" || p === "/api/local-files/reveal";
+          || p === "/api/local-files/open" || p === "/api/local-files/reveal"
+          || p === "/api/vault/save" || p === "/api/vault/new" || todayHumanWrite(p)
+          || /^\/api\/roles\/[\w-]+\/(?:candidates|project-candidates|auto-decisions|project-status)\//.test(p);
         const why = needsIssuedSession ? issuedHumanDenial(req, tokenAuthed) : humanWriteDenial(req, { tokenAuthed });
         if (why) return json({ ok: false, msg: why, errorCode: "HUMAN_ONLY" }, 403);
       }
@@ -1335,6 +1494,7 @@ location.replace(next.href);
             revision: pub.revision,
             previousRevision: pub.previousRevision,
             url: pub.url,
+            plainUrl: pub.plainUrl,
             share,
           }), {
             status: 200,
@@ -1372,9 +1532,9 @@ location.replace(next.href);
         }
       }
       if (req.method === "GET" && p === "/api/git-hygiene") {
-        const { scanGitHygiene } = await import("./git-hygiene.ts");
+        const { gitHygieneScheduleInfo, scanGitHygiene } = await import("./git-hygiene.ts");
         const report = await scanGitHygiene();
-        return json({ ok: true, report });
+        return json({ ok: true, report, schedule: gitHygieneScheduleInfo() });
       }
       const pluginsResponse = await routePlugins(req, url);
       if (pluginsResponse) return pluginsResponse;

@@ -1,5 +1,6 @@
-import { cfg, DATA, log, updateState } from "./util.ts";
+import { cfg, DATA, log, onConfigReload, updateState } from "./util.ts";
 import { openAction } from "./actions.ts";
+import { connectorConfig } from "./connector-config.ts";
 import { ConnectorRuntime, type BuiltinConnector } from "./kernel/connectors/runtime.ts";
 import { createConnectorSecretResolver } from "./kernel/connectors/secrets.ts";
 import { connectorDomainDispatcher } from "./connectors/domain-events.ts";
@@ -36,6 +37,39 @@ export const connectorRuntime = new ConnectorRuntime({
 
 let starting: Promise<void> | null = null;
 let lifecycle = 0, probeTimer: ReturnType<typeof setInterval> | undefined;
+let lastConnectorSnapshots: Record<string, string> = {};
+let reloadHookRegistered = false;
+
+function connectorSnapshot(id: string): string {
+  return JSON.stringify(connectorConfig(cfg, id) ?? null);
+}
+
+function registerConnectorReloadHook() {
+  if (reloadHookRegistered) return;
+  reloadHookRegistered = true;
+  lastConnectorSnapshots = { lark: connectorSnapshot("lark"), github: connectorSnapshot("github") };
+  onConfigReload(() => {
+    if (!starting || process.env.OWNWARD_TEST) return;
+    for (const id of ["lark", "github"] as const) {
+      const next = connectorSnapshot(id);
+      if (next !== lastConnectorSnapshots[id]) {
+        lastConnectorSnapshots[id] = next;
+        void restartConnectorIfRunning(id);
+      }
+    }
+  });
+}
+
+/** 若连接器运行时已启动，热重启指定连接器（供 /api/lark/bots/* 与配置热重载共用）。 */
+export async function restartConnectorIfRunning(id: "lark" | "github"): Promise<void> {
+  if (!starting || process.env.OWNWARD_TEST) return;
+  lastConnectorSnapshots[id] = connectorSnapshot(id);
+  try {
+    await connectorRuntime.restartConnector(id);
+  } catch (e) {
+    log(`connector restart [${id}] failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
 
 export async function startConnectorServices(
   runtime: { start(): Promise<void> | void },
@@ -49,6 +83,7 @@ export async function startConnectorServices(
 
 export function startConnectors() {
   if (starting) return starting;
+  registerConnectorReloadHook();
   const epoch = ++lifecycle;
   const work = startConnectorServices(connectorRuntime, connectorDomainDispatcher)
     .then(() => {

@@ -39,7 +39,7 @@ describe("staging config = production config + V4 safety overlay", () => {
     expect(c.vault).toEqual({ root: `${DEV}/data/staging-vault`, autoSync: false, workRemoteMatch: "acme-org" });
     expect(c.share).toEqual({ root: `${DEV}/data/staging-share` });
     expect(c.gitHygiene).toEqual({ enabled: false });
-    expect(c.memory).toEqual({ dailyExtract: { enabled: false } });
+    expect(c.memory).toEqual({ dailyExtract: { enabled: false }, autoStatus: { enabled: false } });
     expect(Object.values(c.connectors).map((s: any) => s.enabled)).toEqual([false, false]);
     expect(c.plugins.sample.enabled).toBe(false);
     expect(c.plugins.other.enabled).toBe(false);
@@ -68,6 +68,29 @@ describe("staging config = production config + V4 safety overlay", () => {
     expect(overrides).toContain("prerelease.enabled");
     expect(prodVaultRoot({}, PROD)).toMatch(/\/Documents\/ownward-vault$/);
     expect(prodVaultRoot({ vault: { root: "/abs/vault" } }, PROD)).toBe("/abs/vault");
+  });
+
+  test("staging disables lark inboxSync and every bound bot in connectors.lark.bots", () => {
+    const prodWithBots = {
+      ...prod,
+      connectors: {
+        ...prod.connectors,
+        lark: {
+          enabled: true,
+          inboxSync: true,
+          bots: [
+            { id: "tisme", profile: "Tis.AI分身", target: { kind: "assistant" }, ownerOpenId: "ou_x", enabled: true },
+            { id: "role-ops", profile: "运营Agent", target: { kind: "role", roleId: "ops" }, ownerOpenId: "ou_y", enabled: true },
+          ],
+        },
+      },
+    };
+    const { config: c, overrides } = stagingConfig(prodWithBots, opts);
+    expect(c.connectors.lark.enabled).toBe(false);
+    expect(c.connectors.lark.inboxSync).toBe(false);
+    expect(c.connectors.lark.bots.map((b: any) => b.enabled)).toEqual([false, false]);
+    expect(overrides).toContain("connectors.lark.inboxSync");
+    expect(overrides).toContain("connectors.lark.bots");
   });
 });
 

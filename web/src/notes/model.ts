@@ -223,6 +223,7 @@ export function ntStore<T extends object>(storage: StoreLike | null, name: strin
       return persist();
     },
     del(key: string) { if (key in items) { delete items[key]; persist(); } },
+    clear() { items = {}; persist(); },
   };
 }
 

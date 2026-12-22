@@ -160,9 +160,45 @@ export function setMattersOpen(open: boolean) {
 }
 
 let lastArchivedCount: number | undefined;
-export function setWorkItems(p: unknown) {
+// HTTP 与 SSE 共用一份服务端快照。界面乐观改动另存于 signal，不能改变版本判断。
+let lastSnapshot: WorkItemsPayload | undefined;
+const retired = new Set<string>();
+let received = 0, connection = 0, reconnecting = false;
+export function reconnectWork() {
+  ++connection;
+  reconnecting = true;
+  // 旧连接的请求可能无限挂起。新的刷新不应该与它共享 Promise。
+  workInflight = null;
+}
+export function setWorkItems(p: unknown, requestStart?: number) {
   const d = p as WorkItemsPayload;
   if (!d || !Array.isArray(d.items)) return;
+  const { instanceId, revision } = d;
+  const late = requestStart !== undefined && requestStart !== received;
+  const previous = lastSnapshot?.instanceId;
+  const legacy = instanceId === undefined && revision === undefined;
+  if (!legacy && (typeof instanceId !== "string" || !instanceId.trim() || !Number.isSafeInteger(revision) || revision! < 1)) return;
+  // 新连接的第一份完整看板可校正实例归属，也能在服务回退时重新进入旧协议。
+  const first = requestStart === undefined && reconnecting;
+  if (first) reconnecting = false;
+  if (previous !== instanceId) {
+    if (late || (!first && (legacy || retired.has(instanceId!)))) return;
+    if (previous) retired.add(previous);
+    if (instanceId) retired.delete(instanceId);
+  } else if (legacy) {
+    if (late) return;
+  } else {
+    if (revision! < lastSnapshot!.revision!) return;
+    if (revision === lastSnapshot!.revision) {
+      // 同版只确认同步成功。失败的已读等操作可以用原快照回退，不采纳重复帧中的内容。
+      if (requestStart === undefined) ++received;
+      else if (!late) workItems.value = lastSnapshot!;
+      clearStale();
+      return;
+    }
+  }
+  lastSnapshot = d;
+  ++received;
   const prevArchivedCount = lastArchivedCount;
   if (typeof d.archivedCount === "number") lastArchivedCount = d.archivedCount;
   workItems.value = d; workError.value = ""; clearStale();
@@ -190,12 +226,17 @@ let workInflight: Promise<void> | null = null;
 /** 拉一份看板。同一时刻只发一个（首屏 startLive 与 WorkPage 挂载各叫一次，4519 实测发了两遍）：在飞的那个就是答案 */
 export function refreshWork(): Promise<void> {
   if (workInflight) return workInflight;
-  workInflight = doRefreshWork().finally(() => { workInflight = null; });
-  return workInflight;
+  const pull = doRefreshWork().finally(() => { if (workInflight === pull) workInflight = null; });
+  return workInflight = pull;
 }
 async function doRefreshWork() {
-  try { setWorkItems(await getJSON<WorkItemsPayload>("/api/work/items")); }
-  catch (e) {
+  // 同代可比较版本。跨代响应和旧服务器保留发起请求时的接收顺序保护。
+  const before = received, generation = connection;
+  try {
+    const data = await getJSON<WorkItemsPayload>("/api/work/items");
+    if (generation === connection) setWorkItems(data, before);
+  } catch (e) {
+    if (generation !== connection || before !== received) return;
     const msg = (e as ApiError).message || "看板暂时载入不了";
     if (!workItems.value) { workError.value = msg; return; }
     workStale.value = msg;

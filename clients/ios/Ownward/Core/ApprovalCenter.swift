@@ -26,6 +26,7 @@ final class ApprovalCenter {
     private(set) var unsupported = false
     private var seen: Set<String> = []
     private var titles: [String: String] = [:]         // taskId → 看板标题
+    private let titleOrder = WorkSnapshotOrder(polling: true)
 
     init(client: OwnwardClient) { self.client = client }
 
@@ -96,8 +97,15 @@ final class ApprovalCenter {
 
     /// 给还没补过标题的 Decision 补任务标题
     private func enrich() async {
-        guard decisions.contains(where: { titles[$0.taskId] == nil }), let w = try? await client.workItems() else { return }
-        for it in w.items where it.kind == "task" { titles[it.id] = it.title }
+        guard decisions.contains(where: { titles[$0.taskId] == nil }) else { return }
+        let request = titleOrder.beginRequest()
+        guard let w = try? await client.workItems(), !Task.isCancelled else { return }
+        switch titleOrder.receive(w, request: request) {
+        case .apply:
+            for it in w.items where it.kind == "task" { titles[it.id] = it.title }
+        case .unchanged, .confirmed: break
+        case .ignore: return
+        }
         for d in decisions where titles[d.taskId] == nil { titles[d.taskId] = "" }
     }
 

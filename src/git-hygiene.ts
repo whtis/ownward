@@ -2,11 +2,12 @@
 // 扫描活跃角色绑定仓库 + 指定工作根目录（默认 ~/workspace/{work,private}，排除 ref/scratch/staging）+ Ownward worktree，
 // 识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与
 // P2（已合并或上游 [gone] 的本地分支、陈旧未合并分支、陈旧 stash）。
-// 支持状态指纹去重冷却、每日定时触发（默认 23:00，quietExempt 不受 23:00 静默时段误吞）、
+// 支持状态指纹去重冷却、定期触发（默认每周五 17:00，支持 weekly / weekdays / daily；quietExempt 避免自定义夜间时段被静默误吞）、
 // 联动 publishShare 生成完整交互 HTML 清单，并通过飞书卡片 + macOS 横幅 + 主对话投递。
 import { createHash } from "crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "fs";
 import { basename, join, resolve } from "path";
+import { Cron } from "croner";
 import { registerAgentTool } from "./agent-tool-registry.ts";
 import { BRAND_FAVICON_LINK_TAG } from "./brand-icon.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
@@ -14,13 +15,24 @@ import { notify } from "./notify.ts";
 import { isWithin } from "./path-within.ts";
 import { listRoles, type Role } from "./roles.ts";
 import { normalizeShareVisibility, publishShare, shareVisibilityLabel, type ShareVisibility } from "./share.ts";
-import { cfg, DATA, ensureDir, expandHome, fmt, log, run, TZ, workbenchUrl } from "./util.ts";
+import { cfg, DATA, ensureDir, expandHome, fmt, localCfg, log, run, TZ, workbenchUrl } from "./util.ts";
 import { listWorktrees, worktreeRoot, type WorktreeEntry } from "./worktrees.ts";
+
+export type GitHygieneFrequency = "weekly" | "weekdays" | "daily";
+export type GitHygieneWeekday = "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat";
+
+export const GIT_HYGIENE_DEFAULT_FREQUENCY: GitHygieneFrequency = "weekly";
+export const GIT_HYGIENE_DEFAULT_WEEKDAY: GitHygieneWeekday = "fri";
+export const GIT_HYGIENE_DEFAULT_SCHEDULE = "17:00";
+export const GIT_HYGIENE_CATCHUP_MINUTES = 90;
 
 export interface GitHygieneConfig {
   enabled: boolean;
+  frequency: GitHygieneFrequency;
+  weekday: GitHygieneWeekday;
   schedule: string;
-  weekdaysOnly: boolean;
+  /** @deprecated 兼容旧配置：未显式指定 frequency 时，weekdaysOnly=true 视为 frequency="weekdays" */
+  weekdaysOnly?: boolean;
   includeRoots: string[];
   excludePatterns: string[];
   ignoreRepos: string[];
@@ -125,17 +137,89 @@ const MIN_MS = 60_000;
 const PROTECTED_BRANCHES = new Set(["main", "master", "dev", "develop", "release", "production"]);
 const SKIP_SCAN_DIRS = new Set(["node_modules", "dist", "build", "target", ".git", ".worktrees", ".next", "vendor", "__pycache__"]);
 
-export function gitHygieneConfig(override?: Partial<GitHygieneConfig>): GitHygieneConfig {
-  const raw = (cfg.gitHygiene && typeof cfg.gitHygiene === "object" ? cfg.gitHygiene : {}) as Partial<GitHygieneConfig>;
+const WEEKDAY_TO_NUM: Record<GitHygieneWeekday, number> = {
+  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
+};
+const NUM_TO_WEEKDAY: Record<number, GitHygieneWeekday> = {
+  0: "sun", 1: "mon", 2: "tue", 3: "wed", 4: "thu", 5: "fri", 6: "sat", 7: "sun",
+};
+const WEEKDAY_ALIASES: Record<string, GitHygieneWeekday> = {
+  sun: "sun", sunday: "sun", "0": "sun", "7": "sun", 周日: "sun", 星期日: "sun", 星期天: "sun",
+  mon: "mon", monday: "mon", "1": "mon", 周一: "mon", 星期一: "mon",
+  tue: "tue", tuesday: "tue", "2": "tue", 周二: "tue", 星期二: "tue",
+  wed: "wed", wednesday: "wed", "3": "wed", 周三: "wed", 星期三: "wed",
+  thu: "thu", thursday: "thu", "4": "thu", 周四: "thu", 星期四: "thu",
+  fri: "fri", friday: "fri", "5": "fri", 周五: "fri", 星期五: "fri",
+  sat: "sat", saturday: "sat", "6": "sat", 周六: "sat", 星期六: "sat",
+};
+const WEEKDAY_ZH: Record<GitHygieneWeekday, string> = {
+  sun: "周日", mon: "周一", tue: "周二", wed: "周三", thu: "周四", fri: "周五", sat: "周六",
+};
+
+export function normalizeGitHygieneFrequency(
+  raw: unknown,
+  fallback: GitHygieneFrequency = GIT_HYGIENE_DEFAULT_FREQUENCY,
+): GitHygieneFrequency {
+  if (typeof raw === "string") {
+    const v = raw.trim().toLowerCase();
+    if (v === "weekly" || v === "weekdays" || v === "daily") return v;
+  }
+  return fallback;
+}
+
+export function normalizeGitHygieneWeekday(
+  raw: unknown,
+  fallback: GitHygieneWeekday = GIT_HYGIENE_DEFAULT_WEEKDAY,
+): GitHygieneWeekday {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw in NUM_TO_WEEKDAY) {
+    return NUM_TO_WEEKDAY[raw]!;
+  }
+  if (typeof raw === "string") {
+    const v = raw.trim().toLowerCase();
+    if (v in WEEKDAY_ALIASES) return WEEKDAY_ALIASES[v]!;
+  }
+  return fallback;
+}
+
+export function normalizeGitHygieneSchedule(raw: unknown, fallback = GIT_HYGIENE_DEFAULT_SCHEDULE): string {
+  if (typeof raw === "string") {
+    const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(raw.trim());
+    if (m) return `${m[1]!.padStart(2, "0")}:${m[2]!}`;
+  }
+  return fallback;
+}
+
+export function resolveGitHygieneConfig(
+  rawInput?: Partial<GitHygieneConfig>,
+  override?: Partial<GitHygieneConfig>,
+  localInput?: Partial<GitHygieneConfig>,
+): GitHygieneConfig {
+  const raw = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Partial<GitHygieneConfig>;
+  const localRaw = (localInput && typeof localInput === "object" ? localInput : {}) as Partial<GitHygieneConfig>;
   const merged = { ...raw, ...override };
   const arr = (v: unknown, fallback: string[]) =>
     Array.isArray(v) ? v.map((x) => String(x || "").trim()).filter(Boolean) : fallback;
   const num = (v: unknown, fallback: number, min = 0) =>
     typeof v === "number" && Number.isFinite(v) && v >= min ? v : fallback;
+
+  let frequency: GitHygieneFrequency;
+  if (override?.frequency !== undefined) {
+    frequency = normalizeGitHygieneFrequency(override.frequency);
+  } else if (override?.weekdaysOnly === true) {
+    frequency = "weekdays";
+  } else if (localRaw.frequency !== undefined) {
+    frequency = normalizeGitHygieneFrequency(localRaw.frequency);
+  } else if (localRaw.weekdaysOnly === true) {
+    frequency = "weekdays";
+  } else {
+    frequency = normalizeGitHygieneFrequency(raw.frequency);
+  }
+
   return {
     enabled: merged.enabled !== false,
-    schedule: typeof merged.schedule === "string" && /^\d{1,2}:\d{2}$/.test(merged.schedule.trim()) ? merged.schedule.trim() : "23:00",
-    weekdaysOnly: merged.weekdaysOnly === true,
+    frequency,
+    weekday: normalizeGitHygieneWeekday(merged.weekday),
+    schedule: normalizeGitHygieneSchedule(merged.schedule),
     includeRoots: arr(merged.includeRoots, ["~/workspace/work", "~/workspace/private"]),
     excludePatterns: arr(merged.excludePatterns, ["ref", "scratch", "private/ownward/dev"]),
     ignoreRepos: arr(merged.ignoreRepos, []),
@@ -145,6 +229,36 @@ export function gitHygieneConfig(override?: Partial<GitHygieneConfig>): GitHygie
     cooldownDays: num(merged.cooldownDays, 3, 0),
     postToAssistant: merged.postToAssistant !== false,
   };
+}
+
+export function gitHygieneConfig(override?: Partial<GitHygieneConfig>): GitHygieneConfig {
+  const raw = (cfg.gitHygiene && typeof cfg.gitHygiene === "object" ? cfg.gitHygiene : {}) as Partial<GitHygieneConfig>;
+  const localRaw = (localCfg.gitHygiene && typeof localCfg.gitHygiene === "object" ? localCfg.gitHygiene : {}) as Partial<GitHygieneConfig>;
+  return resolveGitHygieneConfig(raw, override, localRaw);
+}
+
+export function gitHygieneCronExpr(config: Pick<GitHygieneConfig, "frequency" | "weekday" | "schedule">): string {
+  const schedule = normalizeGitHygieneSchedule(config.schedule);
+  const [hh, mm] = schedule.split(":").map((n) => parseInt(n, 10));
+  const freq = normalizeGitHygieneFrequency(config.frequency);
+  if (freq === "daily") return `${mm} ${hh} * * *`;
+  if (freq === "weekdays") return `${mm} ${hh} * * 1-5`;
+  const wd = WEEKDAY_TO_NUM[normalizeGitHygieneWeekday(config.weekday)];
+  return `${mm} ${hh} * * ${wd}`;
+}
+
+export function formatGitHygieneSchedule(config: Pick<GitHygieneConfig, "frequency" | "weekday" | "schedule">): string {
+  const schedule = normalizeGitHygieneSchedule(config.schedule);
+  const freq = normalizeGitHygieneFrequency(config.frequency);
+  if (freq === "daily") return `每天 ${schedule}`;
+  if (freq === "weekdays") return `工作日 ${schedule}`;
+  return `每${WEEKDAY_ZH[normalizeGitHygieneWeekday(config.weekday)]} ${schedule}`;
+}
+
+function matchesScheduleDay(config: Pick<GitHygieneConfig, "frequency" | "weekday">, weekdayNum: number): boolean {
+  if (config.frequency === "daily") return true;
+  if (config.frequency === "weekdays") return weekdayNum >= 1 && weekdayNum <= 5;
+  return weekdayNum === WEEKDAY_TO_NUM[config.weekday];
 }
 
 function canonical(p: string): string {
@@ -755,11 +869,12 @@ function localClockParts(nowMs: number, timeZone = TZ): { date: string; hhmm: st
   const hour = Number(get("hour")) % 24;
   const minute = Number(get("minute"));
   const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const wdKey = get("weekday").replace(/\.$/, "");
   return {
     date: `${get("year")}-${get("month")}-${get("day")}`,
     hhmm: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`,
     minutesOfDay: hour * 60 + minute,
-    weekday: wdMap[get("weekday")] ?? 1,
+    weekday: wdMap[wdKey] ?? 1,
   };
 }
 
@@ -793,9 +908,10 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
     return { report, notified: false, reason: "cooldown", freshP1Count: 0, freshP2Count: 0 };
   }
 
-  // 无 P1 仅 P2 时：非手动触发仅在周五汇总，避免每天为几条已合分支弹窗
+  // 仅在每日/工作日高频模式下，无 P1 仅 P2 时推迟到周五汇总，避免每天为几条已合分支弹窗；
+  // 每周模式本身一周仅触发一次，按配置星期直接汇总 P1 与 P2。
   const clock = localClockParts(nowMs, deps.timeZone);
-  if (!opts.force && freshP1Count === 0 && clock.weekday !== 5) {
+  if (!opts.force && config.frequency !== "weekly" && freshP1Count === 0 && clock.weekday !== 5) {
     return { report, notified: false, reason: "p2-deferred-to-friday", freshP1Count: 0, freshP2Count };
   }
 
@@ -843,7 +959,7 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
   }
 
   const targetRoute = assistantThreadId ? `/?tab=work&item=${encodeURIComponent(`as:${assistantThreadId}`)}` : "/?tab=today";
-  // quietExempt: true 保证每晚 23:00 的定时提醒不会被 23:00 开始的 quietHours 静默吞掉
+  // quietExempt: true 保证按计划触发的提醒（即使自定义在夜间静默时段）不会被 quietHours 静默吞掉
   await (deps.notifyFn ?? notify)(headline, {
     source: "git-hygiene",
     level: freshP1Count > 0 ? "act" : "fyi",
@@ -882,24 +998,94 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
   };
 }
 
+export interface GitHygieneNextRunOpts {
+  config?: Partial<GitHygieneConfig>;
+  now?: number;
+  timeZone?: string;
+  dataRoot?: string;
+  /** 可显式传入最近一次已触发的本地日期（YYYY-MM-DD）；未传且提供 dataRoot 时从状态文件读取 */
+  lastScheduledDate?: string | null;
+}
+
+export interface GitHygieneScheduleInfo {
+  enabled: boolean;
+  frequency: GitHygieneFrequency;
+  weekday: GitHygieneWeekday;
+  schedule: string;
+  timeZone: string;
+  cron: string;
+  label: string;
+  lastScheduledDate: string | null;
+  nextRunAt: string | null;
+}
+
+/** 计算下一次预定触发时间（本地/配置时区）。若当日已触发（lastScheduledDate 匹配），自动跳至下一周期。 */
+export function nextGitHygieneRunAt(opts: GitHygieneNextRunOpts = {}): Date | null {
+  const config = gitHygieneConfig(opts.config);
+  if (!config.enabled) return null;
+  const nowMs = opts.now ?? Date.now();
+  const timeZone = opts.timeZone ?? TZ;
+  const lastDate = opts.lastScheduledDate !== undefined
+    ? (opts.lastScheduledDate || undefined)
+    : (opts.dataRoot ? readHygieneState(opts.dataRoot).lastScheduledDate : undefined);
+
+  const cron = new Cron(gitHygieneCronExpr(config), { timezone: timeZone, paused: true });
+  let cursor = new Date(nowMs - 1);
+  for (let i = 0; i < 8; i++) {
+    const next = cron.nextRun(cursor);
+    if (!next) return null;
+    const nextDate = localClockParts(next.getTime(), timeZone).date;
+    if (!lastDate || nextDate !== lastDate) return next;
+    cursor = new Date(next.getTime() + 1_000);
+  }
+  return null;
+}
+
+export function gitHygieneScheduleInfo(opts: GitHygieneNextRunOpts = {}): GitHygieneScheduleInfo {
+  const config = gitHygieneConfig(opts.config);
+  const timeZone = opts.timeZone ?? TZ;
+  const dataRoot = opts.dataRoot ?? DATA;
+  const lastScheduledDate = opts.lastScheduledDate !== undefined
+    ? (opts.lastScheduledDate || null)
+    : (readHygieneState(dataRoot).lastScheduledDate ?? null);
+  const next = nextGitHygieneRunAt({
+    config,
+    now: opts.now,
+    timeZone,
+    lastScheduledDate,
+  });
+  return {
+    enabled: config.enabled,
+    frequency: config.frequency,
+    weekday: config.weekday,
+    schedule: config.schedule,
+    timeZone,
+    cron: gitHygieneCronExpr(config),
+    label: formatGitHygieneSchedule(config),
+    lastScheduledDate,
+    nextRunAt: next ? next.toISOString() : null,
+  };
+}
+
 let scheduleRunning = false;
 
-/** daemon 每分钟调用：判断是否到了当日预定时间点（默认 23:00，含 90 分钟休眠唤醒补跑窗） */
+/** daemon 每分钟调用：按配置频率判断是否进入预定触发窗口（默认每周五 17:00，含 90 分钟休眠唤醒补跑窗；错过窗口不跨日/跨周补跑） */
 export async function sweepGitHygieneSchedule(deps: GitHygieneDeps = {}): Promise<GitHygieneRunResult | null> {
   const config = gitHygieneConfig(deps.config);
   if (!config.enabled) return null;
   if (scheduleRunning) return null;
 
   const nowMs = (deps.now ?? Date.now)();
-  const clock = localClockParts(nowMs, deps.timeZone);
-  if (config.weekdaysOnly && (clock.weekday === 0 || clock.weekday === 6)) return null;
+  const timeZone = deps.timeZone ?? TZ;
+  const clock = localClockParts(nowMs, timeZone);
+  if (!matchesScheduleDay(config, clock.weekday)) return null;
 
   const [hh, mm] = config.schedule.split(":").map((n) => parseInt(n, 10));
   if (!Number.isFinite(hh) || !Number.isFinite(mm)) return null;
   const targetMinutes = hh! * 60 + mm!;
   const diff = clock.minutesOfDay - targetMinutes;
-  // 在目标时刻至其后 90 分钟内触发一次（兼容休眠唤醒补跑，又不至于第二天误触发）
-  if (diff < 0 || diff > 90) return null;
+  // 在目标时刻至其后 90 分钟内触发一次（兼容休眠唤醒补跑；错过窗口或跨天后不立即补跑，等待下一个预定周期）
+  if (diff < 0 || diff > GIT_HYGIENE_CATCHUP_MINUTES) return null;
 
   const dataRoot = deps.dataRoot ?? DATA;
   const state = readHygieneState(dataRoot);

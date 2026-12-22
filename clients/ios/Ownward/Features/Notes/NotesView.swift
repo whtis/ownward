@@ -491,15 +491,26 @@ struct NotesView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button(tr("复制链接", "Copy link"), systemImage: "doc.on.doc") {
-                UIPasteboard.general.string = item.url
+            let hasCode = item.visibility == "passcode" && !(item.passcode ?? "").isEmpty
+            Button(
+                hasCode ? tr("复制直达链接", "Copy direct link") : tr("复制链接", "Copy link"),
+                systemImage: "doc.on.doc"
+            ) {
+                UIPasteboard.general.string = shareDirectUrl(item)
                 Haptics.success()
-                toast = tr("已复制链接", "Link copied")
+                toast = hasCode ? tr("已复制带码直达链接", "Direct link copied") : tr("已复制链接", "Link copied")
             }
             Button(tr("复制分享信息", "Copy bundle"), systemImage: "square.and.arrow.up") {
                 UIPasteboard.general.string = formatShareCopyBundle(item)
                 Haptics.success()
                 toast = tr("已复制分享信息", "Share info copied")
+            }
+            if hasCode {
+                Button(tr("仅复制纯链", "Copy plain link"), systemImage: "link") {
+                    UIPasteboard.general.string = sharePlainUrl(item)
+                    Haptics.success()
+                    toast = tr("已复制纯链接", "Plain link copied")
+                }
             }
         }
     }
@@ -632,6 +643,7 @@ private struct ShareDetailSheet: View {
     @State private var titleDraft: String
     @State private var editingTitle = false
     @State private var showPasscode = false
+    @State private var customExpiryDate: Date
     @State private var busy = false
     @State private var pendingRollback: ShareRevisionItem?
     @State private var confirmDelete = false
@@ -651,10 +663,19 @@ private struct ShareDetailSheet: View {
         self.onDeleted = onDeleted
         _item = State(initialValue: share)
         _titleDraft = State(initialValue: share.title)
+        let initDate: Date = {
+            if !share.expired, let exp = share.expiresAt, let d = TimeFormat.parse(exp), d > Date() {
+                return d
+            }
+            return Date().addingTimeInterval(7 * 86_400)
+        }()
+        _customExpiryDate = State(initialValue: initDate)
     }
 
     var body: some View {
         let val = shareValidityInfo(item)
+        let expDay = formatShareExpiryDate(item.expiresAt)
+        let hasDirectCode = item.visibility == "passcode" && !(item.passcode ?? "").isEmpty
         NavigationStack {
             List {
                 Section(tr("基本信息", "Details")) {
@@ -692,7 +713,7 @@ private struct ShareDetailSheet: View {
                     HStack {
                         Text(tr("有效期", "Validity")).font(.owLabelS).foregroundStyle(OW.textDim)
                         Spacer()
-                        Text(val.text)
+                        Text(expDay.isEmpty ? val.text : "\(val.text) (\(expDay))")
                             .font(.owLabelS)
                             .foregroundStyle(val.tone == "expired" ? OW.danger : (val.tone == "soon" ? OW.warn : OW.text))
                     }
@@ -735,17 +756,17 @@ private struct ShareDetailSheet: View {
                         Haptics.tap()
                         let target: URL? = !item.previewPath.isEmpty
                             ? client.absURL(item.previewPath)
-                            : URL(string: item.url)
+                            : URL(string: shareDirectUrl(item))
                         if let target { openURL(target) }
                     } label: {
                         Label(tr("在浏览器预览", "Preview in browser"), systemImage: "safari")
                     }
                     Button {
-                        UIPasteboard.general.string = item.url
+                        UIPasteboard.general.string = shareDirectUrl(item)
                         Haptics.success()
-                        toast = tr("已复制链接", "Link copied")
+                        toast = hasDirectCode ? tr("已复制带码直达链接", "Direct link copied") : tr("已复制链接", "Link copied")
                     } label: {
-                        Label(tr("复制链接", "Copy link"), systemImage: "doc.on.doc")
+                        Label(hasDirectCode ? tr("复制直达链接", "Copy direct link") : tr("复制链接", "Copy link"), systemImage: "doc.on.doc")
                     }
                     Button {
                         UIPasteboard.general.string = formatShareCopyBundle(item)
@@ -753,6 +774,15 @@ private struct ShareDetailSheet: View {
                         toast = tr("已复制标题、链接与访问码", "Copied share bundle")
                     } label: {
                         Label(tr("复制完整分享文案", "Copy full share bundle"), systemImage: "square.and.arrow.up")
+                    }
+                    if hasDirectCode {
+                        Button {
+                            UIPasteboard.general.string = sharePlainUrl(item)
+                            Haptics.success()
+                            toast = tr("已复制纯链接", "Plain link copied")
+                        } label: {
+                            Label(tr("仅复制纯链", "Copy plain link"), systemImage: "link")
+                        }
                     }
                 }
 
@@ -784,6 +814,9 @@ private struct ShareDetailSheet: View {
                                     toast = tr("已复制访问码", "Passcode copied")
                                 }
                                 .font(.owLabelS).foregroundStyle(OW.accent)
+                            } else {
+                                Text(tr("仅存哈希（重置后可带码）", "Hash only (reset to embed)"))
+                                    .font(.owLabelS).foregroundStyle(OW.textDim)
                             }
                             Button(tr("重置", "Reset")) {
                                 Task { await patch(["resetPasscode": .bool(true)]) }
@@ -793,16 +826,40 @@ private struct ShareDetailSheet: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        Button(tr("+7 天", "+7d")) { Task { await patch(["extendDays": .number(7)]) } }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Button(tr("1 天", "1d")) { Task { await patch(["expiresDays": .number(1)]) } }
+                                .buttonStyle(.bordered)
+                            Button(tr("7 天", "7d")) { Task { await patch(["expiresDays": .number(7)]) } }
+                                .buttonStyle(.bordered)
+                            Button(tr("30 天", "30d")) { Task { await patch(["expiresDays": .number(30)]) } }
+                                .buttonStyle(.bordered)
+                            Button(tr("90 天", "90d")) { Task { await patch(["expiresDays": .number(90)]) } }
+                                .buttonStyle(.bordered)
+                            Button(tr("永久", "Permanent")) { Task { await patch(["permanent": .bool(true)]) } }
+                                .buttonStyle(.bordered)
+                                .disabled(busy || item.expiresAt == nil)
+                        }
+                        .font(.owLabelS)
+                        .disabled(busy)
+
+                        HStack {
+                            DatePicker(
+                                tr("指定日期", "Custom date"),
+                                selection: $customExpiryDate,
+                                in: Calendar.current.startOfDay(for: Date())...,
+                                displayedComponents: .date
+                            )
+                            .font(.owLabelS)
+                            Button(tr("保存", "Save")) {
+                                let dayStr = shareDateInputString(customExpiryDate)
+                                Task { await patch(["expiresAt": .string(dayStr)]) }
+                            }
+                            .font(.owLabelS.weight(.semibold))
                             .buttonStyle(.bordered)
-                        Button(tr("+30 天", "+30d")) { Task { await patch(["extendDays": .number(30)]) } }
-                            .buttonStyle(.bordered)
-                        Button(tr("设为永久", "Permanent")) { Task { await patch(["permanent": .bool(true)]) } }
-                            .buttonStyle(.bordered)
+                            .disabled(busy)
+                        }
                     }
-                    .font(.owLabelS)
-                    .disabled(busy)
                 }
 
                 if !item.revisions.isEmpty {
@@ -899,6 +956,9 @@ private struct ShareDetailSheet: View {
             if res.ok, let updated = res.share {
                 item = updated
                 titleDraft = updated.title
+                if !updated.expired, let exp = updated.expiresAt, let d = TimeFormat.parse(exp), d > Date() {
+                    customExpiryDate = d
+                }
                 onUpdated(updated)
                 Haptics.success()
                 toast = res.generatedPasscode == true

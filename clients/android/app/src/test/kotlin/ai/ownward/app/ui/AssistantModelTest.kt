@@ -479,7 +479,16 @@ class AssistantModelTest {
         assertEquals("expired", shareValidityInfo(resp.shares[1], nowMs).tone)
         val bundle = formatShareCopyBundle(resp.shares[0])
         assertTrue(bundle.contains("架构评审报告"))
+        assertTrue(bundle.contains("https://example.com/share/code/tok1#code=654321"))
         assertTrue(bundle.contains("654321"))
+        assertTrue(bundle.contains("点链自动填入"))
+        assertEquals("https://example.com/share/code/tok1#code=654321", shareDirectUrl(resp.shares[0]))
+        assertEquals("https://example.com/share/code/tok1", sharePlainUrl(resp.shares[0]))
+        assertEquals("https://example.com/share/link/tok0", shareDirectUrl(resp.shares[1]))
+        assertEquals("2026-12-12", formatShareExpiryDate("2026-12-12T03:00:00.000Z", "UTC"))
+        assertNull(validateShareCustomDate("2026-12-12", nowMs, "UTC"))
+        assertTrue(validateShareCustomDate("2026-12-09", nowMs, "UTC") != null)
+        assertTrue(validateShareCustomDate("2026-02-30", nowMs, "UTC") != null)
         assertEquals("2.0 KB", formatShareBytes(2048))
     }
 

@@ -37,7 +37,7 @@ function currentUrlContext(): SideUrlContext {
   };
 }
 
-export function openSideFile(path: string, opts: { label?: string; lineStart?: number; lineEnd?: number } = {}): boolean {
+export function openSideFile(path: string, opts: Parameters<typeof makeFileTabInput>[1] = {}): boolean {
   const tab = makeFileTabInput(path, opts);
   if (!tab) return false;
   notifySidePaneOpening();

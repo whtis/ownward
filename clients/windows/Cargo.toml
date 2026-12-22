@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "ownward-windows"
-version = "4.10.0"
+version = "4.11.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"

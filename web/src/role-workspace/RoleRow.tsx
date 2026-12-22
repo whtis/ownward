@@ -1,4 +1,5 @@
 import { t } from "../i18n.ts";
+import { botForRole } from "../lark/bots-store.ts";
 import { ageOf } from "../work/ListRows.tsx";
 import { avatarChar } from "../work/list-model.ts";
 import { ASSISTANT, UNASSIGNED, attentionFor, cleanPreviewText, roleAvatarColor } from "./model.ts";
@@ -6,6 +7,7 @@ import type { WorkspaceRole } from "./types.ts";
 
 export function RoleRow({ role, selected, onClick, onAttention }: { role: WorkspaceRole; selected: boolean; onClick: () => void; onAttention: (id: string) => void }) {
   const summary = role.summary, attention = attentionFor(role);
+  const boundBot = role.role?.id ? botForRole(role.role.id) : null;
   const rawSub = role.key === ASSISTANT ? t("交代事情、了解进展") : summary?.last || role.role?.description || (role.key === UNASSIGNED ? t("没有绑定角色的工作") : t("还没有会话"));
   const sub = cleanPreviewText(rawSub) || rawSub;
   return (
@@ -17,7 +19,7 @@ export function RoleRow({ role, selected, onClick, onAttention }: { role: Worksp
         </span>
         <span class="nx-rw-role-content">
           <span class="nx-rw-role-top">
-            <strong>{role.name}</strong>
+            <strong>{role.name}{boundBot?.enabled && <span class="nx-lb-tag" title={t("已绑定飞书机器人：{0}", boundBot.label || boundBot.profile)}>{t("飞书")}</span>}</strong>
             <time>{summary?.lastAt ? ageOf(summary.lastAt) : ""}</time>
           </span>
           <span class="nx-rw-role-sub">

@@ -1,15 +1,11 @@
 /* V4 Polish: Subtle Sidebar Engine Short Badge + Slim Rail Pill, Lightweight Buttonless Engine Menu, RoleChat, Role Peek, Shift Controls */
-.nx-eng-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
-.nx-eng-wrap[data-slim="true"] { width: 100%; justify-content: center; }
 .nx-sb-engine {
-  height: 24px; padding: 0 7px; border: 0; border-radius: var(--radius-control);
+  flex: none; height: 24px; padding: 0 4px 0 8px; border: 0; border-radius: var(--radius-control);
   display: inline-flex; align-items: center; gap: 5px;
   background: transparent; color: var(--text-tertiary); font: inherit; font-size: 11.5px; cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
 .nx-sb-engine:hover, .nx-sb-engine[data-open="true"] { background: var(--surface-hover); color: var(--text-primary); }
-.nx-sb-engine-dot { width: 5px; height: 5px; border-radius: 50%; flex: none; background: var(--border-strong); }
-.nx-sb-engine-dot[data-active="true"] { background: var(--accent); }
 .nx-sb-engine-v { font-size: 11.5px; font-weight: 500; white-space: nowrap; }
 .nx-sb-engine[data-active="true"] .nx-sb-engine-v { color: var(--text-secondary); }
 .nx-sb-engine:hover .nx-sb-engine-v, .nx-sb-engine[data-open="true"] .nx-sb-engine-v { color: var(--text-primary); }
@@ -20,16 +16,14 @@
 .nx-slim-item.nx-new-btn { min-height: 44px; height: 44px; width: 46px; }
 
 .nx-rail-engine {
-  width: 46px; height: 32px; padding: 0 3px; border: 0; border-radius: var(--radius-row);
-  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  width: 46px; height: 28px; padding: 0; border: 0; border-radius: var(--radius-row);
+  display: inline-flex; align-items: center; justify-content: center; gap: 2px;
   background: transparent; color: var(--text-tertiary); font: inherit; cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
 .nx-rail-engine:hover, .nx-rail-engine[data-open="true"] { background: var(--surface-hover); color: var(--text-primary); }
-.nx-rail-engine-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--border-strong); }
-.nx-rail-engine-dot[data-active="true"] { background: var(--accent); }
 .nx-rail-engine-val {
-  max-width: 34px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 38px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 10px; font-weight: 500; line-height: 1.2; color: var(--text-secondary);
 }
 .nx-src-obs-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }

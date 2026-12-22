@@ -32,7 +32,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -66,6 +65,7 @@ import ai.ownward.app.data.GoalsSummary
 import ai.ownward.app.data.StewardInfo
 import ai.ownward.app.data.Meeting
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.WorkSnapshotOrder
 import ai.ownward.app.data.ReportDraftDetail
 import ai.ownward.app.data.ReportDraftSummary
 import ai.ownward.app.data.ShiftJobItem
@@ -90,6 +90,8 @@ private class TodayState {
     var offline by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var loadedOnce by mutableStateOf(false)
+    var draftLoadFailed by mutableStateOf(false)
+    var draftsLoaded by mutableStateOf(false)
     var workItems by mutableStateOf<List<ai.ownward.app.data.WorkItem>>(emptyList())
     var shifts by mutableStateOf<List<ShiftJobItem>>(emptyList())
     var reportDrafts by mutableStateOf<List<ReportDraftSummary>>(emptyList())
@@ -98,16 +100,17 @@ private class TodayState {
     var prsExpanded by mutableStateOf(false)
     var dismissingPrIds by mutableStateOf(setOf<String>())
     var activeDraft by mutableStateOf<ReportDraftDetail?>(null)
+    var busyDraftIds by mutableStateOf(setOf<String>())
     var draftBusy by mutableStateOf(false)
     var draftEditMode by mutableStateOf(false)
     var draftEditText by mutableStateOf("")
-    var draftConfirmWrite by mutableStateOf(false)
     var draftFeedback by mutableStateOf<String?>(null)
+    var draftFeedbackIsError by mutableStateOf(false)
 }
 
 /**
  * V4「今日」：页头问候 + 「N 件待办」（口径 = web TodayPage 主栏计数，todayPendingCount），
- * 区块：会议条 → agent 状态 → 待你审的草稿 → 定时任务（仅生效 Shift，带完成状态且可点进最近一次运行）→ 行动卡 → 本周目标 → 项目健康。
+ * 区块：会议条 → 需要关注 → 待审草稿 → 行动卡 → 定时任务 → 本周目标 → 项目健康。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -119,7 +122,8 @@ fun TodayScreen(
     onDraftConsumed: () -> Unit = {},
     bridgedActionIds: Set<String> = emptySet(),
 ) {
-    val st = remember { TodayState() }
+    val st = remember(client) { TodayState() }
+    val workOrder = remember(client) { WorkSnapshotOrder(polling = true) }
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
 
@@ -132,10 +136,11 @@ fun TodayScreen(
                     st.activeDraft = r.draft
                     st.draftEditMode = false
                     st.draftEditText = r.draft.content
-                    st.draftConfirmWrite = false
                     st.draftFeedback = null
+                    st.draftFeedbackIsError = false
                 } else {
                     st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("找不到该草稿", "Draft not found")
+                    st.draftFeedbackIsError = true
                 }
             } finally {
                 st.draftBusy = false
@@ -157,15 +162,21 @@ fun TodayScreen(
         val g = async { runCatching { client.goals() }.getOrNull() }
         val s = async { runCatching { client.stewards().stewards }.getOrNull() }
         val tz = async { runCatching { client.state().timezone }.getOrNull() }
-        val wi = async { runCatching { client.workItems().items }.getOrNull() }
+        val request = workOrder.beginRequest()
+        val wi = async { runCatching { client.workItems() }.getOrNull() }
         val sh = async { runCatching { client.shifts() }.getOrNull() }
         val dr = async { runCatching { client.reportDrafts() }.getOrNull() }
         st.goals = g.await()?.takeIf { it.goals.isNotEmpty() }
         st.stewards = s.await().orEmpty()
         tz.await()?.let { st.timezone = it }
-        wi.await()?.let { st.workItems = it }
+        wi.await()?.let {
+            if (workOrder.receive(it, request) == WorkSnapshotOrder.Result.APPLY) st.workItems = it.items
+        }
         sh.await()?.takeIf { it.ok }?.let { st.shifts = it.shifts }
-        dr.await()?.takeIf { it.ok }?.let { st.reportDrafts = it.drafts }
+        val drafts = dr.await()?.takeIf { it.ok }
+        if (drafts != null) st.reportDrafts = drafts.drafts
+        st.draftLoadFailed = drafts == null
+        st.draftsLoaded = true
     }
 
     suspend fun refresh() = coroutineScope {
@@ -220,29 +231,10 @@ fun TodayScreen(
         contentWindowInsets = WindowInsets.statusBars,
         topBar = {
             TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(tr("今日", "Today"), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false))
-                        if (androidx.compose.ui.platform.LocalDensity.current.fontScale < 1.5f) {
-                            Spacer(Modifier.width(8.dp))
-                            TodayCapsule(
-                                actions = st.actions,
-                                attention = st.attention,
-                                pendingDrafts = st.reportDrafts.count { it.status == "pending" },
-                                errors = st.errors,
-                                loadedOnce = st.loadedOnce,
-                                offline = st.offline,
-                            )
-                        }
-                    }
-                },
+                title = { Text(tr("今日", "Today"), fontWeight = FontWeight.Bold) },
                 modifier = Modifier.glassBar(),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
                 actions = {
-                    IconButton(onClick = { scope.launch { refresh(); refreshSide() } }) {
-                        Icon(Icons.Filled.Refresh, tr("刷新", "Refresh"))
-                    }
                     IconButton(onClick = onOpenSettings) {
                         Icon(Icons.Filled.Settings, tr("设置", "Settings"))
                     }
@@ -268,13 +260,21 @@ fun TodayScreen(
             ),
         ) {
             val visibleActions = todayActions(st.actions, bridgedActionIds)
-            item { TodayGreeting(visibleActions, st.attention, st.reportDrafts.count { it.status == "pending" }, st.loadedOnce, st.timezone) }
+            item(key = "today-summary") {
+                TodaySummary(
+                    count = todayPendingCount(visibleActions, st.attention, st.reportDrafts.count { it.status == "pending" }),
+                    loaded = st.loadedOnce && st.draftsLoaded,
+                    failed = st.offline || st.errors.isNotEmpty() || st.draftLoadFailed,
+                    timezone = st.timezone,
+                )
+            }
             item { ErrorBanner(st.error) }
             if (st.activeDraft == null && !st.draftFeedback.isNullOrBlank()) {
                 item(key = "draft-feedback") {
+                    val fbColor = if (st.draftFeedbackIsError) ownwardColors.Warn else MaterialTheme.colorScheme.primary
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = ownwardColors.Warn.copy(alpha = 0.14f),
+                        color = fbColor.copy(alpha = 0.14f),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     ) {
                         Row(
@@ -284,10 +284,10 @@ fun TodayScreen(
                             Text(
                                 st.draftFeedback.orEmpty(),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = ownwardColors.Warn,
+                                color = fbColor,
                                 modifier = Modifier.weight(1f),
                             )
-                            TextButton(onClick = { st.draftFeedback = null }) {
+                            TextButton(onClick = { st.draftFeedback = null; st.draftFeedbackIsError = false }) {
                                 Text(tr("知道了", "Dismiss"), style = MaterialTheme.typography.labelSmall)
                             }
                         }
@@ -301,22 +301,35 @@ fun TodayScreen(
             val showAttentionError = st.errors.containsKey("attention")
             val attention = st.attention
             if (attention.isNotEmpty() || showAttentionError) {
-                item { SectionHeader(tr("agent 状态", "Agent status")) }
+                item { SectionHeader(tr("需要关注", "Needs attention")) }
                 if (showAttentionError) {
                     item { SectionErrorRow(st.errors["attention"] ?: "") }
                 }
-                items(attention.size, key = { i -> attention[i].taskId }) { i ->
+                items(attention.size, key = { i -> "attention-" + attention[i].taskId }) { i ->
                     AttentionRow(attention[i], onOpenTask)
                 }
             }
 
             // 2. 待你审的草稿（如日会周表草稿：预览、编辑、人工确认写入）
+            if (st.draftLoadFailed) {
+                item(key = "drafts-error") {
+                    SectionErrorRow(tr("待审草稿加载失败，下拉重试", "Drafts couldn't be loaded. Pull to retry."))
+                }
+            }
             if (st.reportDrafts.isNotEmpty()) {
                 item(key = "hdr-report-drafts") {
-                    SectionHeader(tr("待你审的草稿 · ${st.reportDrafts.size}", "Drafts to review · ${st.reportDrafts.size}"))
+                    SectionHeader(tr("待审草稿 · ${st.reportDrafts.size}", "Drafts to review · ${st.reportDrafts.size}"))
                 }
                 items(st.reportDrafts.size, key = { i -> "rd-" + st.reportDrafts[i].id }) { i ->
                     val d = st.reportDrafts[i]
+                    val draftKey = "${d.jobId}:${d.date}"
+                    val writingNow = draftKey in st.busyDraftIds
+                    val hasErr = !d.lastError.isNullOrBlank()
+                    val statusColor = when {
+                        d.status == "writing" -> MaterialTheme.colorScheme.primary
+                        hasErr -> ownwardColors.Danger
+                        else -> ownwardColors.Warn
+                    }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = ownwardColors.Surface1,
@@ -327,13 +340,25 @@ fun TodayScreen(
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(8.dp).background(if (d.status == "writing") MaterialTheme.colorScheme.primary else ownwardColors.Warn, CircleShape))
+                                Box(Modifier.size(8.dp).background(statusColor, CircleShape))
                                 Spacer(Modifier.width(8.dp))
                                 Text(d.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                 Text(
-                                    if (d.status == "writing") tr("写入中…", "Writing…") else tr("待审", "Pending"),
+                                    when {
+                                        d.status == "writing" -> tr("写入中…", "Writing…")
+                                        hasErr -> tr("写入失败", "Write failed")
+                                        else -> tr("待审", "Pending")
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (d.status == "writing") MaterialTheme.colorScheme.primary else ownwardColors.Warn,
+                                    color = statusColor,
+                                )
+                            }
+                            if (hasErr) {
+                                Text(
+                                    d.lastError.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ownwardColors.Danger,
+                                    modifier = Modifier.padding(start = 16.dp),
                                 )
                             }
                             val sub = listOfNotNull(d.diffSummary.takeIf { it.isNotBlank() }, d.roleName?.takeIf { it.isNotBlank() }).joinToString(" · ")
@@ -351,15 +376,48 @@ fun TodayScreen(
                                 )
                             }
                             FlowRow(Modifier.padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (d.status != "writing") {
+                                    TextButton(
+                                        enabled = !writingNow,
+                                        onClick = {
+                                            st.busyDraftIds = st.busyDraftIds + draftKey
+                                            scope.launch {
+                                                try {
+                                                    val r = runCatching { client.approveReportDraft(d.jobId, d.date) }.getOrNull()
+                                                    if (r?.ok == true) {
+                                                        st.draftFeedback = r.msg.ifBlank { tr("已开始写入飞书，完成后自动收口", "Writing to Feishu; will auto-complete when done") }
+                                                        st.draftFeedbackIsError = false
+                                                        refreshSide()
+                                                    } else {
+                                                        st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("派发失败", "Dispatch failed")
+                                                        st.draftFeedbackIsError = true
+                                                    }
+                                                } finally {
+                                                    st.busyDraftIds = st.busyDraftIds - draftKey
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text(
+                                            when {
+                                                writingNow -> tr("写入中…", "Writing…")
+                                                hasErr -> tr("重试写入飞书", "Retry Feishu write")
+                                                else -> tr("写入飞书", "Write to Feishu")
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
                                 TextButton(onClick = { openDraft(d.jobId, d.date) }) {
-                                    Text(tr("看草稿", "View draft"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(tr("看草稿", "View draft"), style = MaterialTheme.typography.labelSmall, fontWeight = if (d.status == "writing") FontWeight.SemiBold else FontWeight.Normal)
                                 }
                                 d.docUrl?.takeIf { it.startsWith("http") }?.let { url ->
                                     TextButton(onClick = { runCatching { uriHandler.openUri(url) } }) {
                                         Text(tr("打开原文档", "Open doc"), style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
-                                if (d.status == "writing" && !d.writeTaskId.isNullOrBlank()) {
+                                if (!d.writeTaskId.isNullOrBlank() && (d.status == "writing" || hasErr)) {
                                     TextButton(onClick = { onOpenTask(d.writeTaskId) }) {
                                         Text(tr("查看写入任务", "View write task"), style = MaterialTheme.typography.labelSmall)
                                     }
@@ -374,13 +432,29 @@ fun TodayScreen(
                 }
             }
 
-            // 3. 定时任务（仅展示当前生效 enabled=true 的 Shift，明确完成情况并支持点击进入最近一次执行记录）
+            // 3. 行动卡 (Actions)
+            val showActionsError = st.errors.containsKey("actions")
+            val actions = visibleActions
+            if (actions.isNotEmpty() || showActionsError) {
+                item { SectionHeader(tr("待处理", "To do")) }
+                if (showActionsError) {
+                    item { SectionErrorRow(st.errors["actions"] ?: "") }
+                }
+                items(actions.size, key = { i -> "action-" + actions[i].id }) { i ->
+                    ActionCard(actions[i], client, onOpenTask) {
+                        st.actions = st.actions.filter { it.id != actions[i].id }
+                        scope.launch { refresh() }
+                    }
+                }
+            }
+
+            // 4. 定时任务（仅展示当前生效 enabled=true 的 Shift，明确完成情况并支持点击进入最近一次执行记录）
             val activeShifts = st.shifts.filter { it.enabled }
             if (activeShifts.isNotEmpty()) {
                 item(key = "hdr-shifts") {
                     SectionHeader(tr("定时任务 · ${activeShifts.size}", "Scheduled tasks · ${activeShifts.size}"))
                 }
-                val shownShifts = if (st.shiftsExpanded) activeShifts else activeShifts.take(5)
+                val shownShifts = if (st.shiftsExpanded) activeShifts else activeShifts.take(3)
                 items(shownShifts.size, key = { i -> "sh-" + shownShifts[i].id }) { i ->
                     val sh = shownShifts[i]
                     val busy = sh.id in st.busyShiftIds
@@ -514,7 +588,7 @@ fun TodayScreen(
                         }
                     }
                 }
-                if (activeShifts.size > 5) {
+                if (activeShifts.size > 3) {
                     item(key = "sh-toggle") {
                         TextButton(
                             onClick = { st.shiftsExpanded = !st.shiftsExpanded },
@@ -522,7 +596,7 @@ fun TodayScreen(
                         ) {
                             Text(
                                 if (st.shiftsExpanded) tr("收起", "Collapse")
-                                else tr("展开其余 ${activeShifts.size - 5} 项", "Show ${activeShifts.size - 5} more"),
+                                else tr("展开其余 ${activeShifts.size - 3} 项", "Show ${activeShifts.size - 3} more"),
                                 style = MaterialTheme.typography.labelMedium,
                             )
                         }
@@ -530,34 +604,7 @@ fun TodayScreen(
                 }
             }
 
-            // 5. 行动卡 (Actions)
-            val showActionsError = st.errors.containsKey("actions")
-            val actions = visibleActions
-            if (actions.isNotEmpty() || showActionsError) {
-                item { SectionHeader(tr("行动卡", "Actions")) }
-                if (showActionsError) {
-                    item { SectionErrorRow(st.errors["actions"] ?: "") }
-                }
-                items(actions.size, key = { i -> actions[i].id }) { i ->
-                    ActionCard(actions[i], client, onOpenTask) {
-                        st.actions = st.actions.filter { it.id != actions[i].id }
-                        scope.launch { refresh() }
-                    }
-                }
-            }
-
             val quietPrs = quietPrItems(st.workItems).filter { it.id !in st.dismissingPrIds }
-            if (st.loadedOnce && !st.offline && st.reportDrafts.isEmpty() && activeShifts.isEmpty() && st.attention.isEmpty() && actions.isEmpty() && quietPrs.isEmpty() && st.errors.isEmpty()) {
-                item {
-                    Text(
-                        tr("都处理完了", "All caught up"),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(32.dp),
-                    )
-                }
-            }
-
             // 6. 本周目标（只读：勾选在网页端做，手机上看进度）
             st.goals?.let { g ->
                 val w = goalsWeek(g)
@@ -661,6 +708,7 @@ fun TodayScreen(
 
     st.activeDraft?.let { draft ->
         val dirty = st.draftEditText != draft.content
+        val hasErr = !draft.lastError.isNullOrBlank()
         AlertDialog(
             onDismissRequest = { if (!st.draftBusy) st.activeDraft = null },
             title = {
@@ -686,12 +734,20 @@ fun TodayScreen(
                         TextButton(onClick = { st.draftEditMode = true }) {
                             Text(tr("编辑", "Edit"), fontWeight = if (st.draftEditMode) FontWeight.Bold else FontWeight.Normal)
                         }
+                        Spacer(Modifier.weight(1f))
+                        if (!draft.writeTaskId.isNullOrBlank() && (draft.status == "writing" || hasErr)) {
+                            TextButton(onClick = { st.activeDraft = null; onOpenTask(draft.writeTaskId) }) {
+                                Text(tr("查看写入任务", "View write task"))
+                            }
+                        }
                         if (!draft.docUrl.isNullOrBlank()) {
-                            Spacer(Modifier.weight(1f))
                             TextButton(onClick = { runCatching { uriHandler.openUri(draft.docUrl) } }) {
                                 Text(tr("原文档", "Doc"))
                             }
                         }
+                    }
+                    if (hasErr) {
+                        Text(draft.lastError.orEmpty(), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Danger)
                     }
                     if (st.draftEditMode) {
                         OutlinedTextField(
@@ -710,7 +766,7 @@ fun TodayScreen(
                         }
                     }
                     st.draftFeedback?.let { fb ->
-                        Text(fb, style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
+                        Text(fb, style = MaterialTheme.typography.labelSmall, color = if (st.draftFeedbackIsError) ownwardColors.Warn else MaterialTheme.colorScheme.primary)
                     }
                 }
             },
@@ -728,9 +784,11 @@ fun TodayScreen(
                                             st.activeDraft = r.draft
                                             st.draftEditText = r.draft.content
                                             st.draftFeedback = tr("草稿已保存", "Draft saved")
+                                            st.draftFeedbackIsError = false
                                             refreshSide()
                                         } else {
                                             st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("保存失败", "Save failed")
+                                            st.draftFeedbackIsError = true
                                         }
                                     } finally {
                                         st.draftBusy = false
@@ -739,22 +797,64 @@ fun TodayScreen(
                             },
                         ) { Text(tr("保存", "Save")) }
                     }
-                    if (draft.status == "writing" && !draft.writeTaskId.isNullOrBlank()) {
-                        Button(onClick = { st.activeDraft = null; onOpenTask(draft.writeTaskId) }) {
-                            Text(tr("查看写入", "View write"))
+                    when {
+                        draft.status == "writing" -> {
+                            TextButton(enabled = false, onClick = {}) {
+                                Text(tr("写入中…", "Writing…"))
+                            }
                         }
-                    } else {
-                        Button(
-                            enabled = !st.draftBusy,
-                            onClick = { st.draftConfirmWrite = true },
-                        ) { Text(tr("确认写入", "Approve write")) }
+                        draft.status == "written" && !dirty -> {
+                            TextButton(enabled = false, onClick = {}) {
+                                Text(tr("已写入飞书", "Written to Feishu"))
+                            }
+                        }
+                        else -> {
+                            Button(
+                                enabled = !st.draftBusy,
+                                onClick = {
+                                    scope.launch {
+                                        st.draftBusy = true
+                                        try {
+                                            if (st.draftEditText != draft.content) {
+                                                val saved = runCatching { client.saveReportDraft(draft.jobId, draft.date, st.draftEditText) }.getOrNull()
+                                                if (saved?.ok != true) {
+                                                    st.draftFeedback = saved?.msg?.ifBlank { null } ?: tr("保存失败，未派发写入", "Save failed")
+                                                    st.draftFeedbackIsError = true
+                                                    return@launch
+                                                }
+                                            }
+                                            val r = runCatching { client.approveReportDraft(draft.jobId, draft.date) }.getOrNull()
+                                            if (r?.ok == true) {
+                                                st.activeDraft = null
+                                                st.draftFeedback = r.msg.ifBlank { tr("已开始写入飞书，完成后自动收口", "Writing to Feishu; will auto-complete when done") }
+                                                st.draftFeedbackIsError = false
+                                                refreshSide()
+                                            } else {
+                                                st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("派发失败", "Dispatch failed")
+                                                st.draftFeedbackIsError = true
+                                            }
+                                        } finally {
+                                            st.draftBusy = false
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    when {
+                                        st.draftBusy -> tr("写入中…", "Writing…")
+                                        hasErr -> tr("重试写入飞书", "Retry Feishu write")
+                                        else -> tr("写入飞书", "Write to Feishu")
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             },
             dismissButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
-                        enabled = !st.draftBusy,
+                        enabled = !st.draftBusy && draft.status != "writing",
                         onClick = {
                             scope.launch {
                                 st.draftBusy = true
@@ -765,6 +865,7 @@ fun TodayScreen(
                                         refreshSide()
                                     } else {
                                         st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("操作失败", "Failed")
+                                        st.draftFeedbackIsError = true
                                     }
                                 } finally {
                                     st.draftBusy = false
@@ -776,48 +877,6 @@ fun TodayScreen(
                 }
             },
         )
-
-        if (st.draftConfirmWrite) {
-            AlertDialog(
-                onDismissRequest = { st.draftConfirmWrite = false },
-                title = { Text(tr("确认写入飞书文档？", "Write to Feishu doc?")) },
-                text = { Text(tr("将派发任务把这份已审阅草稿局部写入对应单元格并回读核验。", "This will dispatch a task to write the reviewed draft into the target cells and verify.")) },
-                confirmButton = {
-                    Button(
-                        enabled = !st.draftBusy,
-                        onClick = {
-                            scope.launch {
-                                st.draftBusy = true
-                                try {
-                                    if (st.draftEditText != draft.content) {
-                                        val saved = runCatching { client.saveReportDraft(draft.jobId, draft.date, st.draftEditText) }.getOrNull()
-                                        if (saved?.ok != true) {
-                                            st.draftFeedback = saved?.msg?.ifBlank { null } ?: tr("保存失败，未派发写入", "Save failed")
-                                            st.draftConfirmWrite = false
-                                            return@launch
-                                        }
-                                    }
-                                    val r = runCatching { client.approveReportDraft(draft.jobId, draft.date) }.getOrNull()
-                                    st.draftConfirmWrite = false
-                                    if (r?.ok == true) {
-                                        st.activeDraft = null
-                                        refreshSide()
-                                        r.taskId?.takeIf { it.isNotBlank() }?.let { onOpenTask(it) }
-                                    } else {
-                                        st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("派发失败", "Dispatch failed")
-                                    }
-                                } finally {
-                                    st.draftBusy = false
-                                }
-                            }
-                        },
-                    ) { Text(tr("确定写入", "Confirm")) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { st.draftConfirmWrite = false }) { Text(tr("取消", "Cancel")) }
-                },
-            )
-        }
     }
 }
 
@@ -848,75 +907,18 @@ private fun formatShiftSchedule(sh: ShiftJobItem): String = when (sh.schedule.ki
     }
 }
 
-/** 页头那颗胶囊：「N 件待办」（todayPendingCount，与 web 今日页主栏计数同口径）；卡住的标红、有区块没加载出来标黄 */
+/** 日期、问候使用 daemon 时区。计数只用过滤后的行动项，避免和审批条重复。 */
 @Composable
-private fun TodayCapsule(
-    actions: List<Action>,
-    attention: List<AttentionItem>,
-    pendingDrafts: Int,
-    errors: Map<String, String>,
-    loadedOnce: Boolean,
-    offline: Boolean,
-) {
-    val text: String
-    val color: Color
-    val ownwardColors = LocalOwnwardColors.current
-    if (offline) {
-        text = tr("离线", "Offline")
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    } else if (!loadedOnce) {
-        text = tr("加载中", "Loading")
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    } else {
-        val n = todayPendingCount(actions, attention, pendingDrafts)
-        text = if (n > 0) tr("$n 件待办", "$n to do") else if (errors.isNotEmpty()) tr("部分未加载", "Partly not loaded") else tr("都处理完了", "All caught up")
-        color = when {
-            attention.any { it.kind == "stuck" } -> ownwardColors.Danger
-            errors.isNotEmpty() -> ownwardColors.Warn
-            n > 0 -> MaterialTheme.colorScheme.primary
-            else -> ownwardColors.Success
-        }
-    }
-
-    // 高度不写死：字体放到 200% 时 labelSmall 有 22sp 以上，写死 22dp 会把字裁掉
-    Surface(
-        shape = CircleShape,
-        color = color.copy(alpha = 0.14f),
-        modifier = Modifier.heightIn(min = 22.dp).semantics(mergeDescendants = true) {},
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-        ) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .background(color, CircleShape)
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text,
-                style = MaterialTheme.typography.labelSmall,
-                color = color,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-    }
-}
-
-/** 问候 + 日期，按 daemon 时区（/api/state.timezone），不按手机本地 */
-@Composable
-private fun TodayGreeting(actions: List<Action>, attention: List<AttentionItem>, pendingDrafts: Int, loadedOnce: Boolean, timezone: String?) {
+private fun TodaySummary(count: Int, loaded: Boolean, failed: Boolean, timezone: String?) {
     val now = System.currentTimeMillis()
     val zone = runCatching { timezone?.takeIf { it.isNotBlank() }?.let { java.time.ZoneId.of(it) } }.getOrNull() ?: java.time.ZoneId.systemDefault()
     val date = java.time.format.DateTimeFormatter.ofPattern(tr("M月d日 EEE", "EEE, MMM d"), UiLang.locale).format(java.time.Instant.ofEpochMilli(now).atZone(zone))
-    val n = if (loadedOnce) todayPendingCount(actions, attention, pendingDrafts) else null
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-        Text(hello(hourIn(now, timezone)) + tr("，", ", ") + date, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        if (n != null) Text(
-            if (n > 0) tr("$n 件待办", "$n to do") else tr("没有要你动手的事", "Nothing needs your hands"),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp).semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text(date, style = MaterialTheme.typography.bodySmall, color = ownwardColors.TextSecondary)
+        Text(
+            if (loaded) todayHeadline(hourIn(now, timezone), count, failed) else tr("正在整理今天的工作台…", "Putting today together…"),
+            style = MaterialTheme.typography.titleLarge,
         )
     }
 }

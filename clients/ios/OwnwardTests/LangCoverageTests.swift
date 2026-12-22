@@ -235,7 +235,7 @@ struct LangSwitchTests {
     }
 
     @Test(.lang(.en)) func 钉英文时共享表的文案出英文() {
-        #expect(AppTab.allCases.map(\.title) == ["Main chat", "Work", "Today", "More"])
+        #expect(AppTab.allCases.map(\.title) == ["Chats", "Work", "Today", "More"])
         // 「PR」组（30b0527：7 天没动静的旧 PR 单独一组）是专名，两种语言都不译
         #expect(workGroups.map(\.label) == ["Waiting for you", "Running", "Concluded", "PR"])
         #expect(ItemView.allCases.map(\.label) == ["Conclusion", "Chat", "Process"])
@@ -244,7 +244,7 @@ struct LangSwitchTests {
     }
 
     @Test(.lang(.zh)) func 钉中文时同一批文案出中文() {
-        #expect(AppTab.allCases.map(\.title) == ["主对话", "事项", "今日", "更多"])
+        #expect(AppTab.allCases.map(\.title) == ["会话", "事项", "今日", "更多"])
         #expect(workGroups.map(\.label) == ["等你", "在跑", "有结论", "PR"])
         #expect(UILang.resolve(["zh-Hans-CN"]) == .zh)
         #expect(UILang.resolve(["en-US", "zh-Hant-TW"]) == .zh)

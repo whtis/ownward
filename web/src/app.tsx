@@ -2,7 +2,7 @@
 // - 会话现场（TIS.ME 主对话 / 具体事项会话）：左侧始终保持 248px 统一宽栏（品牌 + 5 个清晰一级入口 + 原地二级折叠事项分组与视角轻切换 + 底部引擎与设置），切换事项与翻找历史全程稳定双栏不横跳；
 // - 自带目录页（今日 / 角色与记忆 / 笔记库 / 来源 / 设置）：左侧自动收窄为 56px 图标轨（可点 » 临时浮出宽栏），绝不双宽栏或左右复读列表；
 // - 手机（≤ 640）：底栏三项 + 右下 48px 新建浮钮 + 右上「⋯」菜单。
-import { pendingDecisions } from "./state/decisions.ts";
+import { pendingDecisions } from "./state/decision-sync.ts";
 import { effect } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -39,7 +39,6 @@ import { desktopBridge, isRemoteDesktopClient, modKey, openDesktopConnectionSett
 import { pinnedViews, refreshPinnedViews, viewIconPath } from "./state/pinned-views.ts";
 
 const ActiveEnginePill = lazyPage<{ slim?: boolean }>(() => import("./ActiveEnginePill.tsx").then((m) => m.ActiveEnginePill), { quiet: true });
-const QuotaBars = lazyPage(() => import("./work/meters.tsx").then((m) => m.QuotaBars), { quiet: true });
 const UpdatePill = lazyPage<{ slim?: boolean }>(() => import("./UpdatePill.tsx").then((m) => m.UpdatePill), { quiet: true });
 const ImportProgress = lazyPage(() => import("./onboarding/ImportProgress.tsx").then((m) => m.ImportProgress), { quiet: true });
 const TextDialog = lazyPage(() => import("./work/TextDialog.tsx").then((m) => m.TextDialog), { quiet: true });
@@ -48,7 +47,7 @@ const SidePaneHost = lazyPage<SidePaneHostProps>(() => import("./side-pane/SideP
 
 const WorkPage = lazyPage<{ desktopSidebar: boolean }>(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
 const SidebarMatters = lazyPage<SidebarMattersProps>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
-effect(() => { if (pickerOpen.value) WorkPage.preload(); if (route.value.tab === "work" && !isPhone()) SidebarMatters.preload(); });
+effect(() => { if (route.value.tab === "work" && !isPhone()) SidebarMatters.preload(); });
 const RolesPage = lazyPage(() => import("./role-workspace/RolesPage.tsx").then((m) => m.RolesPage));
 const LibraryPage = lazyPage(() => import("./library/LibraryPage.tsx").then((m) => m.LibraryPage));
 
@@ -61,7 +60,11 @@ function prefetchNeighbors(tab: Tab) {
   afterFirstScreen(() => idle(() => { for (const n of adjacentTabs(tab)) PRELOAD[n]?.(); preloadPage("palette"); NewPicker.preload(); }));
 }
 
-const NewPicker = lazyPage(() => import("./new/NewPicker.tsx").then((m) => m.NewPicker), { quiet: true, dialog: closePicker });
+// 预取选择器时并行备好工作页和正文框，避免 Enter 后首字落在加载占位上。
+const NewPicker = lazyPage(async () => {
+  const [picker] = await Promise.all([import("./new/NewPicker.tsx"), WorkPage.preload(), import("./new/pane.tsx").then((m) => m.preloadPickerPanes())]);
+  return picker.NewPicker;
+}, { quiet: true, dialog: closePicker });
 const ShortcutsDialog = lazyPage(() => import("./ShortcutsDialog.tsx").then((m) => m.ShortcutsDialog), { quiet: true, dialog: () => { shortcutsOpen.value = false; } });
 
 const NavIc = ({ children }: { children: ComponentChildren }) => <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{children}</svg>;
@@ -267,23 +270,23 @@ function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) 
   );
 }
 
-function LiveDot({ slim = false }: { slim?: boolean }) {
+function WorkbenchConnection() {
   const s = live.value;
   const err = loadError.value;
   const queue = Number(daemonState.value?.queue || 0);
-  let tone = "ok", text = t("已连接"), title = text;
+  let tone = "ok", text = t("工作台 已连接"), title = text;
   if (!s.ok) {
     tone = "bad";
-    text = s.retries ? t("{0}s 后重连", Math.round(s.retryInMs / 1000)) : t("连接中");
+    text = s.retries ? t("工作台 {0}s 后重连", Math.round(s.retryInMs / 1000)) : t("工作台 连接中");
     title = err?.kind === "auth" ? t("没有访问权限：{0}", err.message) : text;
   } else if (queue > 0) {
     if (queue > 20) tone = "warn";
     title = t("已连接 · {0} 件待分流", queue);
   }
   return (
-    <div class="nx-live" title={title} role="status" aria-live="polite">
-      <span class="nx-live-dot" data-tone={tone} />
-      {!slim && (!s.ok ? <span class="nx-live-text">{text}</span> : null)}
+    <div class="nx-connection" data-tone={tone} title={title} role="status">
+      <span class="nx-connection-name">{text}</span>
+      {tone === "warn" && <span>{t("{0} 待分流", queue)}</span>}
     </div>
   );
 }
@@ -306,13 +309,10 @@ function WideSidebar({ floating = false, onClose, onCollapse, scrollTopRef }: { 
       </div>
       <div class="nx-sb-foot">
         <UpdatePill />
+        <ActiveEnginePill />
         <div class="nx-sb-btm">
           <WideNavRow tab="settings" onNavigate={onClose} />
-          <div class="nx-sb-meta">
-            <ActiveEnginePill />
-            <QuotaBars />
-            <LiveDot />
-          </div>
+          <WorkbenchConnection />
         </div>
       </div>
     </nav>
@@ -361,8 +361,7 @@ function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle
       <ActiveEnginePill slim />
       <UpdatePill slim />
       {slimBtn("settings")}
-      <QuotaBars />
-      <LiveDot slim />
+      <WorkbenchConnection />
     </nav>
   );
 }

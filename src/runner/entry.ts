@@ -5,16 +5,18 @@ import { CodexRunnerProvider } from "../providers/codex/adapter.ts";
 import { AgyRunnerProvider } from "../providers/agy/adapter.ts";
 import { PiRunnerProvider } from "../providers/pi/adapter.ts";
 import { parseAgyExtraMcpServers } from "../agent-tools.ts";
-import { cfg, rotateLogFile } from "../util.ts";
+import { compactConfig } from "../compact-policy.ts";
+import { cfg, rotateLogFile, startConfigWatch } from "../util.ts";
 import { emitCoreLog } from "../kernel/observability/contracts.ts";
 import { createBreaker } from "../heartbeat-breaker.ts";
 
+startConfigWatch();
 const dataRoot = resolve(process.env.OWNWARD_DATA_ROOT || "data");
 if (process.env.OWNWARD_RUNNER_ALLOW_FAKE === "1") throw new Error("生产 Runner 拒绝启用 Fake Provider");
 const command=(id:"claude-code"|"codex"|"codebuddy"|"agy"|"pi",fallback:string):string[]=>{const value=cfg.providers?.[id]?.command;if(!Array.isArray(value)||!value.length||value.some((part:unknown)=>typeof part!=="string"||!part))return[fallback];return[...value];};
 const providers=new Map<string,ClaudeCodeRunnerProvider|CodexRunnerProvider|AgyRunnerProvider|PiRunnerProvider>();
 if(cfg.providers?.["claude-code"]?.enabled!==false){const provider=new ClaudeCodeRunnerProvider(command("claude-code","claude"),process.env,{dataRoot});providers.set(provider.id,provider);}
-if(cfg.providers?.codex?.enabled!==false){const provider=new CodexRunnerProvider(command("codex","codex"),process.env,{dataRoot});providers.set(provider.id,provider);}
+if(cfg.providers?.codex?.enabled!==false){const provider=new CodexRunnerProvider(command("codex","codex"),process.env,{dataRoot,compactConfig:()=>compactConfig(cfg.engine)});providers.set(provider.id,provider);}
 // CodeBuddy（腾讯）：CLI 是 Claude Code 协议克隆，复用同一 adapter 换命令即可。
 // opt-in（enabled===true 才启）：默认装机没有这个 CLI，别让 resolver 报「未注册」变成常态
 if(cfg.providers?.codebuddy?.enabled===true){const provider=new ClaudeCodeRunnerProvider(command("codebuddy","codebuddy"),process.env,{dataRoot,providerId:"codebuddy"});providers.set(provider.id,provider);}

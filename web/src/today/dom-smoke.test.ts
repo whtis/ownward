@@ -8,7 +8,7 @@ import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 // 钉死「现在」在当天正午：夹具里的站会（now − 3h）/ 周会（now + 1h）要落在同一天里，不然 bun test 的 UTC 0–3 点之间站会绕到前一天、
 // 日程按 HH:mm 排就反了（2026-11-04 两次偶发红）。组件读的也是 Date.now，所以一起钉
 const realNow = Date.now;
-const NOON = (() => { const d = new Date(); d.setHours(12, 0, 0, 0); return d.getTime(); })();
+const NOON = (() => { const d = new Date(2026, 11, 4); d.setHours(12, 0, 0, 0); return d.getTime(); })();
 Date.now = () => NOON;
 const nowMs = Date.now(), now = new Date(nowMs).toISOString(), twoMinAgo = new Date(nowMs - 120_000).toISOString();
 const ACTIONS = [
@@ -30,6 +30,9 @@ const ITEMS = [
 const DECISIONS = [{ id: "20261104-ab:r1", taskId: "20261104-ab", sessionId: "20261104-ab", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test workbench.test.ts", brief: "Bash: bun test" }, policy: { verdict: "ask", why: "低风险，不出 worktree" }, state: "pending", requestedAt: twoMinAgo, rememberLimit: "any" }];
 const reply = (url: string): [number, unknown] => {
   const p = url.split("?")[0];
+  if (p === "/api/today/goals") return [200, { ok: true, week: "2026-W45", version: "v1", text: "- 备课" }];
+  if (p === "/api/memory/goals/confirm") return [200, { ok: false, msg: "版本冲突" }];
+  if (p === "/api/system/session-command") return [200, { ok: true, commandId: "cmd-1", outcome: "unknown-outcome", terminal: true }];
   if (p === "/api/actions") return [200, ACTIONS];
   if (p === "/api/work/items") return [200, { items: ITEMS, columns: { "needs-you": 3, running: 1, done: 1 }, generatedAt: "" }];
   if (p === "/api/decisions") return [200, DECISIONS];
@@ -89,6 +92,22 @@ const reply = (url: string): [number, unknown] => {
         sourceTaskId: "20261204-vgmq",
         updatedAt: now,
       },
+      {
+        id: "work-daily-curator:2026-12-02",
+        jobId: "work-daily-curator",
+        date: "2026-12-02",
+        title: "日会周表草稿 · 2026-12-02",
+        roleId: "memory-curator-work",
+        roleName: "记忆整理员（工作）",
+        status: "pending",
+        diffSummary: "1 处潜在冲突",
+        preview: "### 2026-12-02 结果\n1. 跟进数据迁移。",
+        docUrl: "https://example.feishu.cn/wiki/DEMO1234567890",
+        sourceTaskId: "20261203-src1",
+        writeTaskId: "20261203-err1",
+        lastError: "在线目标栏已有冲突手填内容",
+        updatedAt: now,
+      },
     ],
   }];
   if (p === "/api/report-drafts/work-daily-curator/2026-12-03") return [200, {
@@ -108,7 +127,8 @@ const reply = (url: string): [number, unknown] => {
       updatedAt: now,
     },
   }];
-  if (p === "/api/report-drafts/work-daily-curator/2026-12-03/approve") return [200, { ok: true, taskId: "20261204-wr01", msg: "已派发写入任务" }];
+  if (p === "/api/report-drafts/work-daily-curator/2026-12-03/approve") return [200, { ok: true, taskId: "20261204-wr01", msg: "已开始写入飞书，完成后自动收口" }];
+  if (p === "/api/report-drafts/work-daily-curator/2026-12-02/approve") return [200, { ok: true, taskId: "20261204-wr02", msg: "已开始写入飞书，完成后自动收口" }];
   if (p === "/api/report-drafts/work-daily-curator/2026-12-03/skip") return [200, { ok: true, msg: "已跳过本次草稿" }];
   if (p === "/api/search" || p === "/api/vault/search") return [200, { ok: true, hits: [] }];
   return [200, []];
@@ -136,10 +156,10 @@ test("今日总览与工作/定时排期去重：主栏只画个人行动项，�
   expect(todayCards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["action", "action", "action"]);
   expect(root.querySelector("#nx-td-needs-t .nx-td-h2-n")?.textContent).toBe("3");
   expect(todayCards[0].querySelector(".nx-td-ti")?.textContent).toBe("方案论证待拍板: 测试要不要走真实链路");
-  expect(acts(todayCards[0])).toEqual(["完成", "推迟到明天", "忽略"]);
+  expect(acts(todayCards[0])).toEqual(["关闭提醒", "推迟到明天"]);
   expect(todayCards[0].querySelector(".nx-td-g")?.getAttribute("data-glyph")).toBe("diamond");
   expect(todayCards[1].querySelector(".nx-td-why")?.textContent).toContain("私聊最后一条来自对方：周五能交吗 · lark");
-  expect(acts(todayCards[1])).toEqual(["完成", "推迟到明天", "忽略"]);
+  expect(acts(todayCards[1])).toEqual(["关闭提醒", "推迟到明天"]);
   expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("任务想执行高危操作");
   expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("草稿已备好");
   expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("确认本周目标");
@@ -199,8 +219,14 @@ test("待你审的周目标卡；右栏 日程（已结束整行 tertiary）/ �
   const root = await mount(h(TodayPage, {}));
   await act(async () => { await sleep(80); });
   const drafts = [...root.querySelectorAll("#nx-td-drafts .nx-td-card")];
-  expect(drafts.map((c) => c.querySelector(".nx-td-ti")?.textContent)).toEqual(["日会周表草稿 · 2026-12-03", "新的一周：确认本周目标"]);
-  expect(acts(drafts[1])).toEqual(["打开笔记", "沿用上周目标", "本周不提醒"]);
+  expect(drafts.map((c) => c.querySelector(".nx-td-ti")?.textContent)).toEqual(["日会周表草稿 · 2026-12-03", "日会周表草稿 · 2026-12-02", "新的一周：确认本周目标"]);
+  expect(acts(drafts[2])).toEqual(["确认本周目标", "打开笔记", "本周不提醒"]);
+  // 旧草稿须先预览，卡上保留错误原因和「查看写入任务」。
+  expect(drafts[1].querySelector(".nx-td-err")?.textContent).toBe("在线目标栏已有冲突手填内容");
+  expect(drafts[1].textContent).toContain("旧草稿");
+  expect(btn(drafts[1], "重试写入飞书")).toBeUndefined();
+  expect(btn(drafts[1], "预览 / 编辑")).toBeTruthy();
+  expect(btn(drafts[1], "查看写入任务")).toBeTruthy();
   // 右栏「定时任务」：只显示生效的 Shift，已停用的不出现；展示完成状态且点击进入最近任务
   const shiftTitle = root.querySelector("#nx-td-routines-t .nx-td-h2-name")?.textContent;
   expect(shiftTitle).toBe("定时任务");
@@ -209,10 +235,20 @@ test("待你审的周目标卡；右栏 日程（已结束整行 tertiary）/ �
   expect(shiftRows[0].textContent).toContain("记忆整理员（工作）｜每日归档与日会周表草稿");
   expect(shiftRows[0].textContent).toContain("今日已完成");
   expect(shiftRows[0].textContent).not.toContain("已停用的尾盘扫描");
-  // 点「预览 / 编辑」弹出草稿预览框，支持切编辑
+  // 点「写入飞书」直接派发写入且不跳会话、不再弹二次确认
+  history.replaceState(null, "", "/?tab=today");
+  calls.length = 0;
+  expect(btn(drafts[0], "写入飞书")).toBeTruthy();
+  await act(async () => { btn(drafts[0], "写入飞书")!.click(); await sleep(40); });
+  expect(calls.some((c) => c.url === "/api/report-drafts/work-daily-curator/2026-12-03/approve")).toBe(true);
+  expect(location.search).toBe("?tab=today");
+  // 点「预览 / 编辑」弹出草稿预览框，支持切编辑，弹窗内点「写入飞书」也直接触发且不跳会话
   await act(async () => { btn(drafts[0], "预览 / 编辑")!.click(); await sleep(30); });
   expect(root.querySelector(".nx-td-draft-preview")?.textContent).toContain("完成示例模块接口改造");
-  await act(async () => { btn(root, "关闭", ".nx-td-draft")!.click(); await sleep(10); });
+  calls.length = 0;
+  await act(async () => { btn(root, "写入飞书", ".nx-td-draft")!.click(); await sleep(40); });
+  expect(calls.some((c) => c.url === "/api/report-drafts/work-daily-curator/2026-12-03/approve")).toBe(true);
+  expect(location.search).toBe("?tab=today");
   // 定时任务行附带「看草稿」按钮也可直达草稿预览
   expect(btn(shiftRows[0], "看草稿")).toBeTruthy();
   await act(async () => { btn(shiftRows[0], "看草稿")!.click(); await sleep(30); });
@@ -295,4 +331,52 @@ test("周目标卡与行动卡点「打开笔记」：按 vaultRoot 剥成相对
   expect(location.search).toBe("?tab=notes&path=work%2Fmemory%2F_candidates%2F2026-11-11.md");
   expect(router.route.value).toMatchObject({ tab: "notes", path: "work/memory/_candidates/2026-11-11.md", item: null });
   await act(() => render(null, cardRoot));
+});
+
+test("周目标内联修改带版本，冲突时保留修改供重新核对；新卡关闭后不回退上周", async () => {
+  const { Drafts } = await import("./TodayPage.tsx");
+  const { today } = await import("./store.ts");
+  const goal = today.value.actions.find(a => a.id.startsWith("memory:goals:"))!;
+  today.value = { ...today.value, actions: [{ ...goal, id: "memory:goals:2026-W44" }, goal] };
+  const root = await mount(h(Drafts, {}));
+  await act(async () => { await sleep(20); });
+  expect(root.querySelectorAll('[data-kind="goals"]')).toHaveLength(1);
+  const area = root.querySelector("textarea")!;
+  expect(area.value).toBe("- 备课");
+  await act(async () => { area.value = "- 写稿"; area.dispatchEvent(new Event("input", { bubbles: true })); });
+  calls.length = 0;
+  await act(async () => { btn(root, "保存并确认")!.click(); await sleep(15); });
+  expect(calls.at(-1)?.body).toEqual({ week: "2026-W45", version: "v1", text: "- 写稿" });
+  expect(root.textContent).toContain("版本冲突");
+  expect(area.value).toBe("- 写稿");
+  expect(btn(root, "保存并确认")!.hasAttribute("disabled")).toBe(false);
+  await act(async () => { today.value = { ...today.value, actions: [today.value.actions[0]!, { ...goal, state: "dismissed" }] }; });
+  expect(root.querySelector('[data-kind="goals"]')).toBeNull();
+  render(null, root);
+});
+
+test("未知结果只核对原命令，查看不会重试，报警与 PR 跟进先预览", async () => {
+  const { NeedsYou } = await import("./NeedsYou.tsx");
+  const { needsSummary, personalNeeds } = await import("./model.ts");
+  const { today } = await import("./store.ts");
+  const a = { ...today.value.actions[0]!, id: "runner-uncertain:t", ref: { task_id: "t", note: "command:cmd-1" } };
+  const it = { ...ITEMS[0], kind: "ask", column: "needs-you", id: "as:shift", shiftAlert: true, conclusion: "需核对报告", acts: ["seen"] };
+  const pr = { ...it, kind: "pr", prState: "ci-fail", id: "pr:owner/repo#1", column: "done", seen: false, shiftAlert: false, reason: "我的 PR：CI 没过" };
+  const summary = personalNeeds(needsSummary([it, pr] as any, [], [a], nowMs));
+  const root = await mount(h(NeedsYou, { summary, loading: false, error: false, boardError: "" }));
+  calls.length = 0;
+  expect(root.textContent).toContain("需核对报告");
+  expect(btn(root, "打开笔记")).toBeUndefined();
+  expect(btn(root, "批量")).toBeUndefined();
+  await act(async () => { btn(root, "核查本轮")!.click(); await sleep(10); });
+  expect(root.textContent).toContain("避免重复执行");
+  expect(calls.map(c => c.url)).toEqual(["/api/system/session-command?id=cmd-1"]);
+  await act(async () => { btn(root, "已核对，关闭提醒")!.click(); btn(root, "派任务跟进")!.click(); });
+  expect(root.textContent).toContain("不重跑任务");
+  expect(btn(root, "确认发给主助手")).toBeTruthy();
+  await act(async () => { (root.querySelector('[data-fold="pr"] button') as HTMLElement).click(); });
+  await act(async () => { btn(root, "派任务修复")!.click(); });
+  expect(root.querySelector<HTMLTextAreaElement>('[data-kind="pr"] textarea')?.value).toContain("https://github.com/owner/repo/pull/1");
+  expect(calls.some(c => c.method === "POST")).toBe(false);
+  render(null, root);
 });

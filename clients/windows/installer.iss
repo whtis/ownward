@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "4.10.0"
+  #define AppVersion "4.11.0"
 #endif
 #ifndef AppBuild
-  #define AppBuild "202612151"
+  #define AppBuild "202612221"
 #endif
 #ifndef StageDir
   #define StageDir "dist\stage"

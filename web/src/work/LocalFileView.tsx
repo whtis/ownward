@@ -8,6 +8,7 @@ import { formatFileLineQuote } from "../side-pane/model.ts";
 import { toast } from "../state/toast.ts";
 import { formatTime } from "../time.ts";
 import { Md } from "./bits.tsx";
+import { OutputFileSave } from "./OutputFileSave.tsx";
 import {
   copyLocalFilePath,
   downloadLocalFile,
@@ -131,6 +132,7 @@ function CodeLines({
 export interface LocalFileViewProps {
   path: string;
   label?: string;
+  output?: boolean;
   lineStart?: number;
   lineEnd?: number;
   jumpSeq?: number;
@@ -142,6 +144,7 @@ export interface LocalFileViewProps {
 export function LocalFileView({
   path,
   label,
+  output,
   lineStart: propLineStart,
   lineEnd: propLineEnd,
   jumpSeq = 0,
@@ -204,6 +207,7 @@ export function LocalFileView({
   }, [state]);
 
   const info = state.status === "ready" ? state.data.info : null;
+  const needsPicker = output && state.status === "error" && state.code === "OUTSIDE_ALLOWED_ROOTS";
   const fallbackName = label || path.split("/").pop() || path;
   const titleName = info?.name || fallbackName;
   const displayPath = info?.displayPath || path;
@@ -342,7 +346,7 @@ export function LocalFileView({
           {info && info.canDownload && (
             <button
               type="button"
-              class={isBinaryLike ? "nx-btn sm primary" : "nx-btn sm"}
+              class={isBinaryLike && !output ? "nx-btn sm primary" : "nx-btn sm"}
               data-act="lf-download"
               disabled={busyAct !== null}
               onClick={() => void runAct("download", () => downloadLocalFile(canonicalPath, info.name))}
@@ -384,6 +388,9 @@ export function LocalFileView({
       </div>
 
       <div class="nx-lf-body">
+        {output && info?.canDownload && !info.isDirectory && (
+          <OutputFileSave path={path} info={info} />
+        )}
         {state.status === "loading" && (
           <div class="nx-lf-skel" aria-busy="true" aria-label={t("正在读取文件")}>
             <div class="nx-lf-skel-line" style="width:62%" />
@@ -394,7 +401,14 @@ export function LocalFileView({
           </div>
         )}
 
-        {state.status === "error" && (
+        {needsPicker && (
+          <div class="nx-lf-state">
+            <div class="nx-lf-state-title">{titleName}</div>
+            <div class="nx-lf-state-path mono">{path}</div>
+            <OutputFileSave path={path} info={null} />
+          </div>
+        )}
+        {state.status === "error" && !needsPicker && (
           <div class="nx-lf-state" data-tone="bad">
             <div class="nx-lf-state-title">{t("无法打开该本地文件")}</div>
             <div class="nx-lf-state-msg">{t(state.msg)}</div>

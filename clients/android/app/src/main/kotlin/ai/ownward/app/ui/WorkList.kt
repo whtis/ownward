@@ -7,6 +7,7 @@ import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.PinnedSession
 import ai.ownward.app.data.WorkItem
 import ai.ownward.app.data.WorkItemsPayload
+import ai.ownward.app.data.WorkSnapshotOrder
 import ai.ownward.app.ui.theme.ownwardColors
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -55,7 +56,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 /**
  * 「工作」页的数据：GET /api/work/items 打底（30s 兜底轮询），SSE `work` 到了整份替换（服务端节流 1s）。
@@ -70,39 +73,74 @@ class WorkListState(private val client: OwnwardClient) {
     var error by mutableStateOf<String?>(null)
     var timezone by mutableStateOf<String?>(null)
         private set
+    var assistantName by mutableStateOf("Ownward")
+        private set
+
+    private val order = WorkSnapshotOrder()
+    private var pinRequest = 0L
+    private var optimisticBase: WorkItemsPayload? = null
+
+    private fun receive(next: WorkItemsPayload, request: WorkSnapshotOrder.Request? = null, stream: WorkSnapshotOrder.Stream? = null) {
+        when (order.receive(next, request, stream)) {
+            WorkSnapshotOrder.Result.APPLY -> {
+                payload = next
+                next.pinned?.let {
+                    pinRequest++
+                    pinned = it
+                }
+            }
+            WorkSnapshotOrder.Result.UNCHANGED -> {
+                // 写入失败后的整拉可能命中同版缓存。只撤销乐观修改，不采信同版返回的另一份正文。
+                optimisticBase?.let { payload = it }
+            }
+            WorkSnapshotOrder.Result.CONFIRMED -> {
+                error = null
+                return
+            }
+            WorkSnapshotOrder.Result.IGNORE -> return
+        }
+        optimisticBase = null
+        error = null
+    }
 
     suspend fun refresh() {
+        val request = order.beginRequest()
         try {
             val next = client.workItems()
-            payload = next
-            next.pinned?.let { pinned = it }
-            error = null
+            currentCoroutineContext().ensureActive()
+            receive(next, request)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            error = e.message
+            if (order.isCurrent(request)) error = e.message
         }
     }
 
     suspend fun refreshPinned() {
-        runCatching { client.pinnedSessions() }.onSuccess { pinned = it.pinned }
+        val request = ++pinRequest
+        runCatching { client.pinnedSessions() }.onSuccess {
+            currentCoroutineContext().ensureActive()
+            if (request == pinRequest) pinned = it.pinned
+        }
     }
 
     suspend fun loadTimezone() {
-        runCatching { client.state() }.onSuccess { timezone = it.timezone }
+        runCatching { client.state() }.onSuccess {
+            timezone = it.timezone
+            assistantName = it.assistantName?.trim()?.takeIf(String::isNotEmpty) ?: "Ownward"
+        }
     }
 
     /** SSE 循环：断线 3s 重连；`work` 帧解不出就退回整拉一次（不让坏帧把列表停在旧状态） */
     suspend fun stream() {
         while (true) {
             try {
+                var source: WorkSnapshotOrder.Stream? = null
                 client.events().collect { (ev, data) ->
+                    currentCoroutineContext().ensureActive()
+                    if (source == null) source = order.beginStream()
                     if (ev == "work") {
                         val next = runCatching { AppJson.decodeFromString<WorkItemsPayload>(data) }.getOrNull()
-                        if (next != null) {
-                            payload = next
-                            next.pinned?.let { pinned = it }
-                            error = null
-                        } else refresh()
+                        if (next != null) receive(next, stream = source) else refresh()
                     }
                 }
             } catch (e: Exception) {
@@ -114,6 +152,7 @@ class WorkListState(private val client: OwnwardClient) {
 
     private fun applyOptimisticSeen(ids: Set<String>, seen: Boolean) {
         val cur = payload ?: return
+        if (optimisticBase == null) optimisticBase = cur
         payload = cur.copy(
             items = cur.items.map { it ->
                 if (it.id !in ids) it
@@ -213,13 +252,14 @@ class WorkListState(private val client: OwnwardClient) {
         val pair = pinRefOfItem(it) ?: return
         val nextPin = !isItemPinned(it, pinned)
         try {
-            client.setSessionPinned(
+            val result = client.setSessionPinned(
                 kind = pair.first,
                 ref = pair.second,
                 pin = nextPin,
                 project = it.who.project.takeIf { s -> s.isNotEmpty() },
                 title = it.title.takeIf { s -> s.isNotEmpty() },
             )
+            if (!result.ok) error(result.msg.ifBlank { tr("置顶操作失败", "Pin action failed") })
             refreshPinned()
             refresh()
         } catch (e: Exception) {
@@ -233,6 +273,7 @@ class WorkListState(private val client: OwnwardClient) {
         if (targetId.isEmpty()) return null
         val cur = payload
         if (cur != null) {
+            if (optimisticBase == null) optimisticBase = cur
             payload = cur.copy(
                 items = cur.items.filterNot { x -> x.id == it.id || x.id == targetId || mobileArchiveTargetId(x) == targetId },
                 archivedCount = (cur.archivedCount ?: 0) + 1,

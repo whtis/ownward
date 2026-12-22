@@ -253,11 +253,15 @@ final class OwnwardClient: Sendable {
     func archiveSessions(ids: [String], restore: Bool = false) async throws -> SessionArchiveResult {
         try await post("/api/sessions/archive", Self.archiveSessionsBody(ids: ids, restore: restore))
     }
-    static func searchPath(query: String, limit: Int = 30) -> String {
-        "/api/search?q=" + enc(query) + "&limit=\(limit)"
+    enum SearchScope: String, Sendable { case assistant, roles, archived }
+
+    static func searchPath(query: String, limit: Int = 30, history: Bool = false, scope: SearchScope? = nil) -> String {
+        let path = "/api/search?q=" + enc(query) + "&limit=\(limit)" + (history ? "&history=1" : "")
+        guard history, let scope, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return path }
+        return path + "&scope=" + scope.rawValue
     }
-    func searchSessions(query: String, limit: Int = 30) async throws -> SearchResponse {
-        try await get(Self.searchPath(query: query, limit: limit))
+    func searchSessions(query: String, limit: Int = 30, history: Bool = false, scope: SearchScope? = nil) async throws -> SearchResponse {
+        try await get(Self.searchPath(query: query, limit: limit, history: history, scope: scope))
     }
     /// tail = 只要最后几条（服务端回 omitted = 前面省掉的条数）；0 = 只要元数据（审批卡之类）；nil = 全量
     func devMessages(id: String, tail: Int? = nil) async throws -> AgentState {
@@ -422,7 +426,13 @@ final class OwnwardClient: Sendable {
 
     // MARK: - 主助手（src/assistant.ts；路由 src/workbench.ts）
 
-    func assistant() async throws -> AssistantState { try await get("/api/assistant") }
+    static func assistantPath(threadId: String?) -> String {
+        guard let threadId, !threadId.isEmpty else { return "/api/assistant" }
+        return "/api/assistant?threadId=" + enc(threadId)
+    }
+    func assistant(threadId: String? = nil) async throws -> AssistantState {
+        try await get(Self.assistantPath(threadId: threadId))
+    }
 
     /// POST /api/assistant/send {text, clientMutationId?}：同一个 cid 重试服务端按它去重（不会记两句）
     /// resendOf：「重发」那句的 id——GET /api/assistant 下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底）
@@ -502,9 +512,17 @@ final class OwnwardClient: Sendable {
     }
 
     /// POST /api/assistant/archive {threadId, archived}：手动归档或恢复到工作中
-    static func assistantArchiveBody(threadId: String, archived: Bool) -> [String: JSONValue] { ["threadId": .string(threadId), "archived": .bool(archived)] }
-    func assistantArchive(threadId: String, archived: Bool = true) async throws -> SessionArchiveResult {
-        try await post("/api/assistant/archive", Self.assistantArchiveBody(threadId: threadId, archived: archived))
+    static func assistantArchiveBody(threadId: String, archived: Bool, undo: SessionArchiveResult? = nil) -> [String: JSONValue] {
+        var body: [String: JSONValue] = ["threadId": .string(threadId), "archived": .bool(archived)]
+        // 撤销只恢复刚刚一同归档的子任务；空数组不可省略，省略意味着全部恢复。
+        if !archived, let undo {
+            body["taskIds"] = .array(undo.syncedTaskIds.map(JSONValue.string))
+            body["roomIds"] = .array(undo.syncedRoomIds.map(JSONValue.string))
+        }
+        return body
+    }
+    func assistantArchive(threadId: String, archived: Bool = true, undo: SessionArchiveResult? = nil) async throws -> SessionArchiveResult {
+        try await post("/api/assistant/archive", Self.assistantArchiveBody(threadId: threadId, archived: archived, undo: undo))
     }
 
     /// POST /api/assistant/control {action, target, confirm?}：停止本轮 / 撤回排队 / 结束卡死等待

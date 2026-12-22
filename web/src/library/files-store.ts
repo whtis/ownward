@@ -66,30 +66,58 @@ export function dismiss(job: Upload) {
   uploads.value = uploads.value.filter(item => item !== job);
 }
 
-function sendChunk(job: Upload, end: number) {
-  return new Promise<void>((resolve, reject) => {
+function sendChunk(job: Upload, end: number, report: (progress: number) => void, dedupe: boolean) {
+  return new Promise<boolean>((resolve, reject) => {
     const { file, offset, id } = job;
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", base + "/" + id + "?offset=" + offset);
+    xhr.open("POST", base + "/" + id + "?offset=" + offset + (dedupe ? "&dedupe=1" : ""));
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
     xhr.setRequestHeader("X-File-Size", String(file.size));
     xhr.timeout = 300_000;
     xhr.responseType = "json";
-    xhr.upload.onprogress = e => update(job, { progress: Math.min(99, Math.floor(100 * (offset + e.loaded) / (file.size || 1))) });
+    xhr.upload.onprogress = e => report(Math.min(99, Math.floor(100 * (offset + e.loaded) / (file.size || 1))));
     xhr.onerror = xhr.onabort = () => reject(new Error(t("网络中断，请检查连接")));
     xhr.ontimeout = () => reject(new Error(t("上传超时，请重试")));
     xhr.onload = () => {
       const res = xhr.response;
       if (xhr.status === 401 || xhr.status === 403) return reject(new Error(expired()));
       if (xhr.status === 409) job.offset = 0;
+      const duplicate = dedupe && res?.duplicate === true;
+      const validId = duplicate
+        ? typeof res.file?.id === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(res.file.id)
+        : res?.file?.id === id;
+      const validName = duplicate
+        ? typeof res.file?.name === "string" && res.file.name.normalize() === file.name.normalize()
+        : res?.file?.name === file.name;
       if (xhr.status < 200 || xhr.status >= 300 || !res?.ok || res.offset !== end
-        || (end === file.size && (res.file?.id !== id || res.file.size !== file.size)))
+        || (end === file.size && (!validId || !validName || res.file.size !== file.size)))
         return reject(new Error(res?.msg ? t(res.msg) : t("上传失败（HTTP {0}）", xhr.status)));
-      resolve();
+      resolve(duplicate);
     };
     xhr.send(file.slice(offset, end));
   });
+}
+
+function newUpload(file: File): Upload {
+  return { file, id: uploadId(), offset: 0, progress: 0, error: "" };
+}
+
+async function uploadFile(job: Upload, report: (progress: number) => void, dedupe: boolean) {
+  if (job.file.size > 1024 ** 3) throw new Error(t("单个文件不能超过 1 GiB"));
+  let duplicate: boolean;
+  do {
+    const end = Math.min(job.file.size, job.offset + 4 * 1024 ** 2);
+    duplicate = await sendChunk(job, end, report, dedupe);
+    job.offset = end;
+  } while (job.offset < job.file.size);
+  void loadFiles();
+  return { duplicate };
+}
+
+// 会话里确认后才调用。复用私人文件传输，只有交付文件请求去重，失败由原面板提示和重试。
+export function saveOutputFile(file: File, report: (progress: number) => void) {
+  return uploadFile(newUpload(file), report, true);
 }
 
 // 上传跨页签保留。每次仅传一个分块，失败时保留 File 和已确认位置，不阻塞后续文件。
@@ -102,14 +130,8 @@ async function drain() {
       const job = uploads.value.find(item => !item.error);
       if (!job) break;
       try {
-        if (job.file.size > 1024 ** 3) throw new Error(t("单个文件不能超过 1 GiB"));
-        do {
-          const end = Math.min(job.file.size, job.offset + 4 * 1024 ** 2);
-          await sendChunk(job, end);
-          job.offset = end;
-        } while (job.offset < job.file.size);
+        await uploadFile(job, progress => update(job, { progress }), false);
         dismiss(job);
-        void loadFiles();
       } catch (e) {
         update(job, { error: (e as Error).message || t("上传失败") });
       }
@@ -118,7 +140,7 @@ async function drain() {
 }
 export function enqueue(files: FileList | null) {
   if (!files?.length) return;
-  uploads.value = [...uploads.value, ...Array.from(files, file => ({ file, id: uploadId(), offset: 0, progress: 0, error: "" }))];
+  uploads.value = [...uploads.value, ...Array.from(files, newUpload)];
   void drain();
 }
 export function retry(job: Upload) {

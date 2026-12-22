@@ -10,7 +10,7 @@ import type { ScrollMemory } from "./scroll-memory.ts";
 
 /** 离底部多近算「在底部」（跟随）；离底部超过一屏才出「↓ 最新」 */
 const NEAR = 80;
-export type Follow = { ref: { current: HTMLDivElement | null }; onScroll: () => void; away: boolean; toBottom: () => void };
+export type Follow = { ref: { current: HTMLDivElement | null }; onScroll: () => void; away: boolean; locate: (target: HTMLElement) => void; toBottom: () => void };
 
 /** dep 变 = 内容长了（人在底部就贴底）；resetKey 变 = 换了一段对话（重新贴底并跟随）。
  *  anchor：有定位目标（主助手里定位某一问、做完的事的最后一条答复）时返回那个元素——换段后第一次找到它就滚到它（block 位置）、不跟随，找不到才贴底。
@@ -134,7 +134,17 @@ export function useFollow(dep: unknown, resetKey: string, anchor?: (el: HTMLElem
     measure();
     memory?.set(key.current, el.scrollTop);
   };
-  return { ref, onScroll, away, toBottom };
+  const locate = (target: HTMLElement) => {
+    const el = ref.current;
+    if (!el) return;
+    anchored.current = true;
+    atBottom.current = false;
+    target.scrollIntoView?.({ block: "center", inline: "nearest" });
+    programmatic.current = el.scrollTop;
+    lastClientH.current = el.clientHeight;
+    measure(false);
+  };
+  return { ref, onScroll, away, toBottom, locate };
 }
 
 /** 做完的事打开时停哪：最后一条答复；汇报卡和它的开头相距不到半屏（单轮的事）就停在汇报卡，结论、动作、答复开头一屏看全 */

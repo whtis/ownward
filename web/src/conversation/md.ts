@@ -72,7 +72,7 @@ const FILE_PILL_SVG: Record<UserFileKind, string> = {
   file: `<path d="M5 2.5h4.5L13 6v7.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5V6H13"/>`,
 };
 
-function renderLocalFilePill(parsed: ParsedFileUri, escapedLabel: string): string {
+function renderLocalFilePill(parsed: ParsedFileUri, escapedLabel: string, outputLabel?: string): string {
   const kind = fileMeta(parsed.name).kind;
   const fullTip = parsed.lineLabel ? `${parsed.path}#${parsed.lineLabel}` : parsed.path;
   const lineAttr = parsed.lineStart !== undefined
@@ -81,24 +81,57 @@ function renderLocalFilePill(parsed: ParsedFileUri, escapedLabel: string): strin
   const plainLabel = unescBasic(escapedLabel);
   const showLine = parsed.lineLabel && !plainLabel.includes(parsed.lineLabel) && !plainLabel.includes(`:${parsed.lineStart}`);
   const lineBadge = showLine ? `<span class="nx-lf-line mono">${parsed.lineLabel}</span>` : "";
-  return `<button type="button" class="nx-local-file" data-local-file="${esc(parsed.path)}"${lineAttr} data-file-kind="${kind}" title="${esc(fullTip)}">` +
+  const purpose = outputLabel ? ' data-file-purpose="output"' : "";
+  const badge = outputLabel ? `<span class="nx-lf-line">${esc(outputLabel)}</span>` : lineBadge;
+  return `<button type="button" class="nx-local-file" data-local-file="${esc(parsed.path)}"${lineAttr}${purpose} data-file-kind="${kind}" title="${esc(fullTip)}">` +
     `<svg class="nx-lf-svg" viewBox="0 0 16 16" aria-hidden="true">${FILE_PILL_SVG[kind]}</svg>` +
-    `<span class="nx-lf-name">${escapedLabel}</span>${lineBadge}</button>`;
+    `<span class="nx-lf-name">${escapedLabel}</span>${badge}</button>`;
 }
 
-const MD_FILE_LINK_RE = /\[([^\]]+)\]\((file:\/\/(?:[^()\s]+|\([^()\s]*\))+)\)/gi;
+const MD_FILE_LINK_RE = /\[([^\]]+)\]\((file:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/gi;
 const BARE_FILE_URI_RE = /file:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'\u0000\u0001　-〿＀-￯-])+/gi;
 
-function inline(raw: string): string {
-  let s = esc(raw);
+// Codex 交付标记只认 path 与 purpose 两个引号属性。这里的路径是文件名原文，
+// 不能走 URI 解码（文件名中的 %、#、? 都可能是原文），访问权限仍由 daemon 逐次校验。
+const CITATION_RE = /(?<![\\\w]):codex-file-citation\{[ \t]*(path|purpose)[ \t]*=[ \t]*"((?:[^"\\]|\\.)*)"[ \t]+(path|purpose)[ \t]*=[ \t]*"((?:[^"\\]|\\.)*)"[ \t]*\}/g;
+function outputFile(raw: string): ParsedFileUri | null {
+  // 同时兼容 JSON 式双反斜杠与 Windows 原始路径。不可把 \t、\n 等目录前缀当转义字符。
+  const path = raw.replace(/\\(["\\])/g, "$1");
+  if (path.length > 4096 || path.trim() !== path || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(path)) return null;
+  // 后端会把行号片段从本地路径剥离，不能以这个文件名提示保存另一个文件。
+  if (/#L\d+(?:-L?\d+)?$/i.test(path)) return null;
+  const win = /^[A-Za-z]:[\\/]/.test(path);
+  if (!win && (!path.startsWith("/") || path.includes("\\"))) return null;
+  const segments = path.slice(win ? 3 : 1).split(/[\\/]/);
+  if (segments.some(p => !p || p === "." || p === "..")) return null;
+  return { path, name: segments.at(-1)! };
+}
+
+function inlineMarkup(raw: string, outputLabel?: string): string {
+  // 两类占位符仅供本函数使用，防止原文伪造按钮或替换属性。
+  if (/[\u0000\u0001]/.test(raw)) return esc(raw);
   const codes: string[] = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c: string) => `\u0000${codes.push(c) - 1}\u0000`);   // 护住 code span 不被其他规则改写
+  let s = raw.replace(/`([^`\n]+)`/g, (_, c: string) => `\u0000${codes.push(esc(c)) - 1}\u0000`);   // 护住 code span 不被其他规则改写
+  const links: string[] = [];
+  const citations: string[] = [];
+  if (outputLabel) s = s.replace(CITATION_RE, (match, a, av, b, bv) => {
+    citations.push(esc(match));
+    const output = a !== b && (a === "purpose" ? av : bv) === "output";
+    const file = output && outputFile(a === "path" ? av : bv);
+    const html = file ? renderLocalFilePill(file, esc(file.name), outputLabel) : esc(match);
+    return `\u0001${links.push(html) - 1}\u0001`;
+  });
+  // Markdown 链接里的文件标记按原文保留，不能把交付按钮嵌进另一个链接或按钮。
+  const literal = (link: string) => link.replace(/\u0001(\d+)\u0001/g, (_, n) => citations[+n] ?? "");
+  s = esc(s);
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-  const links: string[] = [];   // 护住已组装的 <a> / 文件标签，免得裸链接规则再把属性里的 URL 包一层
-  s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (_, t: string, u: string) => `\u0001${links.push(`<a href="${u}" target="_blank" rel="noopener">${t}</a>`) - 1}\u0001`);
+  // 护住已组装的 <a> / 文件标签，免得裸链接规则再把属性里的 URL 包一层
+  s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, t: string, u: string) =>
+    `\u0001${links.push(m.includes("\u0001") ? literal(m) : `<a href="${u}" target="_blank" rel="noopener">${t}</a>`) - 1}\u0001`);
   // 本地 file:// 链接（Claude / Codex / AGY 常输出 [name](file:///abs/path#L10)）：渲染成可点击的文件按钮，由工作台就地预览/下载/访达定位
-  s = s.replace(MD_FILE_LINK_RE, (_, t: string, u: string) => {
+  s = s.replace(MD_FILE_LINK_RE, (m, t: string, u: string) => {
+    if (m.includes("\u0001")) return `\u0001${links.push(literal(m)) - 1}\u0001`;
     const label = t.replace(/\u0000(\d+)\u0000/g, (__, n: string) => codes[+n]);
     const parsed = parseLocalFileUri(unescBasic(u));
     if (!parsed) return `\u0001${links.push(`<code>${label}</code>`) - 1}\u0001`;
@@ -207,10 +240,19 @@ export function splitUserText(raw: unknown): { attachments: number; body: string
 }
 
 /** 覆盖：粗斜体、行内代码、链接、围栏代码块（没闭合就吃到结尾——流式输出常见半截块）、表格、有序/无序及嵌套列表、标题、分隔线、引用 */
-export function mdHtml(src: unknown): string {
+export function mdHtml(src: unknown, outputLabel?: string): string {
+  const inline = (s: string) => inlineMarkup(s, /^\s*>/.test(s) ? undefined : outputLabel);
   const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
   let i = 0;
+  const fenceStart = /^\s*(`{3,}|~{3,})/;
+  // 列表中的围栏也要一次消费到匹配的独立结束行，避免把示例当成交付物。
+  const codeBlock = (fence: string) => {
+    const start = i;
+    const end = new RegExp("^\\s*" + fence[0] + "{" + fence.length + ",}\\s*$");
+    while (i < lines.length && !end.test(lines[i])) i++;
+    return `<pre class="md-code">${esc(lines.slice(start, i++).join("\n"))}</pre>`;
+  };
   const parseList = (minIndent: number): string => {
     const first = listLine(lines[i])!;
     const base = first.indent, ordered = first.ordered, startAttr = ordered && first.start !== 1 ? ` start="${first.start}"` : "";
@@ -226,7 +268,8 @@ export function mdHtml(src: unknown): string {
       }
       if (cur.ordered !== ordered) break;
       i++;
-      let inner = inline(cur.body);
+      const fence = fenceStart.exec(cur.body)?.[1];
+      let inner = fence ? codeBlock(fence) : inline(cur.body);
       while (i < lines.length) {
         const next = listLine(lines[i]);
         if (!next || next.indent <= cur.indent) break;
@@ -238,11 +281,10 @@ export function mdHtml(src: unknown): string {
   };
   while (i < lines.length) {
     const l = lines[i];
-    if (/^\s*```/.test(l)) {
-      const buf: string[] = [];
-      for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) buf.push(lines[i]);
+    const fence = fenceStart.exec(l)?.[1];
+    if (fence) {
       i++;
-      out.push(`<pre class="md-code">${esc(buf.join("\n"))}</pre>`);
+      out.push(codeBlock(fence));
     } else if (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
       const rows: string[] = [];
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++]);
@@ -253,7 +295,7 @@ export function mdHtml(src: unknown): string {
       out.push(parseList(0));
     } else if (/^\s*>\s?/.test(l)) {
       const buf: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(inline(lines[i++].replace(/^\s*>\s?/, "")));
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(inlineMarkup(lines[i++].replace(/^\s*>\s?/, "")));
       out.push(`<blockquote>${buf.join("<br>")}</blockquote>`);
     } else if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l)) { out.push("<hr>"); i++; }
     else if (/^\s*#{1,6}\s+/.test(l)) {

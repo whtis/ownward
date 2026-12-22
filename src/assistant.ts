@@ -40,7 +40,7 @@ import { roleEngineOf, type RoleProviderId } from "./role-engine.ts";
 import { orgDraftDefault, orgMainTask } from "./org-main.ts";
 import { threadParents } from "./assistant-thread-parents.ts";
 export { threadParents } from "./assistant-thread-parents.ts";
-import { assistantControlTarget, assistantMessageId, assistantBindingFor, assistantSessionBindings, assistantTurnControls, type AssistantControlRequest } from "./assistant-control.ts";
+import { assistantControlTarget, assistantMessageId, assistantBindingFor, assistantSessionBindings, assistantTurnControls, type AssistantControlRequest, type AssistantTurnControl } from "./assistant-control.ts";
 import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
 import { getBreakerIncident } from "./heartbeat-breaker.ts";
 import { isArchived } from "./archived-sessions.ts";
@@ -53,7 +53,7 @@ export interface AssistantDispatch { taskId: string; roleId?: string; roleName?:
   /** Ownward 主会话派的（data/roles/main-requests.jsonl 的请求 id）：结论从那份台账投影回来，不再自己判一遍 */ requestId?: string }
 export interface AssistantAsk { options: { roleId: string; name: string; why?: string }[]; instruction: string }
 /** 这句话从哪来的（没有 = 工作台 / App）。目前只有飞书私聊：chatId 是回话要发回的会话，messageId 是那条消息 */
-export interface AssistantOrigin { kind: "lark"; chatId: string; messageId: string }
+export interface AssistantOrigin { kind: "lark"; chatId: string; messageId: string; botId?: string; profile?: string }
 export interface AssistantEngine { provider: RoleProviderId; model?: string; effort?: string }
 /** HTTP 输入只提取 provider/model/effort 三个字段，并复用会话创建时的组合校验。 */
 export function assistantEngine(raw: unknown): AssistantEngine | undefined {
@@ -89,7 +89,7 @@ export interface AssistantMsg {
   error?: boolean;
   /** Runner never received this input. The original message and any attachments remain in the thread. */
   delivery?: "withdrawn" | "breaker-rejected" | "engine-rejected";
-  resendOf?: string;          // 重发的是哪条明确被熔断拒收的原消息
+  resendOf?: string;          // 同一话题人工重发的原消息 id（明确拒收或没有回话）
   reportFor?: string;         // 这是哪条派发的结果（一条派发只带回一次）
   report?: AssistantReport;
   /** user 那句附的图：字节落 data/assistant/images/<file>，这里只记文件名。派发 / 追加 / 选角色后派发时原样转给角色 */
@@ -181,6 +181,8 @@ export function isModelWritten(instruction: string, userText: string | undefined
 /** 纯函数：读出来的消息 + 在途集合 → 给前端的状态。orphan = 有 user 没下文、也不在处理中（daemon 重启丢了） */
 export function threadState(msgs: AssistantMsg[], pending: Set<string>) {
   const answered = new Set(msgs.filter((m) => m.role === "assistant" && m.replyTo).map((m) => m.replyTo!));
+  // 已人工重发的孤立消息由新一轮承接，失败仍留在新一轮，不重复提示原消息。
+  for (const m of msgs) if (m.role === "user" && m.resendOf) answered.add(m.resendOf);
   const resolved = new Set(msgs.filter((m) => m.resolves).map((m) => m.resolves!));
   return {
     messages: msgs,
@@ -665,31 +667,54 @@ export function sliceWindowWithAnchors(visible: readonly AssistantMsg[], limit: 
   return [...pulled, ...tail];
 }
 
-export function assistantState(limit = 200, root = DATA) {
+/** 从全量对话定位话题，不能先截最近 200 条再找。与工作投影共用归并规则，保留原消息顺序。 */
+function focusedMessages(visible: AssistantMsg[], threadId: string): AssistantMsg[] {
+  const { rootOf } = threadParents(visible);
+  const turn = (m: AssistantMsg) => m.role === "user" ? m.id : (m.replyTo || m.id);
+  const target = visible.find((m) => !m.divider && m.id === threadId);
+  if (!target) return [];
+  const key = rootOf(turn(target));
+  return visible.filter((m) => !m.divider && rootOf(turn(m)) === key);
+}
+
+function archiveProjection(all: AssistantMsg[], pending: Set<string>, root: string) {
+  // 归档联动需要全部在途 id，不能用当前正看的单一话题代替。
+  return reconcileArchivedThreads({
+    messages: all, rawArchived: readArchivedThreads(root), busy: [...pending], root,
+  });
+}
+
+/** 只供历史检索用，响应仅发命中摘要。既不裁掉正文尾部的关键词，也不为每个旧提案重读角色库。 */
+export function assistantSearchHistory(root = DATA) {
+  const all = readThread(root);
+  return {
+    messages: filterRoutineShiftNotices(all).map(normalizeShiftNoticeMessage),
+    archivedThreads: archiveProjection(all, inFlight(root), root),
+  };
+}
+
+export function assistantState(limit = 200, root = DATA, threadId?: string) {
   // daemon 刚起、10 秒巡检还没跑过：在途的主会话那几句先找回来，免得头几秒被画成 orphan（找回是异步的，下一次轮询就对了）
   if (root === DATA && !orgRecovered.has(DATA)) void realCommandDeps().then((d) => recoverOrgPending(d)).catch((e) => log(`assistant: 找回主会话在途失败 ${errText(e)}`));
   const all = readThread(root);
   const visible = filterRoutineShiftNotices(all);
-  const s = threadState(sliceWindowWithAnchors(visible, limit), inFlight(root));
+  const pending = inFlight(root);
+  const s = threadState(threadId ? focusedMessages(visible, threadId) : sliceWindowWithAnchors(visible, limit), pending);
   const undelivered = undeliveredMessages(all);
   const messages = withAskAnswers(s.messages, all, undelivered).map((rawMsg) => {
     const m = normalizeShiftNoticeMessage(rawMsg);
     const delivery = m.role === "user" ? undelivered.get(m.id) : undefined;
-    if (!m.roleProposal) return clipPayload(delivery ? { ...m, delivery } : m);
+    // 首屏仍限长。搜索命中的长消息只在用户打开的单话题中下发原文。
+    if (!m.roleProposal) {
+      const message = delivery ? { ...m, delivery } : m;
+      return threadId ? message : clipPayload(message);
+    }
     let live: RoleProposalView | undefined;
     try { live = roleProposal(m.roleProposal.id, root); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
     if (live) return clipPayload({ ...m, roleProposal: live, text: roleProposalText(live) });
     return { ...m, roleProposal: undefined, error: true, text: "角色建议暂时读不到，请刷新页面。" };
   });
-  const archivedThreads = reconcileArchivedThreads({
-    messages: all,
-    rawArchived: readArchivedThreads(root),
-    busy: s.busy,
-    control: (s as any).control,
-    controls: (s as any).controls,
-    resolvedAsks: s.resolvedAsks,
-    root,
-  });
+  const archivedThreads = archiveProjection(all, pending, root);
   return {
     ...s, name: assistantName(), messages,
     ...(Object.keys(archivedThreads).length ? { archivedThreads } : {}),
@@ -817,8 +842,18 @@ export async function assistantNew(origin?: AssistantOrigin, deps: AssistantNewD
   }
 }
 
-export async function assistantControlState() {
-  const controls = await assistantTurnControls();
+/** 一次引擎会话里可能混有其他话题的在途或排队输入。单话题页只允许操作本话题的轮次。 */
+export function threadControls(controls: AssistantTurnControl[], ids: ReadonlySet<string>): AssistantTurnControl[] {
+  return controls.map((c) => ({
+    active: c.active?.messageId && ids.has(c.active.messageId) ? c.active : undefined,
+    queued: c.queued.filter((q) => ids.has(q.messageId)),
+    stalled: c.stalled?.messageId && ids.has(c.stalled.messageId) ? c.stalled : undefined,
+  })).filter((c) => c.active || c.queued.length || c.stalled);
+}
+
+export async function assistantControlState(ids?: ReadonlySet<string>) {
+  const all = await assistantTurnControls();
+  const controls = ids ? threadControls(all, ids) : all;
   const control = controls.find(c => c.active) ?? controls[0];
   const breaker = sessionModeConfigured() ? getBreakerIncident() : null;
   return { ...(control && { control }), ...(controls.length > 1 && { controls }), ...(breaker && { breaker }) };
@@ -885,13 +920,16 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   const dup = cid ? all.find((m) => m.role === "user" && m.cid === cid) : undefined;
   if (dup) return { ok: true, id: dup.id, msg: "已收到" };
   if (resettingConversations.has(DATA)) return { ok: false, msg: "主助手正在开新对话，请稍后再发" };
-  const failedSource = resendOf && !answers && all.some((m) => m.role === "assistant" && m.replyTo === resendOf && (m.delivery === "breaker-rejected" || m.delivery === "engine-rejected"))
-    ? all.find((m) => m.role === "user" && m.id === resendOf && !m.answers) : undefined;
+  let sourceTurn = resendOf ? all.find((m) => m.id === resendOf && m.role === "user") : undefined;
+  const replies = sourceTurn ? all.filter((m) => m.role === "assistant" && m.replyTo === sourceTurn.id) : [];
+  const rejected = replies.some((m) => m.delivery === "breaker-rejected" || m.delivery === "engine-rejected");
+  const retryOrphan = sourceTurn && explicitThread && !replies.length && !inFlight().has(sourceTurn.id)
+    && resolveThreadRoot(all, explicitThread) === resolveThreadRoot(all, sourceTurn.id);
+  const failedSource = !answers && !sourceTurn?.answers && (rejected || retryOrphan) ? sourceTurn : undefined;
   if (failedSource) {
     const retry = all.find((m) => m.role === "user" && m.resendOf === failedSource.id);
     if (retry) return { ok: true, id: retry.id, msg: "已收到" };
   }
-  let sourceTurn = resendOf ? all.find((m) => m.id === resendOf && m.role === "user") : undefined;
   let ans: AssistantMsg["answers"];
   let threadId: string | undefined;
   if (answers !== undefined && answers !== null) {

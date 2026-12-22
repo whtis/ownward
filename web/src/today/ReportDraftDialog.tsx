@@ -1,6 +1,6 @@
 // 报告草稿审阅弹窗（如 work-daily-curator 产出的日会周表草稿）：
 // 默认展示安全渲染的 Markdown 预览（含差异表、昨日结果与今日计划），可随时切换到编辑原文；
-// 写入飞书文档永远需要人工二次确认（红线 4）。
+// 写入飞书文档仅由用户显式点击「写入飞书」触发（红线 4），点击后直接执行并在核验成功后自动收口。
 import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
@@ -101,7 +101,7 @@ export function ReportDraftDialog() {
         `/api/report-drafts/${encodeURIComponent(c.draft.jobId)}/${encodeURIComponent(c.draft.date)}/approve`,
         {},
       );
-      toast(r.ok ? (r.msg || t("已派发写入任务")) : (r.msg || t("派发失败")), r.ok ? "info" : "bad");
+      toast(r.ok ? (r.msg || t("已开始写入飞书，完成后自动收口")) : (r.msg || t("派发失败")), r.ok ? "info" : "bad");
       if (r.ok) {
         closeReportDraft();
         await loadToday({ quiet: true });
@@ -190,23 +190,24 @@ export function ReportDraftDialog() {
                   {t("查看生成记录")}
                 </button>
               )}
+              {c.draft.writeTaskId && (c.draft.status === "writing" || !!c.draft.lastError) && (
+                <button type="button" class="nx-btn sm ghost" onClick={() => { closeReportDraft(); navigate({ tab: "work", item: c.draft.writeTaskId! }); }}>
+                  {t("查看写入任务")}
+                </button>
+              )}
               <span class="nx-spacer" />
-              <ConfirmButton cls="nx-btn ghost" disabled={busy} label={t("跳过本次")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
+              <ConfirmButton cls="nx-btn ghost" disabled={busy || c.draft.status === "writing"} label={t("跳过本次")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
               {dirty && (
                 <button type="button" class="nx-btn" disabled={busy} onClick={() => void save()}>{t("保存草稿")}</button>
               )}
-              {c.draft.status === "writing" && c.draft.writeTaskId ? (
-                <button type="button" class="nx-btn primary" onClick={() => { closeReportDraft(); navigate({ tab: "work", item: c.draft.writeTaskId! }); }}>
-                  {t("查看写入任务")}
-                </button>
+              {c.draft.status === "writing" ? (
+                <span class="nx-dim" role="status">{t("正在写入飞书，完成后自动收口")}</span>
+              ) : c.draft.status === "written" && !dirty ? (
+                <span class="nx-dim" role="status">{t("已写入飞书")}</span>
               ) : (
-                <ConfirmButton
-                  cls="nx-btn primary"
-                  disabled={busy}
-                  label={t("确认写入飞书文档")}
-                  ask={t("将派发任务把这份已审阅草稿局部写入飞书文档并回读核验，确定？")}
-                  onConfirm={approveWrite}
-                />
+                <button type="button" class="nx-btn primary" disabled={busy} onClick={() => void approveWrite()}>
+                  {busy ? t("写入中…") : c.draft.lastError ? t("重试写入飞书") : t("写入飞书")}
+                </button>
               )}
             </div>
           </div>

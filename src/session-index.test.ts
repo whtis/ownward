@@ -10,6 +10,26 @@ import { isPreviewNoise, SESSION_INDEX_SCHEMA, SessionIndexStore, summarizeMessa
 const row = (key: string, extra: Partial<Parameters<SessionIndexStore["upsert"]>[0]> = {}) => ({ key, kind: "legacy" as const, sessionId: key, taskId: key, providerId: "claude", signature: "sig-1", source: "", msgs: 0, userMsgs: 0, lastText: "", lastRole: "", lastAt: 0, turn: "", pending: [], ...extra });
 
 describe("SessionIndexStore", () => {
+  test("⌘K 按命中时间排序，先过滤接力内部消息和隐藏会话，跨接力及回执重定位须核实原文", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-index-")), store = new SessionIndexStore(join(root, "sessions.sqlite"));
+    try {
+      const ts = (n: number) => new Date(Date.UTC(2026, 11, 1, 0, 0, 0, n)).toISOString();
+      const m = (n: number) => ({ role: "user" as const, text: `简历_100% 第${n}次`, ts: ts(n) });
+      store.upsert(row("a", { taskId: "test", lastAt: 500 }), [m(2), m(1)]);
+      store.upsert(row("b", { taskId: "test", lastAt: 400 }), [m(3), { ...m(4), name: "command:secret" }]);
+      store.upsert(row("hidden", { lastAt: 999 }), [m(5)]);
+      const hits = store.messageMatches("简历_100%", ["test"], 3, ["command:secret"]);
+      expect(hits.map((h) => [h.indexKey, h.ord])).toEqual([["b", 0], ["a", 0], ["a", 1]]);
+      expect(store.messageMatches("简历_1%", ["test"], 5)).toEqual([]);
+      const shown = [m(2), m(1), { role: "system" as const, text: "接力", ts: ts(2) }, m(3)];
+      expect(store.locateMessage("test", "b", 0, shown)).toBe(3);
+      expect(store.locateMessage("test", "a", 0, shown)).toBe(0);
+      expect(store.locateMessage("hidden", "b", 0, shown)).toBe(-1);
+      expect(store.locateMessage("test", "b", 0, [...shown, m(3)])).toBe(-1);
+      expect(store.locateMessage("test", "b", 0, [{ ...m(3), text: "简历已更新" }])).toBe(-1);
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   test("trigram 全文：中文子串 / 英文大小写不敏感 / 短查询退 LIKE；重入库整体替换；按会话新旧排", () => {
     const root = mkdtempSync(join(tmpdir(), "ownward-index-")), store = new SessionIndexStore(join(root, "index", "sessions.sqlite"));
     try {

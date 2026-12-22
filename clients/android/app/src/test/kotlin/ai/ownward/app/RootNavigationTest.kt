@@ -103,6 +103,15 @@ class RootNavigationTest {
         assertEquals(AppRoute.Item("a+b", "chat"), parseAppLink("ownward://item/a+b"))
     }
 
+    @Test fun chatRootAndThreadUseDifferentPaths() {
+        assertEquals("assistant/thread/{focus}", ASSISTANT_ROUTE)
+        assertEquals("assistant", assistantRoute(""))
+        assertEquals("assistant", appRouteNav(AppRoute.Item("as:", "chat")))
+        assertEquals("assistant/thread/a%2Fb%23%2B%3F", assistantRoute("a/b#+?"))
+        assertEquals("task/t", appRouteNav(AppRoute.Item("t#123456789123456789123", "chat")))
+        assertEquals(assistantRoute("u1"), appRouteNav(AppRoute.Item("as:u1", "chat")))
+    }
+
     @Test fun appLinkToNavRoute() {
         assertEquals("today", appRouteNav(AppRoute.Today))   // ownward://today → 今日 tab
         assertEquals("today", appRouteNav(AppRoute.TodayDraft("work-daily-curator", "2026-12-03")))
@@ -111,7 +120,7 @@ class RootNavigationTest {
         assertEquals("task/t-1?thread=2&view=process", appRouteNav(AppRoute.Item("t-1#2", "process")))
         assertEquals("task/t-123?focus=req-9", appRouteNav(AppRoute.Decision("t-123", "req-9")))
         assertEquals("task/%E4%BB%BB%E5%8A%A1?focus=req%2F1%20%3F%23", appRouteNav(AppRoute.Decision("任务", "req/1 ?#")))
-        assertEquals("assistant?focus=u4", appRouteNav(AppRoute.Item("as:u4", "chat")))
+        assertEquals("assistant/thread/u4", appRouteNav(AppRoute.Item("as:u4", "chat")))
         assertEquals("assistant", appRouteNav(AppRoute.Item("assistant", "chat")))
         assertEquals("work", appRouteNav(AppRoute.Item("pr:o/r#1", "chat")))
     }

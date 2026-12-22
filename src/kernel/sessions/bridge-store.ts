@@ -1,7 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { fsyncSync } from "../../fs-durable.ts";
 import { dirname, isAbsolute, join } from "path";
-import { SessionInputQueueStore } from "./input-queue.ts";
+import { serializedQueuedInput, SessionInputQueueStore, type QueuedItem } from "./input-queue.ts";
 import { withRunnerFileLock } from "../../runner/durable-journal.ts";
 
 export type BridgeCommandKind = "start-run" | "resume-run" | "send-input" | "interrupt" | "approval-response" | "add-dir" | "set-access" | "set-options" | "new-session";
@@ -62,19 +62,48 @@ export function pruneBridgeCommands(dataRoot: string, opts: { retentionDays?: nu
   });
 }
 
-type ReserveInput = Omit<BridgeCommand, "commandId" | "runId" | "cursor" | "terminal" | "createdAt" | "inputHash" | "disposition"> & { serializedInput: string; targetRunId?: string; identity?: { commandId: string; runId: string } };
+type ReserveInput = Omit<BridgeCommand, "commandId" | "runId" | "cursor" | "terminal" | "createdAt" | "inputHash" | "disposition"> & { serializedInput: string; targetRunId?: string; identity?: { commandId: string; runId: string }; queuedItems?: readonly QueuedItem[] };
+
+// V1 的命令字段有严格白名单。沿用不透明的 inputHash 字符串，让旧版本仍可读取、推进和清理命令。
+// 普通命令和 solo 仍存一个原输入散列。合并帧存 batch-v1:<整帧散列>:<成员散列>…，
+// 每个成员分别绑定 id 和合并前的原文、图片，不能把 A 的 id 与 B 的内容拼成一次成功重试。
+const BATCH_PREFIX = "batch-v1:";
+const memberHash = (id: string, inputHash: string) => hash(id + "\0" + inputHash);
+function encodeInputHash(input: ReserveInput, frameHash: string): string {
+  const items = input.queuedItems;
+  if (!items?.length) return frameHash;
+  if (items.length === 1 && items[0].solo) return hash(serializedQueuedInput(items[0]));
+  const members = items.flatMap((item) => item.clientMutationId
+    ? [memberHash(item.clientMutationId, hash(serializedQueuedInput(item)))] : []);
+  return members.length ? BATCH_PREFIX + [frameHash, ...members].join(":") : frameHash;
+}
+
+function matchesTurn(command: BridgeCommand, id: string | undefined, inputHash: string): boolean {
+  if (!id) return false;
+  if (!command.inputHash.startsWith(BATCH_PREFIX)) return command.clientMutationId === id && command.inputHash === inputHash;
+  const [frame, ...members] = command.inputHash.slice(BATCH_PREFIX.length).split(":");
+  if (!members.length || ![frame, ...members].every((part) => /^[a-f0-9]{64}$/.test(part))) throw new Error("session runner bridge 批次散列非法");
+  return members.includes(memberHash(id, inputHash));
+}
+
 export class SessionRunnerBridgeStore {
   constructor(readonly dataRoot: string) {}
-  private match(store: BridgeFile, input: ReserveInput): BridgeCommand | undefined {
-    const inputHash = hash(input.serializedInput), turns = new Set<BridgeCommandKind>(["start-run", "resume-run", "send-input"]), isTurn = turns.has(input.kind);
-    return store.commands.findLast((c) => (!c.terminal || (isTurn && bridgeCommandDisposition(c) !== "rejected")) && c.sessionId === input.sessionId && c.taskId === input.taskId && c.providerId === input.providerId && c.inputHash === inputHash && (!isTurn || (!!input.clientMutationId && c.clientMutationId === input.clientMutationId)) && (c.kind === input.kind || (turns.has(c.kind) && turns.has(input.kind))) && (!input.targetRunId || c.runId === input.targetRunId) && (!input.identity || c.commandId === input.identity.commandId) && JSON.stringify(c.authorizedRoots ?? []) === JSON.stringify(input.authorizedRoots ?? []) && c.authorizedAccess === input.authorizedAccess);
+  private match(store: BridgeFile, input: ReserveInput, inputHash = hash(input.serializedInput)): BridgeCommand | undefined {
+    const turns = new Set<BridgeCommandKind>(["start-run", "resume-run", "send-input"]), isTurn = turns.has(input.kind);
+    return store.commands.findLast((c) => (!c.terminal || (isTurn && bridgeCommandDisposition(c) !== "rejected"))
+      && c.sessionId === input.sessionId && c.taskId === input.taskId && c.providerId === input.providerId
+      && (c.kind === input.kind || (turns.has(c.kind) && isTurn))
+      && (!input.targetRunId || c.runId === input.targetRunId) && (!input.identity || c.commandId === input.identity.commandId)
+      && (isTurn ? matchesTurn(c, input.clientMutationId, inputHash) : c.inputHash === inputHash)
+      && JSON.stringify(c.authorizedRoots ?? []) === JSON.stringify(input.authorizedRoots ?? []) && c.authorizedAccess === input.authorizedAccess);
   }
   /** 同 reserve 的匹配口径，但只看不写：调用方需要先判断「这是不是一次重试」再决定走哪条路。 */
   find(input: ReserveInput): BridgeCommand | undefined { const existing = this.match(read(this.dataRoot), input); return existing ? structuredClone(existing) : undefined; }
   reserve(input: ReserveInput): { command: BridgeCommand; reused: boolean } {
     return bridgeWrite(this.dataRoot, () => {
-      const store = read(this.dataRoot), inputHash = hash(input.serializedInput), existing = this.match(store, input);
+      const store = read(this.dataRoot), frameHash = hash(input.serializedInput), existing = this.match(store, input, frameHash);
       if (existing) return { command: structuredClone(existing), reused: true };
+      const inputHash = encodeInputHash(input, frameHash);
       const command: BridgeCommand = { commandId: input.identity?.commandId ?? crypto.randomUUID(), runId: input.identity?.runId ?? input.targetRunId ?? crypto.randomUUID(), taskId: input.taskId, sessionId: input.sessionId, providerId: input.providerId, kind: input.kind, inputHash, cursor: 0, terminal: false, createdAt: new Date().toISOString(), ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}), ...(input.authorizedRoots ? { authorizedRoots: [...input.authorizedRoots] } : {}), ...(input.authorizedAccess ? { authorizedAccess: input.authorizedAccess } : {}) };
       store.commands.push(command); write(this.dataRoot, store); return { command: structuredClone(command), reused: false };
     });

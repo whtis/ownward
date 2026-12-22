@@ -806,6 +806,8 @@ struct WorkItemsPayload: Decodable, Sendable, Equatable {
     @Defaulted var generatedAt: String
     var pinned: [PinnedSession]? = nil
     var archivedCount: Int? = nil
+    var instanceId: String? = nil
+    var revision: Int64? = nil
 }
 
 /// GET /api/sessions/archived 的回包：普通会话、主对话事卡与协作室的归档索引
@@ -1174,6 +1176,7 @@ struct AssistantTurnControl: Decodable, Sendable, Equatable, Hashable {
 
 /// 老 daemon 没有 mode / activity / breaker / control：一律按「没有」处理（长期会话、没问过谁、未熔断）
 struct AssistantState: Decodable, Sendable, Equatable {
+    var name: String? = nil
     @Defaulted var messages: [AssistantMsg]
     @Defaulted var busy: [String]
     @Defaulted var orphans: [String]
@@ -1881,6 +1884,7 @@ struct ShareAdminItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var visibility: String        // private | passcode | link
     @Defaulted var visibilityLabel: String
     @Defaulted var url: String
+    var plainUrl: String? = nil
     @Defaulted var path: String
     @Defaulted var previewPath: String
     @Defaulted var isDir: Bool
