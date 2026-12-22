@@ -590,8 +590,20 @@ if url == "repos/whtis/ownward/releases?per_page=50":
         {"name": "Ownward-Windows-x64.zip", "size": 46137344, "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64.zip"},
         {"name": "windows.json", "url": "https://api.github.com/assets/windows-meta"}
       ]
+    },
+    {
+      "draft": False, "prerelease": False, "tag_name": "windows-v4.9.0+202612142",
+      "html_url": "https://github.com/whtis/ownward/releases/tag/windows-v4.9.0%2B202612142",
+      "assets": [
+        {"name": "Ownward-Windows-x64-Setup.exe", "browser_download_url": "https://github.com/whtis/ownward/releases/download/windows-v4.9.0%2B202612142/Ownward-Windows-x64-Setup.exe"},
+        {"name": "Ownward-Windows-x64.zip", "size": 100, "browser_download_url": "https://github.com/whtis/ownward/releases/download/windows-v4.9.0%2B202612142/Ownward-Windows-x64.zip"},
+        {"name": "windows.json", "url": "https://api.github.com/assets/windows-rebuild"}
+      ]
     }
   ]))
+elif url == "https://api.github.com/assets/windows-rebuild":
+  import os
+  print(json.dumps({"versionName":"4.9.0","build":int(os.getenv("TEST_REBUILD_BUILD", "202612143")), "sha256":"${setupSha}", "updateSha256":"${zipSha}"}))
 elif url == "https://api.github.com/assets/windows-meta":
   print(json.dumps({"ok": True, "versionName": "4.9.0", "build": 202612141, "arch": "x64", "minWindows": "10.0.19041", "notes": "Windows 桌面版首发", "sha256": "${setupSha}", "updateSha256": "${zipSha}", "updateSizeBytes": 46137344}))
 else:
@@ -619,6 +631,15 @@ else:
         releaseUrl: "https://github.com/whtis/ownward/releases/tag/v4.9.0",
         sha256: setupSha,
       });
+      // The mismatched tag/metadata above must not displace the formal release.
+      const rebuilt = Bun.spawnSync(["python3", "-c", pyScript], {
+        cwd: work,
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH}`, TEST_REBUILD_BUILD: "202612142" },
+      });
+      expect(rebuilt.exitCode, rebuilt.stderr.toString()).toBe(0);
+      const windows = JSON.parse(readFileSync(join(work, "site", "windows.json"), "utf8"));
+      expect(windows).toMatchObject({ versionName: "4.9.0", build: 202612142 });
+      expect(windows.updateUrl).toContain("windows-v4.9.0%2B202612142");
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

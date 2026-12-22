@@ -1,7 +1,7 @@
 // 今日统一人工审核。只认服务端当前枚举出的候选，来源、作用域及目标路径都不由客户端指定。
 import { createHash } from "crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "fs";
-import { dirname, join, relative } from "path";
+import { join as physicalJoin, posix, relative, sep } from "path";
 import { writeFileAtomic } from "../fs-durable.ts";
 import { isoWeek, withFileLock } from "../memory.ts";
 import { projectDir, roleDir, scopeDir, type Scope } from "../paths.ts";
@@ -14,6 +14,11 @@ import {
 } from "../roles.ts";
 import { fmt } from "../util.ts";
 import { resolveSafeVaultPath } from "../vault-path-guard.ts";
+
+// Work with slash-separated vault keys on all platforms. Only absolute roots and
+// paths returned by the vault guard use native filesystem separators.
+const { join, dirname } = posix;
+const vaultKey = (root: string, full: string) => relative(root, full).split(sep).join("/");
 
 type Rollover = { from: string; to: string; version: string };
 type Target = { key: string; path: string; label: string; rollover?: Rollover };
@@ -35,7 +40,8 @@ type Entry = { item: ReviewItem; entity?: string; cid?: string };
 type Outcome = { ok: boolean; msg: string; path?: string; duplicate?: boolean };
 const fail = (msg: string): Outcome => ({ ok: false, msg });
 const stale = () => fail("候选已变化或已处理，请刷新后核对");
-const digest = (source: string, raw: string) => createHash("sha256").update(source).update("\0").update(raw).digest("hex");
+// Preserve existing per-platform candidate IDs for retries after a partial save.
+const digest = (source: string, raw: string) => createHash("sha256").update(source.split("/").join(sep)).update("\0").update(raw).digest("hex");
 const globalKeys = ["people", "commitments", "preferences", "goals"];
 const globalSuggestions = new Map([["person", "people"], ["commitment", "commitments"],
   ["preference", "preferences"], ["goal", "goals"]]);
@@ -191,7 +197,7 @@ function collect() {
   const { root, scopes } = activeVault();
   const entries: Entry[] = [], warnings: string[] = [];
   for (const scope of scopes) {
-    const dir = relative(root, join(scopeDir(scope, root), "memory", "_candidates"));
+    const dir = vaultKey(root, physicalJoin(scopeDir(scope, root), "memory", "_candidates"));
     try {
       const safeDir = safePath(dir);
       if (!existsSync(safeDir)) continue;
@@ -244,13 +250,13 @@ function collect() {
       if (candidates.ok === false) warnings.push(`${r.name} 角色候选读取失败`);
       else for (const c of candidates.candidates) {
         if (c.status !== "pending" || c.role !== r.id) { warnings.push(`${r.name} 角色候选归属或状态异常，已跳过`); continue; }
-        add("role", r.id, relative(root, roleDir(r.id, scope, root)), c.id,
+        add("role", r.id, vaultKey(root, roleDir(r.id, scope, root)), c.id,
           { type: "note", text: c.text, evidence: c.evidence, date: c.createdAt.slice(0, 10) });
       }
     } catch { warnings.push(`${r.name} 角色候选读取失败`); }
     if (r.type !== "project" || !r.primaryProject) continue;
     const slug = r.primaryProject;
-    const home = relative(root, projectDir(slug, scope, root));
+    const home = vaultKey(root, projectDir(slug, scope, root));
     if (projects.has(home)) continue;
     projects.add(home);
     try {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { createHash } from "crypto";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { parseGoals } from "../goals.ts";
@@ -52,6 +53,10 @@ describe("今日记忆审核：全局候选", () => {
     expect(a.evidence).toBe("第一行\r\n第二行");
     expect(a.suggested).toBe("goals");
     expect(c.id).not.toBe(a.id);
+    expect(a.source).toBe(work);
+    expect(c.source).toBe(personal);
+    expect(c.id).toBe(createHash("sha256").update(join(...personal.split("/"))).update("\0").update(goal.trimEnd()).digest("hex"));
+    expect(a.targets.every(t => t.path.startsWith("work/memory/"))).toBe(true);
     expect(c.targets.every(t => t.path.startsWith("private/memory/"))).toBe(true);
     const result = await accept(a.id, "goals", "本周复核");
     expect(result.ok).toBe(true);

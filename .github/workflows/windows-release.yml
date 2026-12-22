@@ -70,6 +70,13 @@ jobs:
             EXPECT="v${NAME}"
             [ "$GITHUB_REF_NAME" = "$EXPECT" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json version ($EXPECT)"; exit 1; }
           fi
+          # A Windows-only rebuild has its own build number and leaves the shared tag intact.
+          if [[ "$GITHUB_REF" == refs/tags/windows-v* ]]; then
+            WIN_BUILD=${GITHUB_REF_NAME##*+}
+            [[ "$GITHUB_REF_NAME" == "windows-v${NAME}+${WIN_BUILD}" && "$WIN_BUILD" =~ ^[1-9][0-9]{8,9}$ ]] || exit 1
+            (( WIN_BUILD > BUILD )) || { echo "::error::Windows rebuild must increment build number"; exit 1; }
+            BUILD="$WIN_BUILD"
+          fi
           PRE=false; case "$NAME" in *-*) PRE=true;; esac
           {
             echo "name=$NAME"
@@ -196,7 +203,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify release tag comes from main
-        if: github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v')
+        if: github.repository == 'whtis/ownward' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/windows-v'))
         run: |
           set -euo pipefail
           git fetch --quiet origin main
@@ -257,7 +264,7 @@ jobs:
               printf '%s\n\n%s\n' "$EXISTING_BODY" "$(cat dist/WINDOWS_SECTION.md)" > dist/MERGED_RELEASE_NOTES.md
               EDIT_ARGS+=(--notes-file dist/MERGED_RELEASE_NOTES.md)
             fi
-            if [ "$PRE" = "false" ]; then EDIT_ARGS+=(--latest); fi
+            if [[ "$PRE" == "false" && "$TAG" != windows-v* ]]; then EDIT_ARGS+=(--latest); fi
             gh release edit "$TAG" "${EDIT_ARGS[@]}"
           else
             ARGS=(--title "$TITLE" --notes-file dist/WINDOWS_RELEASE_NOTES.md)
@@ -268,6 +275,8 @@ jobs:
             fi
             if [ "$PRE" = "true" ]; then
               ARGS+=(--prerelease --latest=false)
+            elif [[ "$TAG" == windows-v* ]]; then
+              ARGS+=(--latest=false)
             else
               ARGS+=(--latest)
             fi

@@ -246,7 +246,8 @@ jobs:
             if r.get('draft') or r.get('prerelease'):
               continue
             tag = r.get('tag_name', '')
-            if not re.match(r'^v\d+\.\d+\.\d+', tag):
+            windows_only = re.fullmatch(r'windows-v(\d+\.\d+\.\d+)\+([1-9]\d{8,9})', tag)
+            if not windows_only and not re.match(r'^v\d+\.\d+\.\d+', tag):
               continue
             setup = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.exe') and 'windows' in x.get('name', '').lower()), None)
             if not setup:
@@ -285,6 +286,8 @@ jobs:
               except Exception:
                 pass
 
+            if windows_only and (name != windows_only[1] or build != int(windows_only[2]) or not zip_asset or not sha or not update_sha):
+              continue
             if build <= 0:
               build = android_builds.get(name, 0)
 
