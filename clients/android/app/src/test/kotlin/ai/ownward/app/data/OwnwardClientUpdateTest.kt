@@ -3,6 +3,7 @@ package ai.ownward.app.data
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -12,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.security.MessageDigest
 
@@ -39,10 +41,11 @@ class OwnwardClientUpdateTest {
         tempDir.deleteRecursively()
     }
 
-    private fun newClient(token: String = "tok-secret") = OwnwardClient(
+    private fun newClient(token: String = "tok-secret", apkReadTimeoutMs: Long = 30_000L) = OwnwardClient(
         baseUrl = daemonServer.url("/").toString(),
         token = token,
         publicReleaseUrl = publicServer.url("/ownward/android.json").toString(),
+        apkReadTimeoutMs = apkReadTimeoutMs,
     )
 
     private fun sha256Hex(bytes: ByteArray): String =
@@ -175,6 +178,64 @@ class OwnwardClientUpdateTest {
     }
 
     @Test
+    fun `直链格式错误也能回退到同版本 daemon`() = runBlocking {
+        val apk = "fallback".toByteArray()
+        daemonServer.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        val dest = File(tempDir, "update.apk")
+        newClient().downloadApk(dest, "bad-url", fallbackToDaemon = true, expectedSha256 = sha256Hex(apk))
+        assertEquals(1, daemonServer.requestCount)
+        assertArrayEquals(apk, dest.readBytes())
+    }
+
+    @Test
+    fun `下载半途断流后丢弃半包并完整重试`() = runBlocking {
+        val apk = ByteArray(65_536) { it.toByte() }
+        val dest = File(tempDir, "update.apk")
+        val progress = mutableListOf<Long>()
+        publicServer.enqueue(
+            MockResponse().setBody(Buffer().write(apk)).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+        )
+        publicServer.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        newClient().downloadApk(dest, publicServer.url("/update.apk").toString(), expectedSha256 = sha256Hex(apk)) {
+            bytes, _ -> progress.add(bytes)
+        }
+        assertEquals(2, publicServer.requestCount)
+        assertTrue(progress.first() in 1L until apk.size.toLong())
+        assertTrue(progress.contains(0L))
+        assertArrayEquals(apk, dest.readBytes())
+        assertFalse(File(tempDir, "update.apk.part").exists())
+    }
+
+    @Test
+    fun `单源读超时重试一次，成功后校验并清理临时文件`() = runBlocking {
+        val apk = "checked apk".toByteArray()
+        val dest = File(tempDir, "update.apk")
+        val progress = mutableListOf<Long>()
+        publicServer.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        publicServer.enqueue(MockResponse().setBody(Buffer().write(apk)))
+        newClient(apkReadTimeoutMs = 500).downloadApk(
+            dest, publicServer.url("/update.apk").toString(), expectedSha256 = sha256Hex(apk),
+        ) { bytes, _ -> progress.add(bytes) }
+        assertEquals(2, publicServer.requestCount)
+        assertEquals(0, daemonServer.requestCount)
+        assertEquals(0L, progress.first())
+        assertEquals(apk.size.toLong(), progress.last())
+        assertArrayEquals(apk, dest.readBytes())
+        assertFalse(File(tempDir, "update.apk.part").exists())
+    }
+
+    @Test
+    fun `连续超时后退出，不无限重试或留下半包`() = runBlocking {
+        val dest = File(tempDir, "update.apk")
+        repeat(2) { daemonServer.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) }
+        val failure = runCatching { newClient(apkReadTimeoutMs = 500).downloadApk(dest) }.exceptionOrNull()
+        assertTrue(failure is SocketTimeoutException)
+        assertEquals(2, daemonServer.requestCount)
+        assertFalse(dest.exists())
+        assertFalse(File(tempDir, "update.apk.part").exists())
+    }
+
+    @Test
     fun `下载 APK 的 SHA-256 不匹配时拒绝落盘并清理临时文件`() = runBlocking {
         val tampered = "corrupted-or-captive-portal-html".toByteArray()
         daemonServer.enqueue(MockResponse().setBody(Buffer().write(tampered)))
@@ -190,6 +251,7 @@ class OwnwardClientUpdateTest {
         }.exceptionOrNull()
 
         assertTrue(err?.message?.contains("SHA-256") == true)
+        assertEquals(1, daemonServer.requestCount)
         assertFalse(dest.exists())
         assertFalse(File(tempDir, "ownward-update.apk.part").exists())
     }

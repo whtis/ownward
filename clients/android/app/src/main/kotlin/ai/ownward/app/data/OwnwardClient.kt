@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
@@ -30,6 +31,9 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import java.io.IOException
+import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /** /api/dev/messages 条件轮询结果：304 免传输与 JSON 解码 */
@@ -65,6 +69,7 @@ class OwnwardClient(
     private val baseUrl: String,
     private val token: String,
     private val publicReleaseUrl: String = PUBLIC_RELEASE_URL,
+    apkReadTimeoutMs: Long = 30_000L,
 ) {
 
     private val http = OkHttpClient.Builder()
@@ -83,6 +88,13 @@ class OwnwardClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    // APK 下载不能沿用 SSE 的无限读超时。慢速网络可以持续下载，断流则及时退出。
+    private val apkHttp = http.newBuilder()
+        .readTimeout(apkReadTimeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(10, TimeUnit.MINUTES)
+        .build()
+    @Volatile private var closed = false
+
     // 附件上传：单文件最大 25MB，写/读超时放宽到 90s
     private val uploadHttp = http.newBuilder()
         .writeTimeout(90, TimeUnit.SECONDS)
@@ -93,7 +105,8 @@ class OwnwardClient(
 
     /** 切换设备或断开连接时主动取消全部在途请求并清空连接池 */
     fun close() {
-        for (c in listOf(http, releaseProbeHttp, streamHttp, uploadHttp)) {
+        closed = true
+        for (c in listOf(http, releaseProbeHttp, streamHttp, uploadHttp, apkHttp)) {
             c.dispatcher.cancelAll()
             c.connectionPool.evictAll()
         }
@@ -652,7 +665,7 @@ class OwnwardClient(
         parent.mkdirs()
         val part = java.io.File(parent, dest.name + ".part")
         try {
-            streamHttp.newCall(request).execute().use { resp ->
+            apkHttp.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     throw ApiException(resp.code, tr("下载失败 HTTP ${resp.code}", "Download failed: HTTP ${resp.code}"))
                 }
@@ -708,14 +721,26 @@ class OwnwardClient(
         onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         val primaryUrl = downloadUrl?.trim().orEmpty()
-        if (primaryUrl.isNotEmpty()) {
-            val primaryAttempt = runCatching {
-                downloadAndVerifyApk(Request.Builder().url(primaryUrl).build(), dest, expectedSha256, onProgress)
-            }
-            if (primaryAttempt.isSuccess) return@withContext
-            if (!fallbackToDaemon) throw primaryAttempt.exceptionOrNull()!!
+        fun primaryRequest() = if (primaryUrl.isNotEmpty()) {
+            Request.Builder().url(primaryUrl).build()
+        } else {
+            req("/app/ownward.apk").build()
         }
-        downloadAndVerifyApk(req("/app/ownward.apk").build(), dest, expectedSha256, onProgress)
+        if (closed) throw IOException(tr("连接已关闭", "Connection closed"))
+        try {
+            downloadAndVerifyApk(primaryRequest(), dest, expectedSha256, onProgress)
+        } catch (e: Exception) {
+            ensureActive()
+            if (closed || (e !is IOException && e !is IllegalArgumentException)) throw e
+            // 第二次优先走同版本备用源。没有备用源时只对断流和读超时再试一次。
+            val retry = when {
+                primaryUrl.isNotEmpty() && fallbackToDaemon -> req("/app/ownward.apk").build()
+                e is SocketTimeoutException || e is SocketException || e is ProtocolException -> primaryRequest()
+                else -> throw e
+            }
+            onProgress?.invoke(0, -1)
+            downloadAndVerifyApk(retry, dest, expectedSha256, onProgress)
+        }
     }
 
     companion object { private const val PUBLIC_RELEASE_URL = "https://whtis.github.io/ownward/android.json" }

@@ -19,6 +19,18 @@ class UpdatePolicyTest {
     )
 
     @Test
+    fun `只有当前面板上的可下载版本能发起下载或重试`() {
+        val release = sample.copy(versionCode = Int.MAX_VALUE)
+        val state = UpdateUiState(phase = UpdatePhase.Available, release = release, sheetOpen = true)
+        assertTrue(state.canStartDownload(release))
+        assertTrue(state.copy(phase = UpdatePhase.Failed("timeout")).canStartDownload(release))
+        assertFalse(state.copy(sheetOpen = false).canStartDownload(release))
+        assertFalse(state.canStartDownload(sample))
+        assertFalse(state.copy(phase = UpdatePhase.Downloading(.1f)).canStartDownload(release))
+        assertFalse(state.copy(phase = UpdatePhase.Ready(java.io.File("test.apk"))).canStartDownload(release))
+    }
+
+    @Test
     fun `12 小时静默检查节流`() {
         val t0 = 1_700_000_000_000L
         assertTrue(UpdatePolicy.shouldAutoCheck(0L, t0))

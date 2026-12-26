@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 移动端非打扰更新策略纯函数（JVM 单元测试直接覆盖，不依赖 Android 框架）。
@@ -97,6 +98,9 @@ data class UpdateUiState(
     val mandatory: Boolean get() = release?.isMandatory(localCode) == true
     val showMoreBadge: Boolean get() = UpdatePolicy.shouldShowMoreBadge(release, localCode, dismissedCode)
     val readyFile: File? get() = (phase as? UpdatePhase.Ready)?.apkFile
+
+    internal fun canStartDownload(requested: AppRelease): Boolean =
+        sheetOpen && hasUpdate && release == requested && (phase == UpdatePhase.Available || phase is UpdatePhase.Failed)
 }
 
 class UpdateManager(
@@ -108,8 +112,8 @@ class UpdateManager(
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
     @Volatile private var prefsLoaded = false
-    @Volatile private var checkInFlight = false
-    @Volatile private var downloadInFlight = false
+    // 检查会清理旧包，静默预下载和手动重试也共用同一个 .part，必须互斥。
+    private val updateInFlight = AtomicBoolean()
 
     init {
         scope.launch {
@@ -187,7 +191,7 @@ class UpdateManager(
 
     /** 后台静默检查：受 12h 节流保护，失败完全静默不打扰用户。 */
     fun checkSilentlyIfDue(client: OwnwardClient) {
-        if (checkInFlight || downloadInFlight) return
+        if (updateInFlight.get()) return
         scope.launch {
             val prefs = ensurePrefs()
             val now = System.currentTimeMillis()
@@ -204,8 +208,7 @@ class UpdateManager(
     }
 
     private suspend fun runCheck(client: OwnwardClient, userInitiated: Boolean) {
-        if (checkInFlight) return
-        checkInFlight = true
+        if (!updateInFlight.compareAndSet(false, true)) return
         val prevPhase = _state.value.phase
         if (userInitiated) {
             _state.update { it.copy(phase = UpdatePhase.Checking) }
@@ -273,27 +276,30 @@ class UpdateManager(
                 _state.update { it.copy(phase = prevPhase) }
             }
         } finally {
-            checkInFlight = false
+            updateInFlight.set(false)
         }
     }
 
-    fun startDownload(client: OwnwardClient, installWhenReady: Boolean = false) {
-        val release = _state.value.release ?: return
-        if (downloadInFlight) return
+    fun startDownload(client: OwnwardClient, release: AppRelease): Boolean {
+        if (!updateInFlight.compareAndSet(false, true)) return false
+        if (!_state.value.canStartDownload(release)) {
+            updateInFlight.set(false)
+            return false
+        }
         scope.launch {
-            val file = downloadInternal(client, release, silent = false)
-            if (file != null && installWhenReady) {
-                withContext(Dispatchers.Main) { installApk(context, file) }
+            try {
+                downloadInternal(client, release, silent = false)
+            } finally {
+                updateInFlight.set(false)
             }
         }
+        return true
     }
 
-    private suspend fun downloadInternal(client: OwnwardClient, release: AppRelease, silent: Boolean): File? {
-        if (downloadInFlight) return null
-        downloadInFlight = true
+    private suspend fun downloadInternal(client: OwnwardClient, release: AppRelease, silent: Boolean) {
         val dest = apkFileFor(release.versionCode)
         _state.update { it.copy(phase = UpdatePhase.Downloading(progress = null, downloadedBytes = 0, totalBytes = release.sizeBytes)) }
-        return try {
+        try {
             client.downloadApk(
                 dest = dest,
                 downloadUrl = release.downloadUrl.takeIf { it.isNotBlank() },
@@ -310,7 +316,6 @@ class UpdateManager(
                 },
             )
             _state.update { it.copy(phase = UpdatePhase.Ready(dest)) }
-            dest
         } catch (e: Exception) {
             runCatching { dest.delete() }
             if (silent) {
@@ -318,9 +323,6 @@ class UpdateManager(
             } else {
                 _state.update { it.copy(phase = UpdatePhase.Failed(tr("下载失败：${e.message}", "Download failed: ${e.message}"))) }
             }
-            null
-        } finally {
-            downloadInFlight = false
         }
     }
 
@@ -329,8 +331,7 @@ class UpdateManager(
     }
 
     fun closeSheet() {
-        if (_state.value.mandatory) return
-        _state.update { it.copy(sheetOpen = false) }
+        _state.update { if (it.mandatory) it else it.copy(sheetOpen = false) }
     }
 
     fun markPrompted(versionCode: Int) {

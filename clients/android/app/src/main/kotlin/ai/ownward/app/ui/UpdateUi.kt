@@ -31,17 +31,27 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 private fun formatMb(bytes: Long): String =
     if (bytes > 0L) String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0)) else ""
@@ -155,9 +165,18 @@ fun UpdateMoreCard(
     }
 }
 
-/**
- * 移动端第 3 层交互：轻量 Bottom Sheet（取代生硬 AlertDialog），带真实下载进度条与跳过此版本。
- */
+// Material3 把 confirmValueChange 当作保存 SheetState 的键。回调一旦捕获整个
+// UpdateUiState，每次进度变化都会重建面板并从 Hidden 重新播放展开动画。
+@OptIn(ExperimentalMaterial3Api::class)
+internal enum class UpdateSheetPolicy : (SheetValue) -> Boolean {
+    Optional, Mandatory;
+
+    override fun invoke(target: SheetValue) = this == Optional || target != SheetValue.Hidden
+}
+
+internal val UpdateUiState.sheetPolicy: UpdateSheetPolicy
+    get() = if (mandatory) UpdateSheetPolicy.Mandatory else UpdateSheetPolicy.Optional
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UpdateBottomSheet(
@@ -169,15 +188,32 @@ fun UpdateBottomSheet(
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { !state.mandatory },
+        confirmValueChange = state.sheetPolicy,
     )
     val downloading = state.phase as? UpdatePhase.Downloading
     val failed = state.phase as? UpdatePhase.Failed
     val isReady = state.phase is UpdatePhase.Ready
     val sizeText = formatMb(rel.sizeBytes)
 
+    // 下载属于应用，调起安装器的意图只属于用户点击时的这个前台面板。
+    var installWhenReady by remember(rel.versionCode) { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { installWhenReady = false }
+    LaunchedEffect(isReady, failed) {
+        if (failed != null) installWhenReady = false
+        if (isReady && installWhenReady) {
+            installWhenReady = false
+            if (lifecycle.currentState == Lifecycle.State.RESUMED && sheetState.targetValue != SheetValue.Hidden &&
+                updater.state.value.sheetOpen
+            ) {
+                updater.installReadyApk(context)
+            }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = { if (!state.mandatory && downloading == null) updater.closeSheet() },
+        onDismissRequest = updater::closeSheet,
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !state.mandatory),
         sheetState = sheetState,
         containerColor = ownwardColors.Surface1,
     ) {
@@ -230,7 +266,9 @@ fun UpdateBottomSheet(
                     val pct = (downloading.progress * 100).toInt()
                     val dlText = if (downloading.totalBytes > 0L) {
                         "${formatMb(downloading.downloadedBytes)} / ${formatMb(downloading.totalBytes)} ($pct%)"
-                    } else "$pct%"
+                    } else {
+                        "$pct%"
+                    }
                     Text(tr("正在下载并校验… $dlText", "Downloading & verifying… $dlText"), style = MaterialTheme.typography.bodySmall, color = ownwardColors.TextDim)
                 } else {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = ownwardColors.Accent)
@@ -250,25 +288,33 @@ fun UpdateBottomSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (downloading != null) {
+                    if (!state.mandatory) {
+                        TextButton(onClick = updater::closeSheet) {
+                            Text(tr("收起并继续下载", "Continue in background"))
+                        }
+                    }
+                    return@Row
+                }
                 if (!state.mandatory) {
-                    TextButton(enabled = downloading == null, onClick = { updater.dismissCurrent() }) {
+                    TextButton(onClick = updater::dismissCurrent) {
                         Text(tr("跳过此版本", "Skip version"), color = ownwardColors.TextDim)
                     }
                 }
                 Button(
-                    enabled = downloading == null,
                     onClick = {
                         if (isReady) {
                             updater.installReadyApk(context)
                             updater.closeSheet()
                         } else {
-                            updater.startDownload(client, installWhenReady = true)
+                            if (updater.startDownload(client, rel)) installWhenReady = true
                         }
                     },
                 ) {
                     Text(
                         when {
                             isReady -> tr("立即安装", "Install now")
+                            failed != null -> tr("重试下载", "Retry download")
                             sizeText.isNotEmpty() -> tr("下载并安装（$sizeText）", "Download & install ($sizeText)")
                             else -> tr("下载并安装", "Download & install")
                         },

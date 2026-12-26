@@ -307,7 +307,9 @@ private fun MainShell(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var pillVisible by remember { mutableStateOf(false) }
+    val updateCode = updateState.release?.versionCode
+    var pillVisible by remember(updateCode) { mutableStateOf(false) }
+    val updateObscured = showApprovalSheet || showNewSheet || updateState.sheetOpen
     val canShowPill = UpdatePolicy.shouldShowBottomPill(
         release = updateState.release,
         localCode = updateState.localCode,
@@ -315,16 +317,19 @@ private fun MainShell(
         promptedCode = updateState.promptedCode,
         isTopLevelTab = showBottomBar,
         hasVisibleApprovals = visibleApprovals.isNotEmpty(),
-        hasOpenModal = showApprovalSheet || showNewSheet || updateState.sheetOpen,
+        hasOpenModal = updateObscured,
     )
-    LaunchedEffect(canShowPill, updateState.release?.versionCode) {
-        val code = updateState.release?.versionCode ?: return@LaunchedEffect
-        if (canShowPill) {
-            pillVisible = true
-            app.updater.markPrompted(code)
-            kotlinx.coroutines.delay(5_000L)
-            pillVisible = false
-        }
+    // 已看过详情的版本不再提示。markPrompted 会让 canShowPill 变为 false，
+    // 所以自动收起计时不能与它共用一个 effect。
+    LaunchedEffect(updateCode, canShowPill, updateState.sheetOpen) {
+        val code = updateCode ?: return@LaunchedEffect
+        if (canShowPill || updateState.sheetOpen) app.updater.markPrompted(code)
+        if (canShowPill) pillVisible = true
+        if (updateState.sheetOpen) pillVisible = false
+    }
+    LaunchedEffect(updateCode, pillVisible) {
+        if (pillVisible) kotlinx.coroutines.delay(5_000L)
+        pillVisible = false
     }
     val currentSuppressed by androidx.compose.runtime.rememberUpdatedState(suppressedTaskId)
     LaunchedEffect(client) {
@@ -614,7 +619,8 @@ private fun MainShell(
                             }
                         }
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = pillVisible && showBottomBar && updateState.hasUpdate,
+                            visible = pillVisible && showBottomBar && updateState.showMoreBadge &&
+                                visibleApprovals.isEmpty() && !updateObscured,
                             enter = fadeIn() + slideInVertically { it / 2 },
                             exit = fadeOut() + slideOutVertically { it / 2 },
                             modifier = Modifier
