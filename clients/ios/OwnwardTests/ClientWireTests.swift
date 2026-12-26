@@ -36,6 +36,8 @@ struct ClientWireTests {
         // POST /api/assistant/send → {"ok":true,"id":"mw23z397-vwknk","msg":"已收到"}；同 cid 重发回同一个 id；空文本 400 {"ok":false,"msg":"内容为空"}
         #expect(try wire(OwnwardClient.assistantSendBody(text: "手机端联调：看看日报编号", clientMutationId: "m-ios-1")) == #"{"clientMutationId":"m-ios-1","text":"手机端联调：看看日报编号"}"#)
         #expect(try wire(OwnwardClient.assistantSendBody(text: "x", clientMutationId: nil)) == #"{"text":"x"}"#)
+        #expect(try wire(OwnwardClient.assistantSendBody(text: "x", clientMutationId: "m-1", newThread: true)) == #"{"clientMutationId":"m-1","newThread":true,"text":"x"}"#)
+        #expect(try wire(OwnwardClient.assistantSendBody(text: "x", clientMutationId: nil, threadId: "root", newThread: true)) == #"{"text":"x","threadId":"root"}"#)
         let engine = ActiveEngineSpec(provider: "codex", model: "m1", effort: "high")
         #expect(try wire(OwnwardClient.assistantSendBody(text: "x", clientMutationId: nil, threadId: "card", engine: engine)) == #"{"engine":{"effort":"high","model":"m1","provider":"codex"},"text":"x","threadId":"card"}"#)
         #expect(try wire(OwnwardClient.assistantSendBody(text: "截短版", clientMutationId: "m-ios-2", resendOf: "u1")) == #"{"clientMutationId":"m-ios-2","resendOf":"u1","text":"截短版"}"#)

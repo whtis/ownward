@@ -9,6 +9,7 @@ export type Cap = {
   models: string[];
   efforts?: string[];
   defaultModel: string;
+  defaultEffort?: string;
   handoffModel: string;
   handoffEffort: string;
   cliDefault?: { model?: string; effort?: string };
@@ -32,11 +33,11 @@ const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$/;
 
 export const BUILTIN: Caps = {
   caps: {
-    claude: { label: "Claude Code", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
-    codex: { label: "Codex", models: [], efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultModel: "", handoffModel: "", handoffEffort: "" },
-    codebuddy: { label: "CodeBuddy", models: [], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
-    agy: { label: "Antigravity", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
-    pi: { label: "pi", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
+    claude: { label: "Claude Code", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "" },
+    codex: { label: "Codex", models: [], efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "" },
+    codebuddy: { label: "CodeBuddy", models: [], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "" },
+    agy: { label: "Antigravity", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "" },
+    pi: { label: "pi", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "" },
   },
   codexEfforts: {},
   codexInfo: {},
@@ -101,6 +102,7 @@ export function applyCatalog(catalog: any): Caps | null {
       models,
       efforts,
       defaultModel: typeof c.defaultModel === "string" ? c.defaultModel : "",
+      defaultEffort: typeof c.defaultEffort === "string" ? c.defaultEffort : (typeof c.handoffEffort === "string" ? c.handoffEffort : ""),
       handoffModel: typeof c.handoffModel === "string" ? c.handoffModel : "",
       handoffEffort: typeof c.handoffEffort === "string" ? c.handoffEffort : "",
       cliDefault: cliDefault(c.cliDefault),
@@ -127,6 +129,7 @@ export function applyCatalog(catalog: any): Caps | null {
       label: typeof codexRaw.label === "string" && codexRaw.label ? codexRaw.label : BUILTIN.caps.codex.label,
       models: codexModels.map((m) => m.slug),
       defaultModel,
+      defaultEffort: typeof codexRaw.defaultEffort === "string" ? codexRaw.defaultEffort : (typeof codexRaw.handoffEffort === "string" ? codexRaw.handoffEffort : ""),
       handoffModel: typeof codexRaw.handoffModel === "string" ? codexRaw.handoffModel : defaultModel,
       handoffEffort: typeof codexRaw.handoffEffort === "string" ? codexRaw.handoffEffort : "",
       cliDefault: cliDefault(codexRaw.cliDefault),
@@ -182,18 +185,26 @@ export function providerEfforts(c: Caps, p: string, model: string): string[] {
   if (p === "pi") return !model ? (cap.efforts || []) : (c.modelEfforts?.pi?.[model] ?? cap.efforts ?? []);
   return cap.efforts || [];
 }
-/** 仅返回引擎 / 模型明确声明的真实默认思考深度（来自 CLI 配置或模型目录）；
+/** 切到该引擎时默认选中的真实模型（Ownward 引擎默认 > CLI 本机默认 > 实时目录首项） */
+export function preferredDefaultModel(c: Caps, p: string): string {
+  if (!p) return "";
+  const cap = capOf(c, p);
+  return cap.defaultModel || cap.cliDefault?.model || cap.models[0] || "";
+}
+/** 仅返回引擎 / 模型明确声明的真实默认思考深度（Ownward 引擎默认 > CLI 配置 > 模型目录）；
  *  未声明时返回空串，绝不猜测 medium 或首档。 */
 export function knownDefaultEffort(c: Caps, p: string, model: string): string {
   if (!p) return "";
   const cap = capOf(c, p);
   const efforts = providerEfforts(c, p, model);
   if (!efforts.length) return "";
+  const defaultMatches = !model || !cap.defaultModel || cap.defaultModel === model;
+  if (defaultMatches && cap.defaultEffort && efforts.includes(cap.defaultEffort)) return cap.defaultEffort;
   const cli = cap.cliDefault || {};
   // agy 的 settings.json 将型号与档位合并存成单一字符串，因此 cliDefault.effort 仅匹配对应型号或未选型号时生效
   const cliMatchesModel = p !== "agy" || !model || !cli.model || cli.model === model;
   if (cliMatchesModel && cli.effort && efforts.includes(cli.effort)) return cli.effort;
-  const effectiveModel = model || (p === "codex" ? cap.defaultModel : "") || cli.model || "";
+  const effectiveModel = model || cap.defaultModel || cli.model || cap.models[0] || "";
   const modelDefault =
     (p === "codex" ? c.codexInfo[effectiveModel]?.defaultEffort : "")
     || (p === "agy" ? c.agyInfo[effectiveModel]?.defaultEffort : "")
@@ -214,21 +225,23 @@ export function providerForModel(c: Caps, model: string): string {
 }
 
 export type Choice = { model: string; customModel: string[]; efforts: string[]; effort: string; modelLabel: string };
-/** 派发框 / 接力框的型号与真实思考深度选中项：
- *  删掉笼统的「默认」档位，直接落到引擎/模型明确声明的真实档位标识；未声明时不猜测（保留空串）。 */
+/** 派发框 / 接力框的真实型号与思考深度选中项：
+ *  删掉笼统的「默认模型」和「默认」档位，直接落到引擎配置的真实默认模型（Ownward 引擎默认 > CLI 本机默认 > 目录首项）与真实档位。 */
 export function dialogChoice(c: Caps, p: string, selection: { model?: string; effort?: string } = {}, current: { model?: string; effort?: string } = {}): Choice {
+  if (!p) return { model: "", customModel: [], efforts: [], effort: "", modelLabel: "默认" };
   const has = (k: "model" | "effort") => Object.prototype.hasOwnProperty.call(selection, k);
   const cap = capOf(c, p), cli = cap.cliDefault || {};
   const requestedModel = selection.model ?? current.model ?? "";
   const explicitModel = has("model") && MODEL_ID_RE.test(requestedModel);
-  const model = cap.models.includes(requestedModel) || explicitModel ? requestedModel : "";
-  const customModel = explicitModel && !cap.models.includes(requestedModel) ? [requestedModel] : [];
+  const fallbackModel = preferredDefaultModel(c, p);
+  const model = cap.models.includes(requestedModel) || explicitModel ? requestedModel : fallbackModel;
+  const customModel = model && !cap.models.includes(model) ? [model] : [];
   const efforts = providerEfforts(c, p, model);
   const requestedEffort = selection.effort ?? current.effort ?? "";
   const effort = requestedEffort && efforts.includes(requestedEffort)
     ? requestedEffort
     : knownDefaultEffort(c, p, model);
-  const dm = cli.model || (p === "codex" ? cap.defaultModel : "");
+  const dm = cap.defaultModel || cli.model || "";
   return { model, customModel, efforts, effort, modelLabel: dm ? `默认（${dm}）` : "默认" };
 }
 

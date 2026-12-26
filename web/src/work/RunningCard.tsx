@@ -7,6 +7,7 @@ import { durationText } from "../time.ts";
 import type { DevMessages, PendingItem, WorkItem, WorkItemDetail } from "../types.ts";
 import { nowDoing, steps, STEP_MARK } from "./card-model.ts";
 import { pendingKind } from "./decision-model.ts";
+import { PrStatus } from "./PrStatus.tsx";
 
 const oneLine = (s: unknown, n: number) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 
@@ -35,6 +36,7 @@ export function RunningCard({ item, task, model, dev, pending }: { item: WorkIte
         <span class="nx-spacer" />
         {task?.branch && <span class="mono nx-report-branch">{task.branch}</span>}
       </div>
+      <PrStatus rows={item.prTracking} prUrl={item.links?.prUrl} busy />
       {prog.length > 0 && (
         <div class="nx-steps" aria-label={t("进度")}>
           {prog.map((s, i) => <span class="nx-step" key={i} data-glyph={s.glyph}>{STEP_MARK[s.glyph]} {t(s.label)}{s.n ? ` ×${s.n}` : ""}</span>)}

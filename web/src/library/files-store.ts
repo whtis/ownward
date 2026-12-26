@@ -7,6 +7,7 @@ export interface LibraryFile { id: string; name: string; size: number; createdAt
 interface Upload { file: File; id: string; offset: number; progress: number; error: string }
 export const uploads = signal<Upload[]>([]);
 export const libraryFiles = signal<LibraryFile[]>([]);
+export const selectedFileId = signal("");
 export const filesError = signal("");
 export const filesLoading = signal(false);
 export const filesLoaded = signal(false);
@@ -17,6 +18,7 @@ function expired() {
   filesLoading.value = false;
   filesLoaded.value = false;
   libraryFiles.value = [];
+  selectedFileId.value = "";
   filesError.value = t("登录已失效，请重新打开工作台");
   return filesError.value;
 }
@@ -25,6 +27,7 @@ export function resetFilesStore() {
   generation++;
   uploads.value = [];
   libraryFiles.value = [];
+  selectedFileId.value = "";
   filesError.value = "";
   filesLoading.value = false;
   filesLoaded.value = false;

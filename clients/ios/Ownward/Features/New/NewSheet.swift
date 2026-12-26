@@ -105,6 +105,7 @@ struct DraftView: View {
     @State private var error: String?
     @State private var retry = AssistantDraftRetry()
     @State private var notice: String?
+    @State private var visit = 0
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -121,6 +122,7 @@ struct DraftView: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(OW.bg)
+        .onDisappear { visit += 1 }
         .safeAreaBar(edge: .bottom) {
             VStack(spacing: 4) {
                 HStack {
@@ -259,15 +261,13 @@ struct DraftView: View {
             return
         }
         sending = true; error = nil
+        let current = visit
         defer { sending = false }
         let sentAt = Int64(Date().timeIntervalSince1970 * 1000)
         do {
             let cardId: String?
             switch target {
             case .assistant:
-                let cid = retry.key(text: t, images: pendingImages.map(\.id), uploadScope: sc, uploads: pendingUploads, engine: newEngine)
-                let r = try await client.assistantSend(text: t, clientMutationId: cid, engine: newEngine, images: imgs, uploadScope: sc)
-                if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
                 if resetsAssistantContext(t, hasAttachments: !imgs.isEmpty || sc != nil) {
                     retry = AssistantDraftRetry()
                     text = ""
@@ -275,6 +275,9 @@ struct DraftView: View {
                     focused = true
                     return
                 }
+                let cid = retry.key(text: t, images: pendingImages.map(\.id), uploadScope: sc, uploads: pendingUploads, engine: newEngine)
+                let r = try await client.assistantSend(text: t, clientMutationId: cid, newThread: true, engine: newEngine, images: imgs, uploadScope: sc)
+                if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
                 cardId = draftCardId(target, sendId: r.id, taskId: nil)
             case .role(let id, _, _, _):
                 let r = try await client.assistantDispatchRole(roleId: id, text: t, engine: newEngine, images: imgs, uploadScope: sc)
@@ -283,7 +286,7 @@ struct DraftView: View {
             }
             Haptics.success()
             text = ""; pendingImages = []; pendingUploads = []; uploadScope = nil; newEngine = nil; retry = AssistantDraftRetry()
-            guard !Task.isCancelled else { return }
+            guard current == visit, !Task.isCancelled else { return }
             onSent(cardId.map { .id($0) } ?? .newSince(sentAt))
         } catch {
             self.error = error.userMessage; Haptics.error()

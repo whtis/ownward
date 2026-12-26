@@ -15,7 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -121,20 +121,27 @@ fun ApprovalBottomSheet(
             LazyColumn(Modifier.fillMaxWidth()) {
                 items(items.size, key = { i -> items[i].id }) { i ->
                     val d = items[i]
+                    val owner = d.workItemId
+                    val canOpen = owner != null && !owner.startsWith("room:")
                     Column {
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                .clickable(onClickLabel = tr("打开这件事", "Open this item")) { onOpenTask(d) }
+                                .clickable(enabled = canOpen, onClickLabel = tr("打开这件事", "Open this item")) { onOpenTask(d) }
                                 .padding(horizontal = 16.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                d.taskId.ifEmpty { d.sessionId },
+                                when {
+                                    owner == null -> tr("无法定位原会话，请在这里核对请求", "Original chat unknown. Review here.")
+                                    owner.startsWith("as:") -> tr("主助手会话", "Assistant chat")
+                                    owner.startsWith("room:") -> tr("协作室", "Room")
+                                    else -> owner.ifBlank { d.taskId.ifEmpty { d.sessionId } }
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Spacer(Modifier.width(4.dp))
-                            Icon(Icons.Filled.OpenInNew, null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (canOpen) Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         DecisionCard(perm = center.permOf(d), phase = center.phases[d.id] ?: CardPhase.Idle) { choice, answer, remember ->
                             scope.launch { center.submit(d, choice, answer, remember) }

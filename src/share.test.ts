@@ -602,6 +602,19 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       const rAuthCompatDeny = await fetch(base + "/share/auth/" + pubPriv.entry.token, { headers: remoteHdr, redirect: "manual" });
       const rPrivOwner = await fetch(base + "/share/private/" + pubPriv.entry.token, { headers: remoteAuthHdr, redirect: "manual" });
       const rPrivOwnerPreview = await fetch(base + "/share/private/" + pubPriv.entry.token + "?preview=1", { headers: remoteAuthHdr, redirect: "manual" });
+      const privUrl = base + "/share/private/" + pubPriv.entry.token;
+      const browser = { ...remoteHtmlHdr, cookie: "ownward_token=" + apiToken, "sec-fetch-dest": "document" };
+      const wrapper = await fetch(privUrl, { headers: browser });
+      const wrapperBody = await wrapper.text();
+      const frameHeaders = { ...browser, "sec-fetch-dest": "iframe" };
+      const frame = await fetch(privUrl + "?preview=1", { headers: frameHeaders });
+      const frameBody = await frame.text();
+      const revalidate = { ...frameHeaders, "if-none-match": frame.headers.get("etag") };
+      const cachedFrame = await fetch(privUrl + "?preview=1", { headers: revalidate });
+      const loggedOut = await fetch(privUrl + "?preview=1", { headers: { ...revalidate, cookie: "" } });
+      const external = await fetch(privUrl, { headers: { ...remoteHtmlHdr, "sec-fetch-site": "cross-site" } });
+      const loginAnon = await fetch(base + "/auth/share", { headers: remoteHtmlHdr, method: "HEAD" });
+      const loginOwner = await fetch(base + "/auth/share", { headers: browser, method: "HEAD" });
 
       // 3. passcode：Query 传明文码无效；仅 POST 解锁生效，下发单页 HttpOnly Cookie
       const rCodeQueryBypass = await fetch(base + "/share/code/" + pubCode.entry.token + "?code=" + pubCode.passcode + "&passcode=" + pubCode.passcode, { headers: remoteHtmlHdr, redirect: "manual" });
@@ -681,6 +694,12 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
         privMasterQueryStatus: rPrivWithMasterTokQuery.status,
         authCompatStatus: rAuthCompatDeny.status,
         privOwnerStatus: rPrivOwner.status,
+        bearerGetsBody: (await rPrivOwner.text()).includes("Private Only"),
+        wrapperOnly: wrapper.status === 200 && wrapperBody.includes("<iframe") && !wrapperBody.includes("Private Only"),
+        previewOnly: frameBody.includes("Private Only") && frameBody.includes("ownward:open-private-share") && !frameBody.includes("<iframe"),
+        frameRevalidate: [cachedFrame.status, cachedFrame.headers.get("x-frame-options"),
+          cachedFrame.headers.get("content-security-policy") === frame.headers.get("content-security-policy"), loggedOut.status],
+        resume: [(await external.text()).includes(" data-resume"), rPrivDenyBody.includes(" data-resume"), loginAnon.status, loginOwner.status],
         privOwnerPreviewXfo: rPrivOwnerPreview.headers.get("x-frame-options") || "",
         privOwnerPreviewCsp: rPrivOwnerPreview.headers.get("content-security-policy") || "",
         codeQueryBypassStatus: rCodeQueryBypass.status,
@@ -750,6 +769,11 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(out.privMasterQueryStatus).toBe(401);
     expect(out.authCompatStatus).toBe(401);
     expect(out.privOwnerStatus).toBe(200);
+    expect(out.bearerGetsBody).toBe(true);
+    expect(out.wrapperOnly).toBe(true);
+    expect(out.previewOnly).toBe(true);
+    expect(out.frameRevalidate).toEqual([304, "SAMEORIGIN", true, 401]);
+    expect(out.resume).toEqual([true, false, 401, 204]);
     expect(out.privOwnerPreviewXfo).toBe("SAMEORIGIN");
     expect(out.privOwnerPreviewCsp).toContain("frame-ancestors 'self'");
     expect(out.privOwnerPreviewCsp).not.toContain("allow-same-origin");

@@ -1,10 +1,14 @@
 package ai.ownward.app.data
 
 import ai.ownward.app.ui.CardEvent
+import ai.ownward.app.ui.ApprovalCenter
+import ai.ownward.app.ui.pendingKey
 import ai.ownward.app.ui.CardPhase
 import ai.ownward.app.ui.decideBody
 import ai.ownward.app.ui.decisionFromErrorBody
 import ai.ownward.app.ui.nextPhase
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -27,6 +31,70 @@ class OwnwardClientDecisionTest {
     }
 
     @After fun tearDown() = server.shutdown()
+
+    @Test fun staleAnswerAndAllowAreRejectedWhenSameIdChanges() = runBlocking {
+        val center = ApprovalCenter(client)
+        val question = Decision("t:r", taskId = "t", requestId = "r", kind = "question", state = "pending",
+            subject = DecisionSubject(question = "选哪个分支？"))
+        val tool = Decision("t:p", taskId = "t", requestId = "p", kind = "bash", state = "pending",
+            subject = DecisionSubject(command = "git status"), rememberLimit = "any", policy = DecisionPolicy("ask"))
+        center.ingest(listOf(question, tool))
+        assertTrue(center.canQuickApprove(tool))
+        val changed = question.copy(subject = DecisionSubject(question = "哪个环境？"))
+        val changedTool = tool.copy(subject = DecisionSubject(command = "git branch"))
+        center.ingest(listOf(changed, changedTool))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        center.submit(question, "answer", "main", "")
+        assertTrue(center.phases[question.id] is CardPhase.Error)
+        assertTrue(center.quickApprove(tool) != null)
+        assertTrue(!center.canQuickApprove(tool))
+        assertEquals(0, server.requestCount)
+        center.submit(changed, "answer", "stage", "")
+        assertEquals(1, server.requestCount)
+        assertTrue(server.takeRequest().body.readUtf8().contains("stage"))
+        center.ingest(emptyList())
+        center.submit(changed, "answer", "stage", "")
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun oldReplyCannotRemoveOrSettleReplacementQuestion() = runBlocking {
+        val center = ApprovalCenter(client)
+        val old = Decision("t:r", kind = "bash", state = "pending", rememberLimit = "any",
+            subject = DecisionSubject(command = "git status"), policy = DecisionPolicy("ask"))
+        val replacement = old.copy(subject = DecisionSubject(command = "git branch"))
+        center.ingest(listOf(old))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        val reply = async(start = CoroutineStart.UNDISPATCHED) { center.submit(old, "deny", "", "") }
+        assertTrue(!center.canQuickApprove(old))
+        center.ingest(listOf(replacement))
+        reply.await()
+        assertEquals(null, center.phases[replacement.id])
+        assertTrue(center.canQuickApprove(replacement))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        val quick = async(start = CoroutineStart.UNDISPATCHED) { center.quickApprove(replacement) }
+        center.ingest(listOf(old))
+        quick.await()
+        assertEquals(listOf(old), center.pending)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun decisionStreamResolvesOwnerBeforeNavigation() = runBlocking {
+        val center = ApprovalCenter(client)
+        val raw = """{"id":"shared:r","sessionId":"shared","state":"pending"}"""
+        server.enqueue(MockResponse().setBody("""[{"id":"shared:r","sessionId":"shared","state":"pending","workItemId":"as:first"}]"""))
+        assertEquals("as:first", center.onDecisionEvent(raw)?.pendingKey)
+        assertEquals("/api/decisions?state=pending&limit=1000", server.takeRequest().path)
+        assertEquals(null, center.onDecisionEvent(raw))
+        center.onDecisionEvent(raw.replace("pending", "decided"))
+        assertTrue(center.pending.isEmpty())
+        server.enqueue(MockResponse().setResponseCode(503).setBody("{}"))
+        assertEquals("unmapped:shared", center.onDecisionEvent(raw.replace("shared:r", "shared:s"))?.pendingKey)
+        assertTrue(center.loadFailed)
+        server.enqueue(MockResponse().setBody("[$raw]"))
+        center.tick()
+        assertTrue(!center.loadFailed)
+        assertEquals("shared", center.pending.single().pendingKey)
+    }
 
     @Test fun decidePostsToDecisionIdWithMobileVia() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"ok":true,"msg":"已提交","decision":{"id":"20261104-ctap:approval-request","state":"decided","outcome":{"by":"human","choice":"allow","at":"2026-11-04T12:00:00.000Z","via":"mobile"}}}"""))
@@ -149,7 +217,7 @@ class OwnwardClientDecisionTest {
         assertEquals("契约快照预置的一问", client.assistant().messages[1].ask?.instruction)
         assertEquals("/api/assistant", server.takeRequest().path)
         assertEquals("mw23u1p7-ofmod", client.assistantSend("测一下", "m-1").id)
-        server.takeRequest().let { assertEquals("POST", it.method); assertEquals("/api/assistant/send", it.path); assertEquals("""{"text":"测一下","clientMutationId":"m-1"}""", it.body.readUtf8()) }
+        server.takeRequest().let { assertEquals("POST", it.method); assertEquals("/api/assistant/send", it.path); assertEquals("""{"text":"测一下","clientMutationId":"m-1","newThread":true}""", it.body.readUtf8()) }
         try { client.assistantDispatchRole("voice-bot", "测一下派给角色"); fail() } catch (e: ApiException) { assertEquals(409, e.code); assertEquals("没派出去：Runner 不可用", e.message) }
         server.takeRequest().let { assertEquals("/api/assistant/dispatch-role", it.path); assertEquals("""{"roleId":"voice-bot","text":"测一下派给角色"}""", it.body.readUtf8()) }
         assertEquals("交给 ownward Owner", client.assistantChoose("mw23tox7-fwtld", "ownward").msg)

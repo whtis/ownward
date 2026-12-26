@@ -209,3 +209,45 @@ test("分享图底栏品牌图标绘制新版柴犬掌柜阿柴，不再绘制�
   expect(calls[0]).toBe("save");
   expect(calls.at(-1)).toBe("restore");
 });
+
+test("划选表格和同一行多格都保留列边界、样式、换行和字面竖线", async () => {
+  const { htmlToMd, blocks } = await import("./text.ts");
+  const table = document.createElement("table");
+  table.innerHTML = "<thead><tr><th>列一</th><th>列二</th></tr></thead><tbody><tr><td><b>A|B</b></td><td><code>test</code><br>50%</td></tr></tbody>";
+  const selected = document.createRange();
+  selected.selectNodeContents(table.querySelector("tbody tr")!);
+  const values = ["**A|B**", "`test`<br>50%"];
+  expect(blocks(htmlToMd(selected.cloneContents()))).toMatchObject([{ type: "table", rows: [values] }]);
+  expect(blocks(htmlToMd(table))).toMatchObject([{ type: "table", rows: [["列一", "列二"], values] }]);
+});
+
+test("分享图 Canvas 逐格绘制，脱敏后保留样式，与围栏内的原始 Markdown 分开", async () => {
+  const { renderCard } = await import("./render.ts");
+  const proto = win.HTMLCanvasElement.prototype, original = proto.getContext;
+  const drawn: { text: string; x: number; y: number; font: string }[] = [];
+  const ctx = new Proxy({
+    font: "",
+    measureText: (s: string) => ({ width: s.length * 7 }),
+    fillText(text: string, x: number, y: number) { drawn.push({ text, x, y, font: this.font }); },
+  }, { get: (target, key) => Reflect.get(target, key) ?? (() => {}) });
+  proto.getContext = (() => ctx) as unknown as typeof original;
+  try {
+    const text = "| 列名 | 数值 |\n|---|---|\n| **总计** | `125` |\n| /Users/alice/test | `2` |\n\n~~~md\n| **原样** | `2` |\n~~~";
+    renderCard({ format: "pc", theme: "memo", redact: true, title: "", messages: [{ role: "assistant", text }] });
+    const find = (s: string) => drawn.find((d) => d.text === s)!;
+    expect(find("总计").font).toContain("600");
+    expect(find("125").font).toContain("Menlo");
+    expect(find("125").y).toBe(find("总计").y);
+    expect(find("125").x + 21).toBeCloseTo(find("2").x + 7);
+    expect(find("~/test").y).toBeGreaterThan(find("总计").y);
+    expect(drawn.some((d) => d.text.includes("alice"))).toBeFalse();
+    expect(drawn.filter((d) => /[`|│]|\*\*/.test(d.text)).map((d) => d.text)).toEqual(["| **原样** | `2` |"]);
+    drawn.length = 0;
+    renderCard({ format: "mobile", theme: "memo", redact: true, title: "", messages: [{ role: "user", text: text.split("\n\n")[0], images: 1 }] });
+    expect(find("列名").y).toBeGreaterThan(find("“").y + 18);
+    expect(find("总计").y).toBe(find("125").y);
+    expect(drawn.find((d) => d.text.startsWith("🖼 1 "))!.y).toBeGreaterThan(find("~/test").y);
+  } finally {
+    proto.getContext = original;
+  }
+});

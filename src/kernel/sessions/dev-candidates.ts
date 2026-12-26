@@ -2,7 +2,7 @@ import { randomBytes } from "crypto";
 import { realpathSync, statSync } from "fs";
 import { inspectCcSessionFile, type CcSessionMeta } from "../../cc-sessions.ts";
 import { findCodexSessionFresh, type CodexMeta } from "../../codex-sessions.ts";
-import { findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
+import { AGY_APP_READONLY_REASON, findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
 
 export type CandidateProvider = "claude" | "codex" | "codebuddy" | "agy" | "pi";
 type FileIdentity = { dev: number; ino: number; mtimeMs: number; size: number };
@@ -36,7 +36,12 @@ export class DevSessionCandidateAuthority {
 
   issueClaude(meta: CcSessionMeta, path: string): string { return this.issue("claude", meta.id.split("/").pop() || "", path, undefined, meta); }
   issueCodex(meta: CodexMeta, path: string): string { return this.issue("codex", meta.rolloutId, path, meta.home, meta); }
-  issueAgy(meta: AgyMeta, path: string): string { return this.issue("agy", meta.conversationId, path, undefined, meta); }
+  issueAgy(meta: AgyMeta, path: string): string {
+    if (meta.readOnly || meta.source === "app") {
+      throw new DevSessionCandidateError("DEV_SESSION_ADOPT_UNSUPPORTED", meta.readOnlyReason || AGY_APP_READONLY_REASON);
+    }
+    return this.issue("agy", meta.conversationId, path, undefined, meta);
+  }
 
   private issue(provider: CandidateProvider, nativeId: string, rawPath: string, home: string | undefined, meta: CcSessionMeta): string {
     const path = realpathSync(rawPath), file = identity(path), now = this.now();

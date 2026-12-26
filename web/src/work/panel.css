@@ -108,3 +108,22 @@ html[data-wp] .nx-panel:not([data-overlay="true"]) { background: transparent; }
 }
 /* 本轮：进行中 / 推测的说明行（规则 9：推测要写明） */
 .nx-turn-note { padding: 0 2px; font-size: 11px; }
+
+/* 批注跟随改动页滚动，长列表和整批预览不挤走文件列表。 */
+.nx-diff-foot { flex-wrap: wrap; }
+.nx-review-wrap { min-width: 0; }
+.nx-review { display: grid; gap: 8px; padding: 8px; margin-bottom: 8px; background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-row); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.nx-review > * { min-width: 0; }
+.nx-review textarea { width: 100%; padding: 8px; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border-default); border-radius: var(--radius-row); resize: vertical; font: inherit; }
+.nx-review [role="alert"] { color: var(--danger); }
+.nx-review .mono { color: var(--text-secondary); font-size: 12px; }
+.nx-review pre { margin: 0; white-space: pre-wrap; overflow: auto; max-height: 18vh; user-select: text; }
+.nx-review .nx-note-preview, .nx-note-list { max-height: 40vh; overflow-y: auto; }
+.nx-note { display: grid; gap: 4px; padding: 8px 0; border-top: 1px solid var(--border-subtle); }
+.nx-note summary { cursor: pointer; }
+.nx-note > div:first-child { white-space: pre-wrap; }
+.nx-review-wrap .nx-btn[aria-pressed="true"] { color: var(--accent); background: var(--surface-active); }
+@media (max-width: 640px) {
+  .nx-review-wrap .nx-btn, .nx-review-wrap .nx-dl, .nx-note summary { min-height: 44px; }
+  .nx-review textarea { font-size: 16px; }
+}

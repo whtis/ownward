@@ -239,6 +239,40 @@ describe("V4 hot-reload config & CLI probe", () => {
         }],
       }, files);
       expect(secretBots.valid).toBe(false);
+
+      // 各引擎默认模型与思考深度配置项：schema 可编辑低风险、支持热保存、拦截非法模型/档位组合
+      expect(initial.schema.nodes.providers?.children?.["claude-code"]?.children?.defaultModel).toMatchObject({
+        type: "string", default: "", metadata: { editable: true, restart: "hot", risk: "low" },
+      });
+      expect(initial.schema.nodes.providers?.children?.codex?.children?.defaultEffort).toMatchObject({
+        type: "string", default: "", metadata: { editable: true, restart: "hot", risk: "low" },
+      });
+      const okProvDefaults = applyConfigPatches({
+        patches: [
+          { op: "set", path: "/providers/claude-code/defaultModel", value: "opus" },
+          { op: "set", path: "/providers/claude-code/defaultEffort", value: "xhigh" },
+          { op: "set", path: "/providers/codex/defaultModel", value: "gpt-5.6-sol" },
+          { op: "set", path: "/providers/codex/defaultEffort", value: "xhigh" },
+          { op: "set", path: "/providers/agy/defaultModel", value: "gemini-4-neon" },
+          { op: "set", path: "/providers/agy/defaultEffort", value: "xhigh" },
+        ],
+      }, files);
+      expect(okProvDefaults.ok).toBe(true);
+      expect((okProvDefaults.snapshot.effective.providers as any)["claude-code"]).toMatchObject({ defaultModel: "opus", defaultEffort: "xhigh" });
+      expect((okProvDefaults.snapshot.effective.providers as any).codex).toMatchObject({ defaultModel: "gpt-5.6-sol", defaultEffort: "xhigh" });
+      expect((okProvDefaults.snapshot.effective.providers as any).agy).toMatchObject({ defaultModel: "gemini-4-neon", defaultEffort: "xhigh" });
+
+      const badCodexDefault = validateSettingsPatches({
+        patches: [{ op: "set", path: "/providers/codex/defaultModel", value: "default" }],
+      }, files);
+      expect(badCodexDefault.valid).toBe(false);
+      expect(badCodexDefault.issues.some((i) => i.path === "/providers/codex/defaultModel")).toBe(true);
+
+      const badClaudeEff = validateSettingsPatches({
+        patches: [{ op: "set", path: "/providers/claude-code/defaultEffort", value: "ultra" }],
+      }, files);
+      expect(badClaudeEff.valid).toBe(false);
+      expect(badClaudeEff.issues.some((i) => i.path === "/providers/claude-code/defaultEffort")).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

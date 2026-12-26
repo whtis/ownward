@@ -10,8 +10,8 @@ export type PalGroup = "page" | "setting" | "action" | "item" | "session" | "not
 export type PalTarget = { route: Partial<Route> } | { action: string } | { href: string };
 export type PalItem = { key: string; group: PalGroup; label: string; hint: string; target: PalTarget; hit?: SearchHit; work?: WorkItem; terms?: string; /** 设置项的 JSON Pointer：只在输入以 / 开头时参与匹配 */ ptr?: string };
 
-export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["notes", "资料库"], ["plugins", "插件"], ["settings", "设置"]];
-export const ACTIONS: [string, string][] = [["new", "新建"], ["dispatch", "指定目录派任务"], ["triage", "立即分流"], ["heartbeat", "立即心跳"], ["skin", "更换皮肤"], ["keys", "快捷键表"]];
+export const PAGES: [Route["tab"], string][] = [["work", "会话"], ["today", "今日"], ["roles", "角色"], ["notes", "资料库"], ["plugins", "插件"], ["settings", "设置"]];
+export const ACTIONS: [string, string][] = [["new", "指定角色或目录"], ["dispatch", "指定目录派任务"], ["triage", "立即分流"], ["heartbeat", "立即心跳"], ["skin", "更换皮肤"], ["keys", "快捷键表"]];
 
 type Tr = (k: string, ...a: Array<string | number>) => string;
 const id: Tr = (k, ...a) => k.replace(/\{(\d+)\}/g, (m, i) => (a[Number(i)] !== undefined ? String(a[Number(i)]) : m));
@@ -28,6 +28,8 @@ export function localItems(p: { sections: readonly { id: string; label: string; 
     target: { route: { tab, item: null, ...(tab === "today" ? { todayView: null } : {}), ...(tab === "notes" ? { libraryTab: null, shareId: null } : {}) } },
   });
   out.push({ key: "page:shares", group: "page", label: t("去 · {0}", t("分享管理")), hint: t("资料库"), terms: `${t("分享")} ${t("资料库")} shares library`, target: { route: { tab: "notes", libraryTab: "shares", shareId: null, item: null } } });
+  out.push({ key: "page:chat", group: "action", label: t("新建会话"), hint: "1", target: { route: { tab: "work", item: "assistant" } } });
+  out.push({ key: "page:board", group: "page", label: t("去 · {0}", t("会话看板")), hint: t("今日"), target: { route: { tab: "today", todayView: "board", item: null } } });
   out.push({ key: "page:calendar", group: "page", label: t("去 · {0}", t("日历")), hint: t("今日"), target: { route: { ...TODAY_CALENDAR, item: null } } });
   out.push({ key: "page:portfolio", group: "page", label: t("去 · {0}", t("资产总览")), hint: t("插件"), target: { route: { tab: "plugins", item: "portfolio" } } });
   out.push({ key: "page:insights", group: "page", label: t("去 · {0}", t("运行洞察")), hint: t("插件"), target: { route: { tab: "plugins", item: "insights" } } });
@@ -69,7 +71,7 @@ export type Source = "all" | "assistant" | "task" | "room";
 export function sourceOf(id: string): Source {
   return id.startsWith("as:") ? "assistant" : id.startsWith("room:") ? "room" : "task";
 }
-export const sourceLabels = { all: "全部来源", assistant: "主对话", task: "任务会话", room: "协作室" };
+export const sourceLabels = { all: "全部来源", assistant: "助手会话", task: "任务会话", room: "协作室" };
 export const fieldLabels = { message: "正文", title: "标题", role: "角色", project: "项目", id: "编号", description: "说明" };
 
 export function sessionItems(hits: readonly SearchHit[], t: Tr = id): PalItem[] {

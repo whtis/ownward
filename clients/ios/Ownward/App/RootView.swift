@@ -71,7 +71,7 @@ struct MainShell: View {
     }
 
     private var pendingSessionIds: [String] {
-        approvalCenter.pending.map { !$0.decision.sessionId.isEmpty ? $0.decision.sessionId : $0.taskId }
+        approvalCenter.pending.map(\.decision.pendingKey)
     }
 
     private var pendingRequestedAt: [String: Int64] {
@@ -83,7 +83,8 @@ struct MainShell: View {
             let date = iso.date(from: p.decision.requestedAt) ?? isoPlain.date(from: p.decision.requestedAt)
             guard let date else { continue }
             let ms = Int64(date.timeIntervalSince1970 * 1000)
-            for k in [p.decision.sessionId, p.taskId] where !k.isEmpty {
+            let keys = p.decision.workItemId == .legacy ? [p.decision.sessionId, p.taskId] : [p.decision.pendingKey]
+            for k in keys where !k.isEmpty {
                 if let prev = out[k] { if ms < prev { out[k] = ms } } else { out[k] = ms }
             }
         }
@@ -152,6 +153,7 @@ struct MainShell: View {
                         client: client,
                         openRoute: { open($0) },
                         openSettings: { tab = .more; morePath = [.settings] },
+                        openBoardRoute: { todayPath.append($0) },
                         initialDraftKey: pendingDraftKey,
                         onDraftConsumed: { pendingDraftKey = nil }
                     )
@@ -187,9 +189,9 @@ struct MainShell: View {
             )
         }
         .sheet(isPresented: $showApprovalSheet) {
-            ApprovalSheet(items: visibleApprovals, openTask: { taskId, requestId in
+            ApprovalSheet(items: visibleApprovals, openTask: { route in
                 presentOW { showApprovalSheet = false }
-                open(.decision(taskId: taskId, requestId: requestId))
+                open(route)
             })
             .environment(approvalCenter)
         }
@@ -249,6 +251,7 @@ struct MainShell: View {
         }
         switch top {
         case .task(let id), .taskThread(let id, _), .decision(let id, _): return id
+        case .assistant(.some(let id)), .justSentAssistant(let id): return "as:" + id
         case .item(let id, _): return threadParts(id)?.taskId ?? id
         default: return nil
         }
@@ -265,7 +268,8 @@ struct MainShell: View {
 
     private var visibleApprovals: [PendingDecision] {
         let suppressed = suppressedTaskId
-        return approvalCenter.pending.filter { $0.taskId != suppressed && $0.decision.sessionId != suppressed }
+        guard let suppressed else { return approvalCenter.pending }
+        return approvalCenter.pending.filter { $0.workID != suppressed }
     }
 
     @ViewBuilder
@@ -309,18 +313,16 @@ struct MainShell: View {
         case .larkChat(let id, let name):
             LarkChatView(client: client, chatId: id, name: name)
         case .assistant(let focus):
-            AssistantView(
-                client: client,
-                focusKey: focus ?? "",
-                openItem: { id in if let r = itemRoute(id, view: .chat) { path.wrappedValue.append(r) } },
-                openDispatch: { path.wrappedValue.append(.dispatch) }
-            )
+            assistant(focus ?? "", route: route, path: path)
+        case .justSentAssistant(let id):
+            assistant(id, route: route, path: path, justSent: true)
         case .draft(let target):
             DraftView(client: client, target: target,
                       openAssistant: { tab = .assistant; assistantPath = [] }) { focus in
                 guard path.wrappedValue.last == route else { return }
-                if case .id(let id) = focus, let route = itemRoute(id, view: .chat) {
-                    path.wrappedValue = replacingLast(path.wrappedValue, with: route)
+                if case .id(let id) = focus, let next = itemRoute(id, view: .chat) {
+                    let key = askKeyOf(id)
+                    path.wrappedValue = replacingLast(path.wrappedValue, with: key.isEmpty ? next : .justSentAssistant(key))
                 } else {
                     path.wrappedValue = []
                     tab = .work
@@ -355,6 +357,19 @@ struct MainShell: View {
                 path.wrappedValue = replacingLast(path.wrappedValue, with: .task(id))
             }
         }
+    }
+
+    private func assistant(_ key: String, route: Route, path: Binding<[Route]>, justSent: Bool = false) -> some View {
+        AssistantView(
+            client: client, focusKey: key, justSent: justSent,
+            openItem: { id in if let r = itemRoute(id, view: .chat) { path.wrappedValue.append(r) } },
+            openDispatch: { path.wrappedValue.append(.dispatch) },
+            newChat: { path.wrappedValue.append(.draft(.assistant)) },
+            handoff: { id in
+                guard path.wrappedValue.last == route, let next = itemRoute(id, view: .chat) else { return }
+                path.wrappedValue = replacingLast(path.wrappedValue, with: next)
+            }
+        )
     }
 
     private func replacingLast(_ stack: [Route], with route: Route) -> [Route] {

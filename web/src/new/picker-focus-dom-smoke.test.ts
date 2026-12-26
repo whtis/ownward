@@ -82,6 +82,8 @@ test("窄屏 N 新建暂避会话浮层，手动仍可打开；选指定目录�
   win.happyDOM.setViewport({ width: 820 });
   try {
     const root = await mount(h(App, {}));
+    // 在已聚焦的新建输入框中按 N 是输入字母，离开编辑区才是全局快捷键。
+    (await until(() => root.querySelector<HTMLButtonElement>('[data-act="choose-role"]'))).focus();
     await openWithN();
     await inputValue(document.activeElement, "ops");
     const body = await confirm();

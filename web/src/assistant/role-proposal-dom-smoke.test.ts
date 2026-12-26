@@ -44,7 +44,7 @@ const { win, h, render, act, until } = useDomHarness({
 
 async function mount(p: AssistantRoleProposal, view = false) {
   CUR = state(p);
-  await act(() => { store.assistant.value = CUR; render(h(view ? View : Host, { itemId: "assistant" }), root); });
+  await act(() => { store.assistant.value = CUR; render(h(view ? View : Host, { itemId: "as:u1" }), root); });
   await until(() => root.querySelector(".nx-as-proposal"));
 }
 async function input(name: string, value: string) {
@@ -81,6 +81,7 @@ test("message card replaces fallback, requires explicit scope, posts edits once 
   await act(async () => { finish(); await tick(); });
   expect(store.assistant.value!.messages[1].roleProposal).toEqual(next);
   expect(gets).toContain("/api/assistant"); expect(gets).toContain("/api/work/items");
+  await until(() => root.querySelector(".nx-as-proposal[data-status=dispatched]"));
   expect(root.querySelectorAll(".nx-as-proposal input, .nx-as-proposal textarea, .nx-as-proposal select")).toHaveLength(0);
   expect([...root.querySelectorAll<HTMLAnchorElement>(".nx-as-proposal a")].map((a) => a.getAttribute("href"))).toEqual(["?tab=work&item=role%3Amaterials", "?tab=work&item=task-1"]);
 });

@@ -35,6 +35,7 @@ import ai.ownward.app.ui.UpdateBottomSheet
 import ai.ownward.app.ui.WorkScreen
 import ai.ownward.app.ui.glassBar
 import ai.ownward.app.ui.needsYouBadgeCount
+import ai.ownward.app.ui.pendingKey
 import ai.ownward.app.ui.signoffActionIds
 import ai.ownward.app.ui.theme.OwnwardTheme
 import ai.ownward.app.ui.theme.ownwardColors
@@ -212,7 +213,7 @@ private fun MainShell(
     val badgeOrder = remember(client) { WorkSnapshotOrder(polling = true) }
     var badgeItems by remember(client) { mutableStateOf<List<WorkItem>>(emptyList()) }
     val pendingSessionIds = remember(approvalCenter.pending) {
-        approvalCenter.pending.map { it.sessionId.ifEmpty { it.taskId } }
+        approvalCenter.pending.map { it.pendingKey }
     }
     val totalNeeds = remember(badgeItems, pendingSessionIds) { needsYouBadgeCount(badgeItems, pendingSessionIds) }
 
@@ -292,7 +293,7 @@ private fun MainShell(
 
     val suppressedTaskId = if (currentRoute == TASK_ROUTE) backStack?.arguments?.getString("id") else null
     val visibleApprovals = remember(approvalCenter.pending, suppressedTaskId) {
-        approvalCenter.pending.filter { it.taskId != suppressedTaskId && it.sessionId != suppressedTaskId }
+        approvalCenter.pending.filter { it.workItemId != "" || (it.taskId != suppressedTaskId && it.sessionId != suppressedTaskId) }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(client) {
@@ -332,7 +333,7 @@ private fun MainShell(
                 client.events().collect { (ev, data) ->
                     if (ev != "decision") return@collect
                     val fresh = approvalCenter.onDecisionEvent(data) ?: return@collect
-                    if (fresh.taskId == currentSuppressed || fresh.sessionId == currentSuppressed) return@collect
+                    if (fresh.workItemId == "" && (fresh.taskId == currentSuppressed || fresh.sessionId == currentSuppressed)) return@collect
                     notifyNewDecision(context, ai.ownward.app.ui.pendingSentence(fresh))
                 }
             } catch (e: Exception) {
@@ -407,7 +408,7 @@ private fun MainShell(
                                     buildMap<String, Long> {
                                         for (d in approvalCenter.pending) {
                                             val ms = runCatching { java.time.Instant.parse(d.requestedAt).toEpochMilli() }.getOrNull() ?: continue
-                                            for (k in listOf(d.sessionId, d.taskId)) {
+                                            for (k in if (d.workItemId == "") listOf(d.sessionId, d.taskId) else listOf(d.pendingKey)) {
                                                 if (k.isNotEmpty()) {
                                                     val prev = this[k]
                                                     if (prev == null || ms < prev) this[k] = ms
@@ -433,7 +434,8 @@ private fun MainShell(
                             composable("today") {
                                 TodayScreen(
                                     client = client,
-                                    onOpenTask = { nav.navigate(taskRoute(it)) },
+                                    approvalCenter = approvalCenter,
+                                    onOpenTask = { navigateAppRoute(AppRoute.Item(it, "chat")) },
                                     onOpenSettings = { nav.navigate("settings") },
                                     initialDraftKey = pendingDraftKey,
                                     onDraftConsumed = { pendingDraftKey = null },
@@ -544,6 +546,7 @@ private fun MainShell(
                                         taskId = curTaskId,
                                         onBack = { nav.popBackStack() },
                                         onOpenTask = { nextId -> if (nextId.isNotEmpty() && nextId != curTaskId) nav.navigate(taskRoute(nextId)) },
+                                        onOpenAssistant = { key -> nav.navigate(assistantRoute(key)) },
                                         threadIndex = entry.arguments?.getString("thread")?.toIntOrNull(),
                                         initialView = entry.arguments?.getString("view"),
                                         focusRequestId = entry.arguments?.getString("focus"),
@@ -558,6 +561,14 @@ private fun MainShell(
                                 AssistantScreen(
                                     client = client,
                                     focusKey = entry.arguments?.getString("focus").orEmpty(),
+                                    approvalCenter = approvalCenter,
+                                    initialAction = remember(entry) { entry.savedStateHandle.remove<String>("justSent") },
+                                    onNewChat = { name -> nav.navigate("draft?target=assistant&name=" + navEnc(name)) },
+                                    onHandoff = { id ->
+                                        if (nav.currentBackStackEntry == entry) nav.navigate(taskRoute(id)) {
+                                            popUpTo(ASSISTANT_ROUTE) { inclusive = true }
+                                        }
+                                    },
                                     pendingSessionIds = pendingSessionIds,
                                     onBack = { nav.popBackStack() },
                                     onOpenTask = { nav.navigate(taskRoute(it)) },
@@ -578,9 +589,16 @@ private fun MainShell(
                                     sub = entry.arguments?.getString("sub").orEmpty(),
                                     onBack = { nav.popBackStack() },
                                     onSent = { id ->
-                                        if (id == null) nav.popBackStack()
-                                        else nav.navigate(appRouteNav(AppRoute.Item(id, "chat"))) {
-                                            popUpTo(DRAFT_ROUTE) { inclusive = true }
+                                        if (nav.currentBackStackEntry == entry) {
+                                            if (id == null) nav.popBackStack()
+                                            else {
+                                                val active = entry.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                                                nav.navigate(appRouteNav(AppRoute.Item(id, "chat"))) {
+                                                    popUpTo(DRAFT_ROUTE) { inclusive = true }
+                                                }
+                                                if (active && id.startsWith("as:")) nav.currentBackStackEntry?.savedStateHandle
+                                                    ?.set("justSent", id.removePrefix("as:"))
+                                            }
                                         }
                                     },
                                 )
@@ -623,8 +641,17 @@ private fun MainShell(
                     center = approvalCenter,
                     items = visibleApprovals,
                     onOpenTask = { d ->
-                        showApprovalSheet = false
-                        nav.navigate(taskRoute(d.taskId.ifEmpty { d.sessionId }, focus = d.requestId))
+                        when (val owner = d.workItemId) {
+                            null -> Unit // 归属未知的旧请求保留在当前审批面板
+                            "" -> {
+                                showApprovalSheet = false
+                                nav.navigate(taskRoute(d.taskId.ifEmpty { d.sessionId }, focus = d.requestId))
+                            }
+                            else -> {
+                                showApprovalSheet = false
+                                navigateAppRoute(AppRoute.Item(owner, "chat"))
+                            }
+                        }
                     },
                     onDismiss = { showApprovalSheet = false },
                 )

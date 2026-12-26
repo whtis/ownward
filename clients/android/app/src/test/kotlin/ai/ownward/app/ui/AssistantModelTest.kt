@@ -101,8 +101,8 @@ class AssistantModelTest {
             """{"text":"x","threadId":"card","engine":{"provider":"codex","model":"m1","effort":"high"}}""",
             assistantSendBody("x", threadId = "card", engine = engine).toString(),
         )
-        assertEquals("""{"text":"改日报"}""", assistantSendBody("改日报").toString())
-        assertEquals("""{"text":"改日报","clientMutationId":"m-1"}""", assistantSendBody("改日报", "m-1").toString())
+        assertEquals("""{"text":"改日报","newThread":true}""", assistantSendBody("改日报").toString())
+        assertEquals("""{"text":"改日报","clientMutationId":"m-1","newThread":true}""", assistantSendBody("改日报", "m-1").toString())
         assertEquals("""{"text":"截短版","clientMutationId":"m-2","resendOf":"u1"}""", assistantSendBody("截短版", "m-2", "u1").toString())
         assertEquals("""{"text":"可以开始改","clientMutationId":"m-3","threadId":"m1"}""", assistantSendBody("可以开始改", "m-3", threadId = "m1").toString())
         assertEquals("""{"roleId":"erp","text":"改日报"}""", assistantDispatchRoleBody("erp", "改日报").toString())

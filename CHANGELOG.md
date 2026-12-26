@@ -2,6 +2,15 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.12.0] — 2026-12-26
+
+- **Independent sessions & Today Session Board** — Start each new topic in its own isolated Runner session; single-role dispatches hand off in place to the execution chat while preserving orchestration history, and the Today **Session Board** tracks cross-day runs, pending requests, and new results across Web, iOS, and Android, alongside desktop multi-select consultation drafts.
+- **Parent-session replies, PR tracking, batch review & dual-engine comparison** — Answer clearly attributed subtask requests directly from the parent session with round-level verification, track PR CI and review waiting states, stage cross-file diff review notes to send back in one batch, compare two engines side by side on isolated worktrees, and run queued dispatches with configurable concurrency limits.
+- **Graded memory triage** — Automatically archive verified facts, commitments, and duplicates while keeping preferences, principles, major decisions, and conflicts for human confirmation, with daily briefings and 14-day one-click undo.
+- **Per-engine defaults & Antigravity quota** — Configure each engine's default model and reasoning effort in Settings without ambiguous placeholder picker entries, and display official `agy` CLI per-model-group quota usage and reset times across Web, iOS, and Android.
+- **Antigravity App desktop observation** — Read-only observe and harvest local Antigravity App desktop sessions alongside CLI transcripts without crowding CLI session listings.
+- **Library & sharing polish** — Collapse the Library sidebar and keep independent search keywords per tab (Notes / Shares / Files), harden cross-site private share authentication with trusted outer-frame restoration, and lay out Markdown tables cleanly in long share images.
+
 ## [4.11.0] — 2026-12-22
 
 - **Mobile conversations** — iOS and Android now open each conversation from a unified list, with scoped history search and access to archived chats. Work status refreshes across devices on reconnect.

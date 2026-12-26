@@ -99,7 +99,10 @@ export function ObserveView({ itemId }: { itemId: string }) {
     } catch (e) { toast((e as Error).message, "bad"); }
     finally { setLoadingEarlier(false); }
   }
+  const isAgyApp = (meta?.kind === "agy" || id.startsWith("agy:")) && (meta?.source === "app" || id.startsWith("agy:app:"));
+  const readOnly = Boolean(meta?.readOnly || isAgyApp);
   const adopt = async () => {
+    if (readOnly) return;
     setAdopting(true);
     try {
       if (!meta && ccSessions.value === null) await refreshCcSessions();
@@ -118,17 +121,22 @@ export function ObserveView({ itemId }: { itemId: string }) {
   };
   const harvest = async () => { const r = await postResult<{ msg?: string }>("/api/cc/harvest", { id }); toast(t(r.msg || (r.ok ? "已落盘" : "收割失败")), r.ok ? "info" : "bad"); };
   const kind = meta?.kind === "codex" || id.startsWith("cdx:") ? "codex"
+    : isAgyApp ? "Antigravity App"
     : meta?.kind === "agy" || id.startsWith("agy:") ? "agy"
     : "claude";
+  const headProject = meta?.cwd ? meta.project : isAgyApp ? "" : (meta?.project || "");
+  const avName = meta?.cwd ? meta.project : isAgyApp ? "Antigravity" : (meta?.project || "?");
   const folded = foldToolRuns(acc.msgs);
   return (
     <section class="nx-item nx-observe" aria-labelledby="nx-item-title">
-      <DraftHead name={meta?.title || meta?.project || t("旁观会话")} sub={`${meta?.project || ""}${meta?.project ? " · " : ""}${kind} · ${t(meta?.active ? "正在写入" : "只读旁观")}`}
-        av={<RoleAv name={meta?.project || "?"} color={roleColor(undefined, meta?.project)} size={36} />} />
-      <div class="nx-status" data-tone={meta?.active ? "run" : "done"}>
-        <span class="nx-status-text">{t("Ownward 之外开的会话：这里只看不写。要在这里接着聊，先接管到引擎（接管后变成一个 Ownward 任务）。")}</span>
+      <DraftHead name={meta?.title || meta?.project || t("旁观会话")} sub={`${headProject}${headProject ? " · " : ""}${kind} · ${t(meta?.active ? "正在写入" : "只读旁观")}`}
+        av={<RoleAv name={avName} color={roleColor(undefined, meta?.project)} size={36} />} />
+      <div class="nx-status" data-tone={meta?.active ? "run" : "done"} data-readonly={readOnly ? "true" : undefined}>
+        <span class="nx-status-text">{readOnly
+          ? t(meta?.readOnlyReason || "Antigravity App 会话目前仅支持只读旁观与收割，暂不支持接管续聊")
+          : t("Ownward 之外开的会话：这里只看不写。要在这里接着聊，先接管到引擎（接管后变成一个 Ownward 任务）。")}</span>
         <span class="nx-status-acts">
-          <button type="button" class="nx-btn sm" disabled={adopting} onClick={() => void adopt()}>{adopting ? t("正在接管…") : meta?.roleName ? t("由 {0} 接管", meta.roleName) : t("接管到引擎")}</button>
+          {!readOnly && <button type="button" class="nx-btn sm" disabled={adopting} onClick={() => void adopt()}>{adopting ? t("正在接管…") : meta?.roleName ? t("由 {0} 接管", meta.roleName) : t("接管到引擎")}</button>}
           <button type="button" class="nx-btn sm ghost" onClick={() => void harvest()}>{t("收割成日志")}</button>
           <button
             type="button"

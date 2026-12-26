@@ -132,6 +132,14 @@ export class UsageStore {
   private one<R>(sql: string, ...params: any[]): R | null { const s = this.db.prepare<R, any[]>(sql); try { return s.get(...params); } finally { s.finalize(); } }
 
   // ---- 读：窗口内按 (天, 会话) 聚合；按模型；覆盖率 ----
+  // 只比较首轮。不能把选中后追问、返工的用量记到两次试跑里。
+  byCommands(ids: string[]) {
+    if (!ids.length) return [];
+    return this.all<{ commandId: string; tokens: number; costUsd: number | null }>(
+      `select commandId, sum(inputTokens + outputTokens) as tokens,
+       case when count(costUsd) = count(*) then sum(costUsd) end as costUsd
+       from turns where commandId in (${ids.map(() => "?").join(",")}) group by commandId`, ...ids);
+  }
   bySessionDay(from: string, to: string): SessionDayRow[] {
     return this.all<SessionDayRow>(`select day, sessionId, count(*) as turns, sum(inputTokens) as inputTokens, sum(cacheReadTokens) as cacheReadTokens,
       sum(cacheCreateTokens) as cacheCreateTokens, sum(outputTokens) as outputTokens, sum(costUsd) as costUsd, max(at) as lastAt

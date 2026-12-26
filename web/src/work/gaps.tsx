@@ -6,8 +6,9 @@ import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { nextRoleTab } from "../role-workspace/store.ts";
 import { daemonState } from "../state.ts";
-import { safeUrl } from "../conversation/md.ts";
-import { DirPicker } from "../new/DirPicker.tsx";
+import { safeUrl } from "../safe-url.ts";
+import { toastImportError } from "../lazy.tsx";
+import type { DirPicker as DirPickerComp } from "../new/DirPicker.tsx";
 import type { ApprovalMode, DevMessages, WorkItem } from "../types.ts";
 import { MODES, modeAvailability } from "./decision-model.ts";
 import { addDir, isPinned, loadListAux, openFlight, setAccess, setApprovalMode, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome, type PinnedKind } from "./task-actions.ts";
@@ -49,8 +50,18 @@ export const PinMark = () => <span class="nx-pin" title={t("已置顶")} aria-la
 
 /** 抽屉任务页的补充：追加可写目录、PR 订阅（退订）、terminal 收尾 / 接管、飞行记录 */
 export function TaskExtras({ dev, sessionId }: { dev: DevMessages & { threads?: DevThreadsView }; sessionId: string }) {
-  const [picking, setPicking] = useState(false), [res, setRes] = useState<Outcome | null>(null), [unsub, setUnsub] = useState("");
+  const [picking, setPicking] = useState(false), [Picker, setPicker] = useState<typeof DirPickerComp | null>(null), [res, setRes] = useState<Outcome | null>(null), [unsub, setUnsub] = useState("");
   useEffect(() => { setRes(null); setUnsub(""); setPicking(false); }, [sessionId]);
+  useEffect(() => {
+    if (!picking || Picker) return;
+    let alive = true;
+    void import("../new/DirPicker.tsx").then((m) => {
+      if (alive) setPicker(() => m.DirPicker);
+    }, (e) => {
+      if (alive) { setPicking(false); toastImportError("没载进来：{0}", e); }
+    });
+    return () => { alive = false; };
+  }, [picking, Picker]);
   const entries = taskEntries(sessionId), th = dev.threads;
   return (
     <div class="nx-gaps">
@@ -58,7 +69,7 @@ export function TaskExtras({ dev, sessionId }: { dev: DevMessages & { threads?: 
         {(dev.extraDirs || []).map((d) => <span key={d} class="nx-tag mono" title={t("追加的可写目录")}>+ {d}</span>)}
         <button type="button" class="nx-btn sm ghost" data-act="add-dir" title={t("给会话追加可写目录（codex 下一轮生效，claude 立即生效）")} onClick={() => setPicking(true)}>{t("追加目录…")}</button>
       </div>
-      {picking && <DirPicker start={dev.cwd || null} onClose={() => setPicking(false)} onPick={async (dir) => { setPicking(false); setRes(await addDir(sessionId, dir)); }} />}
+      {picking && Picker && <Picker start={dev.cwd || null} onClose={() => setPicking(false)} onPick={async (dir) => { setPicking(false); setRes(await addDir(sessionId, dir)); }} />}
       {res && <div class={res.ok ? "nx-dim" : "nx-decision-err"} role="status">{res.msg}</div>}
       {th && (th.keys.length > 0 || th.inbox > 0) && <>
         <div class="nx-pane-sec">{t("跟着的 PR")}</div>

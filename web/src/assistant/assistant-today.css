@@ -20,3 +20,19 @@
   .nx-as-proposal .nx-btn, .nx-as-proposal-actions .nx-link, .nx-as-proposal-fields :is(input, select) { min-width: 44px; min-height: 44px; }
   .nx-as-proposal-actions .nx-link { display: inline-flex; align-items: center; }
 }
+
+/* 新会话与单话题共用 Composer。长草稿和首次引导超出高度时整列滚动。 */
+.nx-as-start { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.nx-as-start-body { flex: none; width: 100%; max-width: 800px; margin: auto; padding: 24px 0 clamp(24px, 10vh, 104px); }
+.nx-as-start-body > :is(.nx-welcome-card, .nx-stale) { margin: 0 var(--nx-conversation-gutter) 12px; }
+.nx-as-greeting { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-bottom: 20px; }
+.nx-as-greeting img { border-radius: 14px; }
+.nx-as-greeting h2 { margin: 0; font-size: 24px; font-weight: 600; line-height: 1.35; color: var(--text-primary); }
+.nx-as-recipient { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
+.nx-as-new .nx-input { min-height: 72px; }
+.nx-as-new .nx-item-head { flex-wrap: wrap; padding-block: 8px; }
+.nx-as-focus .nx-rr-head { flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .nx-as-greeting h2 { font-size: 20px; }
+  .nx-as-start-body { padding-bottom: 24px; }
+}

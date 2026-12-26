@@ -188,7 +188,8 @@ test("每日记忆提取：自己开发记录的决策自动记入 decisions.md�
     }));
   `);
   try {
-    expect(out.res).toMatchObject({ status: "extracted", date: "2026-12-10", recorded: 1, routed: 1, roleRouted: 0 });
+    expect(out.res).toMatchObject({ status: "extracted", date: "2026-12-10", recorded: 2, routed: 1, roleRouted: 0 });
+    expect(out.res.triage).toMatchObject({ archived: 1, committed: 1, needsConfirm: 1 });
     expect(out.auto).toHaveLength(1);
     expect(out.auto[0].text).toBe("每日记忆提取挂进分钟巡检并落盘去重标记");
     expect(out.projCands).toEqual(["下周把旧的看板导出脚本整体删掉"]);
@@ -198,12 +199,18 @@ test("每日记忆提取：自己开发记录的决策自动记入 decisions.md�
     expect(decisionsMd).toContain("每日记忆提取挂进分钟巡检并落盘去重标记");
     expect(decisionsMd).not.toContain("看板导出脚本");
 
+    // 明确承诺已自动入承诺（保留原文证据与可撤销标记），不再积压在 _candidates
+    const commitmentsMd = readFileSync(join(vault, "work", "memory", "commitments.md"), "utf8");
+    expect(commitmentsMd).toContain("- [ ] 周五前把新配置说明同步给王五");
+    expect(commitmentsMd).toContain("<!-- auto:");
+    expect(commitmentsMd).toContain("答应王五周五前同步新配置说明");
     const globalCandFile = join(vault, "work", "memory", "_candidates", "2026-12-10.md");
-    expect(existsSync(globalCandFile)).toBe(true);
-    expect(readFileSync(globalCandFile, "utf8")).toContain("周五前把新配置说明同步给王五");
+    expect(existsSync(globalCandFile)).toBe(false);
     expect(out.notices).toHaveLength(1);
-    expect(out.notices[0].text).toContain("今日记忆候选已生成");
-    expect(out.notices[0].text).toContain("另有 1 条自己的决策已自动记入");
+    expect(out.notices[0].text).toContain("记忆处理简报");
+    expect(out.notices[0].text).toContain("自动归档 1 条");
+    expect(out.notices[0].text).toContain("入承诺 1 条");
+    expect(out.notices[0].text).toContain("仅 1 条需要确认");
   } finally {
     await cleanup();
   }

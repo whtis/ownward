@@ -62,7 +62,7 @@ test("无异常且子任务已回报时：折叠态仍统计已回报数并直�
   await act(() => render(null, root)); root.remove();
 });
 
-test("AssistantThreadBar：在子任务详情展示「← 主对话」事卡回跳入口及同轮兄弟任务切换芯片", async () => {
+test("AssistantThreadBar：在子任务详情展示「← 协调会话」事卡回跳入口及同轮兄弟任务切换芯片", async () => {
   const origin: AssistantThreadOrigin = {
     id: "as:mxkjlpvh-kze7h",
     threadId: "mxkjlpvh-kze7h",
@@ -79,7 +79,7 @@ test("AssistantThreadBar：在子任务详情展示「← 主对话」事卡回�
 
   const parentBtn = root.querySelector<HTMLButtonElement>('[data-act="open-assistant-thread"]')!;
   expect(parentBtn).not.toBeNull();
-  expect(parentBtn.textContent).toContain("主对话");
+  expect(parentBtn.textContent).toContain("协调会话");
   expect(parentBtn.textContent).toContain("Git 清理提醒");
 
   const sibBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-act="open-assistant-sibling"]')];

@@ -175,7 +175,7 @@ export function findDuplicateShareGroups(items: readonly ShareAdminItem[], t: Tr
     const older = sorted.slice(1);
     const src = latest.source ?? {};
     const roleLabel = src.roleName || src.roleId || "";
-    const idLabel = bucket.kind === "task" ? t("任务 {0}", bucket.sourceId) : t("主对话 {0}", bucket.sourceId.slice(0, 10));
+    const idLabel = bucket.kind === "task" ? t("任务 {0}", bucket.sourceId) : t("助手会话 {0}", bucket.sourceId.slice(0, 10));
     const label = roleLabel ? `${roleLabel} · ${idLabel}` : idLabel;
     const olderBytes = older.reduce((sum, x) => sum + shareStorageBytes(x), 0);
     const totalBytes = sorted.reduce((sum, x) => sum + shareStorageBytes(x), 0);
@@ -248,7 +248,7 @@ export function shareSourceLabel(source: ShareSource | null | undefined, t: Tr =
   if (!source) return "";
   if (source.roleName) return source.roleName;
   if (source.roleId) return source.roleId;
-  if (source.threadId) return t("主对话");
+  if (source.threadId) return t("助手会话");
   if (source.taskId) return t("原任务");
   return "";
 }

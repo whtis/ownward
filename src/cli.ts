@@ -1164,6 +1164,78 @@ try {
       process.exit(1);
     }
 
+    case "memory": {
+      const sub = rawRest[0];
+      const subRest = rawRest.slice(1);
+      if (sub === "briefing") {
+        const parsed = parseCliArgs(subRest, { boolFlags: ["--json"], valueFlags: ["--days"] });
+        const { buildMemoryBriefing, formatTriageBriefingLine } = await import("./memory-triage.ts");
+        const { listMemoryReview } = await import("./today/memory-review.ts");
+        const days = parsed.values["--days"] ? Number(parsed.values["--days"]) || undefined : undefined;
+        const review = listMemoryReview();
+        const pendingByScope: Record<string, number> = {};
+        for (const it of review.items) {
+          const sk = it.scope || "default";
+          pendingByScope[sk] = (pendingByScope[sk] || 0) + 1;
+        }
+        const { briefing, records } = buildMemoryBriefing({ days, pendingByScope });
+        if (parsed.flags.has("--json")) { printJson({ ok: true, briefing, pending: review.items.length, records }); break; }
+        console.log(`记忆处理简报（今日 ${briefing.todayDate}）：${formatTriageBriefingLine(briefing.today, review.items.length)}`);
+        console.log(`近 ${briefing.windowDays} 天累计：${formatTriageBriefingLine(briefing.recent, review.items.length)}${briefing.recent.undone ? `（已撤销 ${briefing.recent.undone} 条）` : ""}`);
+        for (const r of records.slice(0, 15)) {
+          console.log(`  [${r.date}] (${r.scope || "default"}) ${r.action}${r.undoneAt ? " [已撤销]" : ""} · ${r.text.slice(0, 72)} (${r.id})`);
+        }
+        break;
+      }
+      if (sub === "triage") {
+        const parsed = parseCliArgs(subRest, { boolFlags: ["--dry-run", "--json"], valueFlags: ["--scope"] });
+        const { triagePendingCandidates, formatTriageBriefingLine } = await import("./memory-triage.ts");
+        const dryRun = parsed.flags.has("--dry-run");
+        const rawScope = String(parsed.values["--scope"] || "").trim();
+        const scopes = rawScope && rawScope !== "all" ? [rawScope as import("./paths.ts").Scope] : undefined;
+        const res = triagePendingCandidates({ scopes, dryRun });
+        if (!dryRun) {
+          try { await (await import("./memory.ts")).sweepCandidateReminders(); } catch { /* ignore */ }
+        }
+        if (parsed.flags.has("--json")) { printJson(res); break; }
+        console.log(`${dryRun ? "[演练] " : ""}存量记忆分级处理完成（扫描 ${res.scanned} 条）：${formatTriageBriefingLine(res.summary, res.keptForConfirm.length)}`);
+        for (const [sk, st] of Object.entries(res.byScope)) {
+          console.log(`  - ${sk}: 扫描 ${st.scanned} 条 → 归档 ${st.summary.archived} / 承诺 ${st.summary.committed} / 合并 ${st.summary.merged} / 忽略 ${st.summary.discarded} / 待确认 ${st.summary.needsConfirm}`);
+        }
+        break;
+      }
+      if (sub === "undo") {
+        const parsed = parseCliArgs(subRest, { boolFlags: ["--restore", "--json"], valueFlags: ["--scope"] });
+        const entryId = parsed.positionals[0];
+        if (!entryId) { console.error(formatHelp("memory")); process.exit(1); }
+        const { WORK_SCOPE } = await import("./paths.ts");
+        const { undoMemoryTriageEntry } = await import("./memory-triage.ts");
+        const scope = (parsed.values["--scope"] || WORK_SCOPE) as import("./paths.ts").Scope;
+        const restoreToPending = parsed.flags.has("--restore");
+        const res = undoMemoryTriageEntry(scope, entryId, { restoreToPending });
+        if (res.ok) {
+          try { await (await import("./memory.ts")).sweepCandidateReminders(); } catch { /* ignore */ }
+        }
+        if (parsed.flags.has("--json")) { printJson(res); process.exit(res.ok ? 0 : 1); }
+        console.log(res.ok ? `✅ ${res.msg}` : `❌ ${(res as { msg: string }).msg}`);
+        process.exit(res.ok ? 0 : 1);
+      }
+      if (sub === "sync-curators") {
+        const parsed = parseCliArgs(subRest, { boolFlags: ["--dry-run", "--json"] });
+        const { syncCuratorShiftPrompts } = await import("./memory-curator-sync.ts");
+        const dryRun = parsed.flags.has("--dry-run");
+        const res = syncCuratorShiftPrompts({ dryRun });
+        if (parsed.flags.has("--json")) { printJson(res); break; }
+        console.log(`${dryRun ? "[演练] " : ""}整理员 Shift 提示词同步（${res.file}）：`);
+        for (const r of res.results) {
+          console.log(`  - ${r.id}: ${r.found ? (r.changed ? (dryRun ? "待更新" : "已更新") : "无变更") : "未找到"}（${r.reason}）`);
+        }
+        break;
+      }
+      console.error(formatHelp("memory"));
+      process.exit(1);
+    }
+
     case "stage": {
       const proc = Bun.spawn(["bash", join(import.meta.dir, "..", "scripts", "stage.sh"), ...rawRest], {
         stdio: ["inherit", "inherit", "inherit"],

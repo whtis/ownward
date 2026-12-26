@@ -69,7 +69,7 @@ export function canonicalTaskExtraDirs(input: string[] | undefined, primary: str
 export function scopedTasks(
   roots: string[],
   capabilities: readonly string[] = [],
-  internal: Pick<WorkOptions, "isolateNonGit" | "confirmedScope" | "ordinary" | "shiftJobId" | "shiftRunId"> = {},
+  internal: Pick<WorkOptions, "comparison" | "isolateNonGit" | "confirmedScope" | "ordinary" | "dispatchQueueId" | "shiftJobId" | "shiftRunId"> = {},
 ): ScopedTasks {
   const allowed = [...new Set(roots.flatMap((r) => {
     try {

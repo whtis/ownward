@@ -12,6 +12,7 @@ import { daemonState } from "../state.ts";
 import { applyPinnedViews, viewIconPath, type PinnedViewItem } from "../state/pinned-views.ts";
 import { CHAT_MIN_W, effectivePaneWidth, fitsRightColumn, PLUGIN_INSP_FIT_W, pluginsNavCollapsed, setPluginsNavCollapsed, SHELL_PAD_W, SHELL_SLIM_W } from "../state/panes.ts";
 import { SplitHandle } from "../layout/SplitHandle.tsx";
+import { SidebarToggle } from "../layout/SidebarToggle.tsx";
 import { toast } from "../state/toast.ts";
 import { isPhone } from "../viewport.ts";
 import { ageText } from "../time.ts";
@@ -430,18 +431,16 @@ export function PluginsPage() {
   const inspDocked = !phone && winW > 760 && fitsRightColumn(stageAvailW, PLUGIN_INSP_FIT_W, CHAT_MIN_W);
   const inspOverlay = Boolean(inspectorTarget) && !inspDocked;
   const inspW = effectivePaneWidth("pluginInspector", stageAvailW, inspOverlay);
-  const expandNavBtn = navHidden ? (
-    <button
-      type="button"
-      class="nx-icon-btn nx-plg-nav-toggle"
-      data-act="expand-plugins-nav"
-      title={t("展开插件目录")}
-      aria-label={t("展开插件目录")}
-      onClick={() => setPluginsNavCollapsed(false)}
-    >
-      <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
-    </button>
-  ) : null;
+  const navToggle = (
+    <SidebarToggle
+      expanded={!navHidden}
+      controls="nx-plg-nav"
+      action={navHidden ? "expand-plugins-nav" : "collapse-plugins-nav"}
+      label={navHidden ? t("展开插件目录") : t("收起插件目录")}
+      onClick={() => setPluginsNavCollapsed(!navHidden)}
+    />
+  );
+  const expandNavBtn = navHidden ? navToggle : null;
 
   return (
     <main
@@ -455,22 +454,13 @@ export function PluginsPage() {
       aria-labelledby="nx-plg-title"
     >
       {/* 左侧目录导航（与设置页 .nx-set-nav 同构，支持拖拽调宽与手动收起，窄屏自动折叠为顶部横条） */}
-      <nav class="nx-plg-nav" role="tablist" aria-label={t("插件分区")}>
+      <nav id="nx-plg-nav" class="nx-plg-nav" role="tablist" aria-label={t("插件分区")}>
         <div class="nx-plg-nav-brand">
           <div class="nx-plg-nav-brand-l">
             <span class="nx-plg-nav-title">{t("插件")}</span>
             <span class="nx-plg-nav-total mono">{activeCount}/{totalInstalled}</span>
           </div>
-          <button
-            type="button"
-            class="nx-icon-btn nx-plg-nav-toggle"
-            data-act="collapse-plugins-nav"
-            title={t("收起插件目录")}
-            aria-label={t("收起插件目录")}
-            onClick={() => setPluginsNavCollapsed(true)}
-          >
-            <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
-          </button>
+          {!navHidden && navToggle}
         </div>
 
         <div class="nx-plg-nav-group">

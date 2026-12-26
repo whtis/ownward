@@ -337,7 +337,9 @@ struct SessionDrawerSheet: View {
                         let total = t.total ?? ((t.input ?? 0) + (t.output ?? 0))
                         InfoRow(label: "Token", value: String(format: "%.1fk", Double(total) / 1000))
                     }
-                    if let quotaText {
+                    if currentProvider == "agy" {
+                        AgyQuotaRow(client: client)
+                    } else if let quotaText {
                         InfoRow(label: tr("订阅额度", "Quota"), value: quotaText)
                     }
                     InfoRow(label: tr("最近活动", "Last activity"), value: TimeFormat.ago(epochMs: s.lastActivityAt))
@@ -460,6 +462,49 @@ struct SessionDrawerSheet: View {
             .padding(.vertical, 2)
         }
     }
+}
+
+// 只在查看任务时请求，慢 CLI 不占用会话消息轮询。
+private struct AgyQuotaRow: View {
+    let client: OwnwardClient
+    @Environment(\.scenePhase) private var phase
+    @State private var text: String?
+
+    var body: some View {
+        InfoRow(label: tr("AGY 额度", "AGY quota"), value: text ?? tr("加载中…", "Loading…"))
+            .task(id: phase) {
+                guard phase == .active else { text = nil; return }
+                while !Task.isCancelled {
+                    let next = try? await client.agyUsage()
+                    guard !Task.isCancelled else { return }
+                    text = next == nil ? tr("额度刷新失败", "Quota refresh failed") : agyUsageLabel(next?.usage(for: "agy"))
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            }
+    }
+}
+
+func agyUsageLabel(_ usage: ProviderUsage?, now: Date = Date()) -> String {
+    switch usage?.status {
+    case "sign_in": return tr("请检查 agy 登录", "Check agy sign-in")
+    case "rate_limited": return tr("查询限频，稍后重试", "Rate limited. Try later")
+    case "failed": return tr("额度刷新失败", "Quota refresh failed")
+    case "unsupported": return tr("请检查 agy 版本和登录方式", "Check agy version and sign-in method")
+    case "ok": break
+    default: return tr("暂无额度数据", "No quota data")
+    }
+    let lines = (usage?.windows ?? []).compactMap { w -> String? in
+        guard let group = w.group, ["Gemini", "Claude/GPT"].contains(group),
+              let percent = w.percent, (0...100).contains(percent), [18000, 604800].contains(w.seconds) else { return nil }
+        if let reset = w.resetsAt, (parseISODate(reset) ?? .distantPast) <= now { return nil }
+        let eta = usageEta(w.resetsAt, now: now)
+        let pct = percent > 0 && percent < 1 ? "<1" : percent > 99 && percent < 100 ? ">99" : String(Int(percent.rounded()))
+        let window = w.seconds == 604800 ? tr("周", "Week") : "5h"
+        return "\(group) · \(window) \(pct)%" + (eta.isEmpty ? "" : tr("，\(eta) 后重置", ", resets in \(eta)"))
+    }
+    guard !lines.isEmpty else { return tr("暂无额度数据", "No quota data") }
+    let updated = usage?.fetchedAt.flatMap(parseISODate).map { " · " + TimeFormat.ago($0, now: now) } ?? ""
+    return tr("已用", "Used") + updated + "\n" + lines.joined(separator: "\n")
 }
 
 private struct ThinkingProcessRow: View {

@@ -52,14 +52,19 @@ export async function routeAssistant(req: Request, url: URL): Promise<Response |
     const { assistantEngine } = await import("../assistant.ts");
     let engine;
     try { engine = assistantEngine(got.engine); } catch (e) { return json({ ok: false, msg: (e as Error).message }, 400); }
-    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; uploadScope?: unknown; answers?: unknown; threadId?: unknown };
+    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; uploadScope?: unknown; answers?: unknown; threadId?: unknown; newThread?: unknown };
+    if (body.newThread !== undefined && typeof body.newThread !== "boolean") return json({ ok: false, msg: "新建会话参数无效" }, 400);
     const { assistantImagesOf, assistantNew, assistantSend, assistantUploadsOf, isNewConversationCommand, textForSend } = await import("../assistant.ts");
     const uploadScope = typeof body.uploadScope === "string" && body.uploadScope.trim() ? body.uploadScope.trim() : undefined;
-    if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length) && !uploadScope) { const r = await assistantNew(); return json(r, r.ok ? 200 : 409); }
+    if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length) && !uploadScope) {
+      if (body.newThread || body.threadId) return json({ ok: false, msg: "请从会话列表新建会话" }, 400);
+      const r = await assistantNew();
+      return json(r, r.ok ? 200 : 409);
+    }
     const text = textForSend(typeof body.text === "string" ? body.text : "", typeof body.resendOf === "string" ? body.resendOf : undefined);
     const resendOf = typeof body.resendOf === "string" ? body.resendOf : undefined;
     const threadId = typeof body.threadId === "string" ? body.threadId : undefined;
-    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine, uploadScope, assistantUploadsOf(resendOf));
+    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine, uploadScope, assistantUploadsOf(resendOf), body.newThread === true);
     if (r.ok && threadId) (await import("../work-items.ts")).clearManualUnread([`as:${threadId}`]);
     return json(r, r.ok ? 200 : 400);
   }

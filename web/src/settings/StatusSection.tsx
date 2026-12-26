@@ -10,6 +10,7 @@ import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import { ageText, formatTime } from "../time.ts";
 import { navigate } from "../router.ts";
+import { AgyQuota } from "../work/AgyQuota.tsx";
 import { showText } from "../work/TextDialog.tsx";
 import type { UsageResponse } from "../types.ts";
 import { askConfirm } from "./Confirm.tsx";
@@ -247,7 +248,7 @@ export function StatusSection() {
           <Panel title="节奏"><Rhythm /></Panel>
         </div>
         <div class="nx-set-cols">
-          <Panel title="订阅额度"><Usage /></Panel>
+          <Panel title="订阅额度"><Usage /><KV k="AGY"><AgyQuota /></KV></Panel>
           <Panel title="快捷动作"><QuickActions /></Panel>
         </div>
         <Panel title="运行状态" desc="ownward 自己管理的后台组件"><Schedules />{daemonState.value?.platform !== "win32" && <AllSchedules />}</Panel>

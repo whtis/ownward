@@ -32,11 +32,34 @@ export interface DetectedClisInput {
   recommendedProvider?: string;
 }
 
+export type ProviderDefaultsMap = Partial<Record<RoleProviderId, { model?: string; effort?: string }>>;
+
+export function providerDefaultsFromConfig(config: Record<string, any> = cfg): ProviderDefaultsMap {
+  const out: ProviderDefaultsMap = {};
+  const raw = config?.providers;
+  if (!raw || typeof raw !== "object") return out;
+  for (const [id, key] of [
+    ["claude", "claude-code"],
+    ["codex", "codex"],
+    ["agy", "agy"],
+    ["codebuddy", "codebuddy"],
+    ["pi", "pi"],
+  ] as const) {
+    const sec = raw[key];
+    const model = opt(sec?.defaultModel);
+    const effort = opt(sec?.defaultEffort);
+    if (model || effort) out[id] = { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+  }
+  return out;
+}
+
 export interface ResolveEngineInput {
   explicit?: EngineLayerInput & { codex?: boolean };
   activeEngine?: EngineLayerInput | null;
   role?: RoleEngineFields | null;
   dispatchDefaults?: EngineLayerInput | null;
+  /** Ownward 设置项配置的各引擎默认模型与思考深度（providers.<key>.defaultModel / defaultEffort） */
+  providerDefaults?: ProviderDefaultsMap | null;
   legacyFallback?: Partial<RoleEngineSpec>;
   /** 传入时若候选引擎本机未安装（且非显式指定），自动降级到可用 CLI */
   detectedClis?: DetectedClisInput | null;
@@ -216,19 +239,40 @@ export function resolveEngineSpec(input: ResolveEngineInput = {}): ResolvedEngin
   const explicitModel = opt(input.explicit?.model);
   const explicitEffort = opt(input.explicit?.effort);
 
-  // 完整的局部选择用空串表示「引擎默认」；旧调用只给部分字段时继续逐层继承。
-  const completeTuple = !!explicitProviderRaw && typeof input.explicit?.model === "string" && typeof input.explicit?.effort === "string";
-  const inheritedModel = activeModel ?? roleModel ?? defaultsModel ?? legacyModel;
-  const fallbackModel = providerId === "codex" && input.fillDefaultCodexModel ? defaultCodexModel(input.codexFallbackModel) : undefined;
-  const pickedModel = (completeTuple ? explicitModel : explicitModel ?? inheritedModel) ?? fallbackModel;
+  // 各引擎默认模型与思考深度先做软清洗：退市型号自动剥离，绝不阻塞合法显式调用。
+  const rawProvDef = input.providerDefaults?.[providerId];
+  const safeProvDef = rawProvDef
+    ? sanitizeOptions(providerId, opt(rawProvDef.model), opt(rawProvDef.effort), false)
+    : {};
+  const provDefModel = safeProvDef.model;
+  const provDefEffort = safeProvDef.effort;
 
-  // 部分覆盖（例如只传 model）仍继承兼容的档位。
+  // 完整的局部选择用空串表示「引擎默认」（落到该引擎配置的默认模型/深度）；旧调用只给部分字段时继续逐层继承。
+  const completeTuple = !!explicitProviderRaw && typeof input.explicit?.model === "string" && typeof input.explicit?.effort === "string";
+  const inheritedModel = activeModel ?? roleModel ?? defaultsModel ?? provDefModel ?? legacyModel;
+  const fallbackModel = providerId === "codex" && input.fillDefaultCodexModel ? defaultCodexModel(input.codexFallbackModel) : undefined;
+  const pickedModel = (completeTuple ? (explicitModel ?? provDefModel) : explicitModel ?? inheritedModel) ?? fallbackModel;
+
+  // 部分覆盖（例如只传 model）仍继承兼容的档位；引擎默认深度仅在匹配其默认模型（或未限定模型）且与目标模型兼容时应用。
   const compatible = (model: string | undefined) => !explicitModel || explicitModel === model;
+  const provDefEffortFor = (targetModel: string | undefined) => {
+    if (!provDefEffort) return undefined;
+    if (provDefModel && targetModel && provDefModel !== targetModel) return undefined;
+    try {
+      assertProviderOptions(providerId, targetModel, provDefEffort);
+      return provDefEffort;
+    } catch {
+      return undefined;
+    }
+  };
   const inheritedEffort = (compatible(activeModel) ? activeEffort : undefined)
     ?? (compatible(roleModel) ? roleEffort : undefined)
     ?? (compatible(defaultsModel) ? defaultsEffort : undefined)
+    ?? provDefEffortFor(pickedModel)
     ?? (compatible(legacyModel) ? legacyEffort : undefined);
-  const pickedEffort = completeTuple ? explicitEffort : explicitEffort ?? inheritedEffort;
+  const pickedEffort = completeTuple
+    ? (explicitEffort ?? provDefEffortFor(pickedModel))
+    : explicitEffort ?? inheritedEffort;
 
   // 显式调用若传错参数直接报错；来自磁盘 role.json / 旧配置的失效型号做优雅降级
   const strict = explicitModel !== undefined || explicitEffort !== undefined;
@@ -261,6 +305,7 @@ export function currentEffectiveEngine(config: Record<string, any> = cfg): {
   const resolved = resolveEngineSpec({
     activeEngine,
     dispatchDefaults: config?.dispatch?.defaults,
+    providerDefaults: providerDefaultsFromConfig(config),
     detectedClis,
     fillDefaultCodexModel: true,
     codexFallbackModel: config?.llm?.codexModel,

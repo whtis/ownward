@@ -24,7 +24,7 @@ function ExternalSessionsTab() {
     <div ref={splitRef} class="nx-src-split" style={`--nx-src-list-w:${srcW}px`}>
       <aside class="nx-src-list" aria-label={t("外部会话")}>
         <div class="nx-src-tools">
-          <span class="nx-dim">{t("本机 Claude / Codex / AGY 终端会话")}</span>
+          <span class="nx-dim">{t("本机 Claude / Codex / AGY 外部会话")}</span>
           <span class="nx-spacer" />
           <button type="button" class="nx-btn sm ghost" onClick={() => void refreshCcSessions(true)}>{t("刷新")}</button>
         </div>
@@ -44,7 +44,7 @@ function ExternalSessionsTab() {
       <div class="nx-src-obs-detail">
         {selected
           ? <ObserveView key={selected} itemId={selected} />
-          : <div class="nx-src-obs-empty">{t("选择左侧外部终端会话只读追踪，或接管到 Ownward 继续推进")}</div>}
+          : <div class="nx-src-obs-empty">{t("选择左侧外部会话只读追踪，或接管到 Ownward 继续推进")}</div>}
       </div>
     </div>
   );

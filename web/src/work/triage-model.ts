@@ -15,14 +15,33 @@ export function needsYouTier(it: Pick<WorkItemX, "pending" | "kind" | "failed" |
   return 0;
 }
 
-/** 从 pendingDecisions 汇总每个 sessionId / taskId 最早一条待处理请求的发起时间戳（毫秒） */
+/** 编排 Runner 和协作室席位的请求不一定在工作项快照中。仅提升已在侧栏的归属行，
+ *  不创建隐藏会话入口，不把读状态写回原卡，也不更改审批的作答身份。 */
+export function sidebarPendingProjection(decisions: readonly DecisionView[]) {
+  const byItem = new Map<string, Set<string>>();
+  for (const d of decisions) {
+    if (d.state !== "pending" || !d.workItemId) continue;
+    let ids = byItem.get(d.workItemId);
+    if (!ids) byItem.set(d.workItemId, ids = new Set());
+    ids.add(d.id);
+  }
+  return (it: WorkItemX): WorkItemX => {
+    const ids = byItem.get(it.id);
+    if (!ids) return it;
+    // 快照可能已经计入协作室的拍板，按原审批 id 去重。
+    const count = it.decisionIds ? new Set([...it.decisionIds, ...ids]).size : ids.size;
+    return { ...it, pending: Math.max(it.pending, count), column: "needs-you", seen: false, fresh: false };
+  };
+}
+
+/** 归属已知时只按工作项排序；老服务回退 sessionId / taskId，来源不可证的共享请求不参与。 */
 export function pendingRequestedAtMap(decisions: readonly DecisionView[] | null | undefined): Map<string, number> {
   const out = new Map<string, number>();
   for (const d of decisions || []) {
     if (d.state !== "pending") continue;
     const ms = Date.parse(d.requestedAt);
     if (!Number.isFinite(ms)) continue;
-    for (const k of [d.sessionId, d.taskId]) {
+    for (const k of d.workItemId === undefined ? [d.sessionId, d.taskId] : [d.workItemId]) {
       if (!k) continue;
       const prev = out.get(k);
       if (prev === undefined || ms < prev) out.set(k, ms);
@@ -42,7 +61,7 @@ export function compareNeedsYou(
   if (ta === 0) {
     const waitOf = (it: WorkItemX) => {
       const sid = it.links?.sessionId || it.id;
-      return pendingRequestedAt?.get(sid) ?? pendingRequestedAt?.get(it.id) ?? (it.lastAt || 0);
+      return pendingRequestedAt?.get(it.id) ?? pendingRequestedAt?.get(sid) ?? (it.lastAt || 0);
     };
     const wa = waitOf(a), wb = waitOf(b);
     if (wa !== wb) return wa - wb;

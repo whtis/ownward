@@ -71,7 +71,7 @@ struct ApprovalBar: View {
 struct ApprovalSheet: View {
     @Environment(ApprovalCenter.self) private var center
     let items: [PendingDecision]
-    let openTask: (_ taskId: String, _ requestId: String) -> Void
+    let openTask: (Route) -> Void
     @State private var toast: String?
 
     var body: some View {
@@ -83,14 +83,16 @@ struct ApprovalSheet: View {
                     }
                     ForEach(items) { item in
                         VStack(alignment: .leading, spacing: 2) {
-                            Button { openTask(item.taskId, item.decision.requestId) } label: {
-                                Label(item.title.isEmpty ? item.taskId : item.title, systemImage: "arrow.up.right.square")
-                                    .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
-                            }.padding(.horizontal, 16).padding(.top, 8)
+                            if let route = item.destination {
+                                Button { openTask(route) } label: {
+                                    Label(item.title.isEmpty ? item.workID ?? item.taskId : item.title, systemImage: "arrow.up.right.square")
+                                        .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                                }.padding(.horizontal, 16).padding(.top, 8)
+                            }
                             DecisionCardView(perm: item.perm, phase: center.phases[item.id] ?? .idle) { choice, answer, remember in
                                 Task { toast = await center.decide(item, choice: choice, answer: answer, remember: remember, hideWhileInflight: false) }
                             }
-                            .id(item.id)
+                            .id(item.perm)
                         }
                     }
                     if items.isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }
@@ -100,5 +102,20 @@ struct ApprovalSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+/// 和全局审批条共用提交状态。请求或选项更换时重建表单，不复用上一个答案。
+struct InlineRequests: View {
+    @Environment(ApprovalCenter.self) private var center
+    let items: [PendingDecision]
+
+    var body: some View {
+        ForEach(items) { item in
+            DecisionCardView(perm: item.perm, phase: center.phases[item.id] ?? .idle) { choice, answer, remember in
+                Task { await center.decide(item, choice: choice, answer: answer, remember: remember, hideWhileInflight: false) }
+            }
+            .id(item.perm)
+        }
     }
 }

@@ -23,7 +23,7 @@ export type DrawerTab = (typeof DRAWERS)[number];
 export type DrawerState = DrawerTab | "off" | null;
 export type Route = { tab: Tab; item: string | null; /** @deprecated 永远是 null；只在 navigate 的入参里认 view=process → drawer=process */ view: View | null; drawer: DrawerState; turn: number | null; path: string | null; vet: string | null;
   /** 设置页要定位的那一项（JSON Pointer）；可省 = null，免得每个手写的 Route 字面量都要补 */
-  field?: string | null; todayView?: "calendar" | null; date?: string | null; calendarView?: "week" | "month" | "list" | null;
+  field?: string | null; todayView?: "calendar" | "board" | null; date?: string | null; calendarView?: "week" | "month" | "list" | null;
   /** 今日页自动弹出的报告草稿标识（`<jobId>:<YYYY-MM-DD>`） */
   draft?: string | null;
   /** 资料库子页签（shares / files 时显式写入；缺省为 notes） */
@@ -32,6 +32,7 @@ export type Route = { tab: Tab; item: string | null; /** @deprecated 永远是 n
   shareId?: string | null };
 
 export const TODAY_CALENDAR = { tab: "today", todayView: "calendar" } as const;
+export const TODAY_BOARD = { tab: "today", todayView: "board" } as const;
 
 export const DEFAULT_TAB: Tab = "work";
 /** 面板默认开的视口宽度（DESIGN.md §7：≥ 1440 且选中一件事时默认开，否则默认关） */
@@ -82,6 +83,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
           ? "notes"
           : DEFAULT_TAB;
   const calendar = tabV === "today" && (tab === "calendar" || q.get("todayView") === "calendar");
+  const board = tabV === "today" && !calendar && q.get("todayView") === "board";
   if (tabV === "work" && item === "assistant-today") return parseRoute("?tab=today");
   if (tabV === "work" && item === "work-library") {
     const next = new URLSearchParams();
@@ -102,7 +104,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
   const fieldRaw = (q.get("field") || "").trim();
   const field = tabV === "settings" && /^(\/[^\s"'`<>\\]{1,80}){1,8}$/.test(fieldRaw) ? fieldRaw : null;
   const draftRaw = (q.get("draft") || "").trim();
-  const draft = tabV === "today" && !calendar && /^[A-Za-z0-9_-]{1,64}:\d{4}-\d{2}-\d{2}$/.test(draftRaw) ? draftRaw : null;
+  const draft = tabV === "today" && !calendar && !board && /^[A-Za-z0-9_-]{1,64}:\d{4}-\d{2}-\d{2}$/.test(draftRaw) ? draftRaw : null;
   // drawer / turn 只对某一件事有意义：没有 item 时丢掉，免得地址里挂着一个无主的面板
   const d = tabV === "work" && item ? drawerOf(q.get("drawer"), q.get("view")) : null;
   return {
@@ -116,6 +118,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
     vet,
     field,
     ...(draft ? { draft } : {}),
+    ...(board ? TODAY_BOARD : {}),
     ...(isFiles ? { libraryTab: "files" as const } : {}),
     ...(isShares ? { libraryTab: "shares" as const, shareId } : {}),
     ...(calendar ? { todayView: "calendar" as const, date: /^\d{4}-\d{2}-\d{2}$/.test(q.get("date") || "") && !Number.isNaN(Date.parse(q.get("date")!)) && new Date(q.get("date")!).toISOString().slice(0, 10) === q.get("date") ? q.get("date") : null,
@@ -228,6 +231,7 @@ const PANE_PLACE: Record<string, string> = { assistant: "主助手", cc: "旁观
 export function placeOf(r: Route): string {
   if (r.tab === "work") return PANE_PLACE[paneKind(r.item) || ""] || "收件箱";
   if (r.todayView === "calendar") return "日历";
+  if (r.todayView === "board") return "会话看板";
   if (r.tab === "plugins" && r.item === "sources") return "来源";
   if (r.tab === "plugins" && r.item === "portfolio") return "资产";
   if (r.tab === "plugins" && r.item === "insights") return "洞察";

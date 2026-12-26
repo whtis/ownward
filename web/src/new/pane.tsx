@@ -1,6 +1,6 @@
 // 中间栏里「不是一件事」的几种页：地址 item 的前缀决定画哪个（route-kinds.ts；W1a 的 Item 只认任务 / 线程 / PR 卡）。
-//   new:assistant | new:role:<id>  草稿态（Draft）                   new:chat | chat:<id>  随便问（QuickChat）
-//   new:dir                        指定目录派任务（DispatchForm）    assistant | as:<key>   主助手对话（AssistantView）
+//   new:role:<id>                   草稿态（Draft）                   new:chat | chat:<id>  随便问（QuickChat）
+//   new:dir                        指定目录派任务（DispatchForm）    assistant | new:assistant | new:consult:<id> | as:<key>   主助手对话（AssistantView）
 //   cc:<id>                        旁观外部会话（ObserveView）
 //   pr:<repo>#<num>                PR 页（pr/PrPane，W4）            roles | role:<id>      角色列表 / 角色页（roles/RolesPane，W4）
 // 全部是 import()（草稿态随 ＋ 选择器一起预取）：打包时拆成 chunk-*.js（src/release/web-build.ts --splitting），

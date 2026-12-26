@@ -218,3 +218,65 @@ test("个人目标跨周必须先提示归档旧周，确认后附带原目标�
   await click(btnByText(root, "确认写入"));
   expect(posts()[0]?.body).toMatchObject({ items: [{ id: "next", target: "goals", rollover: "week-hash" }] });
 });
+
+test("每日处理简报、处理记录查看与一键撤销（含 0 待确认静默简报卡）", async () => {
+  const { MemoryReview, MemoryBriefingCard } = await import("./MemoryReview.tsx");
+  const briefing = {
+    windowDays: 14,
+    todayDate: "2026-12-23",
+    today: { total: 3, archived: 1, committed: 1, merged: 0, discarded: 1, needsConfirm: 1, undone: 0 },
+    recent: { total: 3, archived: 1, committed: 1, merged: 0, discarded: 1, needsConfirm: 1, undone: 0 },
+  };
+  const records = [
+    {
+      id: "20261223-abc123", scope: "work", date: "2026-12-23", at: "2026-12-23T01:00:00Z",
+      action: "auto_archived", reason: "有原文证据的客观事实，自动归档", kind: "global", owner: "工作",
+      type: "fact", text: "客观事实条目", evidence: "原文证据 A", targetPath: "work/memory/facts.md", undoable: true,
+    },
+    {
+      id: "20261223-def456", scope: "private", date: "2026-12-23", at: "2026-12-23T01:05:00Z",
+      action: "auto_discarded", reason: "临时沟通或低价值候选，自动丢弃", kind: "global", owner: "个人",
+      type: "low_value", text: "临时寒暄条目", evidence: "原文证据 B", undoable: true,
+    },
+  ];
+  calls.length = 0;
+  routes["GET " + api] = () => ({
+    ok: true,
+    items: [{ ...candidate("p1", "work", "global", "preferences"), type: "preference", triageCategory: "长期偏好", triageReason: "长期偏好，留待人工确认" }],
+    warnings: [],
+    briefing,
+    records,
+  });
+  routes["POST /api/today/memory-triage/undo"] = () => {
+    records[0].undoneAt = "2026-12-23T02:00:00Z";
+    records[0].undoable = false;
+    return { ok: true, msg: "已从 work/memory/facts.md 撤回自动写入", restored: false };
+  };
+  routes["GET /api/actions"] = [];
+
+  const root = await mount(h(MemoryReview, { actions: [work] }));
+  await until(() => btnByText(root, "查看处理记录（2）"));
+  expect(root.textContent).toContain("今日已自动处理：自动归档 1 条 · 入承诺 1 条 · 忽略 1 条");
+  await click(btnByText(root, "查看处理记录（2）"));
+  expect(root.textContent).toContain("客观事实条目");
+  expect(root.textContent).toContain("临时寒暄条目");
+  await click(btnByText(root, "撤销"));
+  expect(posts()).toHaveLength(0);
+  await click(btnByText(root, "确认撤销"));
+  expect(posts()[0]?.path).toBe("/api/today/memory-triage/undo");
+  expect(posts()[0]?.body).toEqual({ scope: "work", id: "20261223-abc123", restoreToPending: false });
+  expect(root.textContent).toContain("已撤销");
+  unmount(root);
+
+  // 0 待确认时 MemoryBriefingCard 安静展示简报并支持恢复被忽略的候选
+  calls.length = 0;
+  routes["GET /api/today/memory-triage"] = () => ({ ok: true, briefing, records });
+  const quietRoot = await mount(h(MemoryBriefingCard, {}));
+  await until(() => btnByText(quietRoot, "查看处理记录（2）"));
+  expect(quietRoot.textContent).toContain("记忆自动处理简报");
+  expect(quietRoot.textContent).toContain("暂无需要确认的条目");
+  await click(btnByText(quietRoot, "查看处理记录（2）"));
+  await click(btnByText(quietRoot, "恢复待确认"));
+  await click(btnByText(quietRoot, "确认恢复"));
+  expect(posts()[0]?.body).toEqual({ scope: "private", id: "20261223-def456", restoreToPending: true });
+});

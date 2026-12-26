@@ -563,7 +563,7 @@ export function ShiftList({
   if (shifts.length === 0) {
     return (
       <p class="nx-state">
-        {t("尚无 Shift 定时任务；也可以直接在主对话里对助手说「每天早上 9 点帮我…」创建。")}{" "}
+        {t("尚无 Shift 定时任务；也可以新建会话对助手说「每天早上 9 点帮我…」创建。")}{" "}
         <button type="button" class="nx-link" onClick={onCreate}>{t("新建 Shift")}</button>
       </p>
     );

@@ -3,8 +3,9 @@
 import { computed, signal } from "@preact/signals";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
-import { capOf, caps, knownDefaultEffort, providerEfforts, refreshCatalog } from "../new/catalog.ts";
+import { capOf, caps, knownDefaultEffort, preferredDefaultModel, providerEfforts, refreshCatalog } from "../new/catalog.ts";
 import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withRemove, withValue, type Draft, type Field } from "./control-model.ts";
+import { PROVIDER_DEFAULT_META } from "./model-options.ts";
 import { rawGet, rawPost } from "./net.ts";
 import type { SettingsOperation, SettingsSchema, SettingsSnapshot, SettingsValidation } from "./types.ts";
 
@@ -67,8 +68,7 @@ function cascadeProviderTuple(
   providerValue: unknown,
 ): Draft {
   const p = String(providerValue || "");
-  const cap = capOf(caps.value, p || "claude");
-  const model = p ? (cap.cliDefault?.model || cap.defaultModel || "") : "";
+  const model = p ? preferredDefaultModel(caps.value, p) : "";
   let next = withValue(d, `${prefix}/model`, model, snap.value);
   next = withValue(next, `${prefix}/effort`, p ? knownDefaultEffort(caps.value, p, model) : "", snap.value);
   return next;
@@ -110,6 +110,18 @@ export function setField(pointer: string, value: unknown) {
     if (curRoleMatch && nextEngine !== prevLlmEngine && !capOf(caps.value, nextEngine).models.includes(curRoleMatch)) {
       d = withValue(d, "/llm/roleMatchModel", "", snap.value);
     }
+  } else {
+    const provDef = PROVIDER_DEFAULT_META[pointer];
+    if (provDef?.kind === "model") {
+      const nextModel = String(value || "");
+      const curEffort = String(shown(provDef.effortPointer, d) || "");
+      const cap = capOf(caps.value, provDef.provider);
+      const effModel = nextModel || cap.cliDefault?.model || cap.models[0] || "";
+      const allowed = providerEfforts(caps.value, provDef.provider, effModel);
+      if (curEffort && !allowed.includes(curEffort)) {
+        d = withValue(d, provDef.effortPointer, knownDefaultEffort(caps.value, provDef.provider, nextModel), snap.value);
+      }
+    }
   }
   draft.value = d; scheduleValidate();
 }
@@ -129,6 +141,14 @@ export function resetField(pointer: string) {
     clearDependent("/dispatch/defaults/effort");
   } else if (pointer === "/assistant/provider") {
     clearDependent("/assistant/model");
+  } else {
+    const provDef = PROVIDER_DEFAULT_META[pointer];
+    if (provDef?.kind === "model") {
+      const curEffort = String(shown(provDef.effortPointer, d) || "");
+      const cap = capOf(caps.value, provDef.provider);
+      const allowed = providerEfforts(caps.value, provDef.provider, cap.cliDefault?.model || cap.models[0] || "");
+      if (curEffort && !allowed.includes(curEffort)) clearDependent(provDef.effortPointer);
+    }
   }
   draft.value = d; scheduleValidate();
 }

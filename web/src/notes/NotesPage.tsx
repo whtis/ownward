@@ -1,11 +1,12 @@
 // 笔记 tab（左轨「笔记」）：左边目录（收藏 / 最近打开 / 最近更新 / 全部 + 名字过滤与全文搜索），
 // 右边一篇笔记（居中白底纸页阅读 / 编辑，自动保存，冲突横幅，大纲，反向链接）。状态与动作在 store.ts，纯函数在 model.ts。
 // 深链：?tab=notes&path=<vault 相对路径>（route.ts 的 path）。窄屏（<760px）目录与编辑器只显示一个。
-import type { JSX, RefObject } from "preact";
+import type { JSX } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { modKey } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { SplitHandle } from "../layout/SplitHandle.tsx";
+import { LibrarySearch } from "../library/LibrarySearch.tsx";
 import { effectivePaneWidth } from "../state/panes.ts";
 import { ListSkeleton } from "../skeleton.tsx";
 import { route } from "../router.ts";
@@ -16,14 +17,13 @@ import { toast } from "../state/toast.ts";
 import { buildTree, nameMatches, ntListEnter, ntListIndent, ntMark, ntOutline, ntRelOf, ntRender, ntToggleTask, whereOf, type TextEdit, type TreeNode, type VaultFile } from "./model.ts";
 import {
   backlinks, conflict, copyReadonlyDraft, createNote, dirty, discardReadonlyDraft, files, keepDraft, lastSaved, listError, listLoaded, loadList, loadPrefs, mobileView, mode, noteFile, openFromRoute, openNote,
-  opening, pendingReveal, positions, prefs, query, quickNote, readonlyDraft, readonlyMeta, readonlyReasonText, saveError, saveNote, saving, search, sel, setMode, setQuery, setText, settle, text, togglePin,
+  opening, pendingReveal, positions, prefs, query, quickNote, readonlyDraft, readonlyMeta, readonlyReasonText, saveError, saveNote, saving, scheduleSearch, search, sel, setMode, setQuery, setText, settle, text, togglePin,
 } from "./store.ts";
 
 /* ---------- 统一 1.5px 线性 SVG 图标（DESIGN §4，零 Unicode 符号代图标） ---------- */
 const Ic = ({ d, size = 15, fill, cls = "nt-ic" }: { d: JSX.Element; size?: number; fill?: boolean; cls?: string }) => (
   <svg class={cls} data-fill={fill ? "true" : undefined} viewBox="0 0 20 20" width={size} height={size} aria-hidden="true">{d}</svg>
 );
-const IC_SEARCH = <><circle cx="8.8" cy="8.8" r="5.2" /><path d="m13 13 3.8 3.8" /></>;
 const IC_REFRESH = <><path d="M15.6 10a5.6 5.6 0 1 1-1.5-3.8" /><path d="M15.6 4.4v3h-3" /></>;
 const IC_STAR = <path d="M10 3.4l2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 14.2l-4.2 2.2.8-4.7-3.4-3.3 4.7-.7z" />;
 const IC_OUTLINE = <path d="M4 5.5h12M4 10h9M4 14.5h11" />;
@@ -129,6 +129,7 @@ function Snip({ path, html, reveal }: { path: string; html: string; reveal?: str
 
 function SearchResults() {
   const q = query.value, terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  useEffect(() => scheduleSearch(q), [q]);
   const named = nameMatches(files.value, q);
   const seen = new Set(named.map((f) => f.path));
   const s = search.value;
@@ -557,6 +558,8 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
     booted.current = true;
     const target = r.path || r.item;
     if (target) openFromRoute(target);
+    // 窄屏切回分类时先留在搜索列表，不能让自动恢复的最近一篇盖住正在输入的搜索框。
+    else if (embedded && window.innerWidth <= 760) mobileView.value = "list";
     else if (!sel.value && !opening.value && prefs.value.recent[0]) void openNote(prefs.value.recent[0].path, { quiet: true, replace: true });
   }, [root, listLoaded.value, r.libraryTab]);
   useEffect(() => {
@@ -587,9 +590,23 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
     };
   }, []);
 
+  const openFirstMatch = () => {
+    const term = query.value;
+    if (!term) return;
+    const result = search.value;
+    const first = nameMatches(files.value, term)[0] || (result?.q === term && result.ok ? result.hits[0] : undefined);
+    if (first) void openNote(first.path, { reveal: term.split(/\s+/)[0] || "" });
+  };
+
   const body = (
     <>
-      <aside class="nt-side">
+      <aside id={embedded ? "lib-sidebar" : undefined} class="nt-side">
+        <LibrarySearch
+          label={t("搜索笔记")}
+          value={q}
+          onChange={(value) => { setQ(value); setQuery(value); }}
+          onEnter={openFirstMatch}
+        />
         <div class="nt-side-head">
           {embedded ? <span class="nt-side-sub">{t("笔记目录")}</span> : <h1>{t("笔记")}</h1>}
           <div class="nt-side-acts">
@@ -601,29 +618,9 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
           </div>
         </div>
         {form && <SideForm key={form} kind={form} onDone={() => setForm("")} />}
-        {!embedded && (
-          <label class="nt-search-box">
-            <Ic d={IC_SEARCH} size={14} cls="nt-search-ic" />
-            <input class="nx-search nt-q" type="search" value={q} placeholder={t("搜索笔记名或正文")} aria-label={t("搜索笔记")} spellcheck={false} autocomplete="off" enterkeyhint="search"
-              onInput={(e) => { const v = (e.target as HTMLInputElement).value; setQ(v); if (!(e as InputEvent).isComposing) setQuery(v); }}
-              onCompositionEnd={(e) => setQuery((e.target as HTMLInputElement).value)}
-              onKeyDown={(e) => {
-                if (e.isComposing) return;
-                if (e.key === "Escape" && q) { e.preventDefault(); setQ(""); setQuery(""); }
-                else if (e.key === "Enter") {
-                  e.preventDefault();
-                  const first = nameMatches(files.value, query.value)[0] || search.value?.hits[0];
-                  if (first) void openNote(first.path, { reveal: query.value.split(/\s+/)[0] || "" });
-                }
-              }} />
-            {q && (
-              <button type="button" class="nt-search-clear" aria-label={t("清空搜索")} onClick={() => { setQ(""); setQuery(""); }}>×</button>
-            )}
-          </label>
-        )}
         <div class="nt-tree"><Side /></div>
       </aside>
-      <SplitHandle
+      {!embedded && <SplitHandle
         pane="notes"
         side="left"
         label={t("调整笔记目录宽度")}
@@ -631,7 +628,7 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
         cssVar="--nx-notes-side-w"
         targetRef={wrapRef}
         className="nx-split-hide-760"
-      />
+      />}
       <section class="nt-main">
         {sel.value ? <Editor key={sel.value} />
           : <div class="nx-state" data-state={opening.value ? "loading" : undefined}>{opening.value ? t("正在打开…") : t("选一篇笔记，或点「新建」")}</div>}
@@ -641,7 +638,7 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
 
   if (embedded) {
     return (
-      <div ref={wrapRef as RefObject<HTMLDivElement>} class="nx-notes lib-notes-pane" style={`--nx-notes-side-w:${notesW}px`} data-mobile-view={sel.value ? mobileView.value : "list"}>
+      <div class="nx-notes lib-split lib-notes-pane" data-mobile-view={sel.value ? mobileView.value : "list"}>
         {body}
       </div>
     );

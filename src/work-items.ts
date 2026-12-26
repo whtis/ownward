@@ -15,11 +15,12 @@ import { threadParents } from "./assistant-thread-parents.ts";
 import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
 import { dirname, join } from "path";
 import { writeFileAtomic } from "./fs-durable.ts";
-import { DATA, log } from "./util.ts";
+import { DATA, fmt, log } from "./util.ts";
 import { clipSmart, firstClauseOf } from "./headline-clip.ts";
 import { isRoomsLabEnabled, labsSignature } from "./labs.ts";
 import { stripUploadTrailer } from "./session-uploads.ts";
 import { splitEnvelopes } from "./role-context.ts";
+import type { PrTracking } from "./pr-watch.ts";
 
 export const WORK_DAYS = 3;
 const DAY = 86_400_000;
@@ -40,6 +41,7 @@ export type WorkAct = "open" | "prLink" | "assistant" | "choose" | "seen";
  *  列表只画代表条（标 ×count，展开看各次），columns 三个计数也只数代表条。thread / ask / pr 不归并 */
 export interface WorkFamily { key: string; count: number; ids: string[]; latest: boolean }
 export interface WorkItem {
+  prTracking?: PrTracking[];
   collaboration?: { rootTaskId: string; total: number; running: number; needsAttention: number; reported: number; ownColumn?: WorkColumn; ownFailed?: boolean; ownSeen?: boolean };
   /** 任务：taskId；线程：`${taskId}#${n}`（n 从 1 起，人在这个会话里的第 n 问）；主助手没派出去的问：`as:${key}`；PR：`pr:${repo}#${num}` */
   id: string;
@@ -115,6 +117,7 @@ export interface ConvoMsg { ord: number; role: string; text: string; ts: string 
 export interface WorkConvo { asks: ConvoMsg[]; msgs: ConvoMsg[]; asksBefore?: number }
 /** 投影的输入：/api/dev/recent 的一行 + 任务原话（WorkTask.task / modelInput / roleId）+ 读过的消息 */
 export interface WorkSourceRow {
+  prTracking?: PrTracking[];
   id: string; project: string; title: string; roleName?: string; roleId?: string; kind?: string;
   status: string; exitCode?: number | null; uncertain?: boolean;
   runnerState: { pending: { toolName?: string; brief?: string }[]; turn: string };
@@ -128,6 +131,7 @@ export interface WorkSourceRow {
 /** 只用到主助手状态里的这些字段（assistantState() 的子集） */
 export interface WorkAssistantMsg {
   id: string; role: string; text: string; ts: string; replyTo?: string; threadId?: string; resolves?: string; divider?: true; error?: boolean; reportFor?: string;
+  isolated?: true;
   dispatch?: { taskId: string; mode?: "new" | "follow" };
   ask?: unknown;
   /** ask_user 卡：answer 是 /api/assistant 投影时补的（用户在卡上提交过） */
@@ -447,11 +451,13 @@ export function assistantGroups(st: WorkAssistantState): WorkAssistantGroup[] {
   }
   return [...groups.values()].sort((a, b) => (a.lastTs < b.lastTs ? -1 : a.lastTs > b.lastTs ? 1 : 0));
 }
-/** ask_user 卡还在等用户：没在卡上提交、卡之后同一件事（或未归属新话）也没再说过话。web/src/assistant/model.ts askWaiting 同口径 */
+/** 独立会话只认本话题的后续回复；旧共享会话还认未归属新话。与 web/src/assistant/model.ts 同口径。 */
 export function askWaiting(m: WorkAssistantMsg, msgs: readonly WorkAssistantMsg[]): boolean {
   if (!m.askUser || m.askUser.answer) return false;
   const owner = m.threadId || m.replyTo || "";
-  return !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || "") && (!u.threadId || !owner || u.threadId === owner));
+  const isolated = owner && msgs.some(u => u.id === owner && u.isolated);
+  return !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || "")
+    && (u.threadId === owner || (!isolated && !u.isolated && (!u.threadId || !owner))));
 }
 /** 提取一张主助手事卡派出的全部独立任务 ID（去重保序，不含 Shift 自身定时运行 taskId） */
 export function assistantGroupDispatchedTaskIds(g: Pick<WorkAssistantGroup, "items">): string[] {
@@ -461,6 +467,18 @@ export function assistantGroupDispatchedTaskIds(g: Pick<WorkAssistantGroup, "ite
     if (m.roleProposal?.taskId) ids.add(m.roleProposal.taskId);
   }
   return [...ids];
+}
+
+/** 已有子行的派发回报归子任务。父行自己的确认、错误、尚无子行的回报仍需独立显示。 */
+function withoutChildReports(group: WorkAssistantGroup, children: readonly WorkItem[]): WorkAssistantGroup {
+  if (!children.length) return group;
+  const visible = new Set(children.map(child => child.id));
+  const own = (m: WorkAssistantMsg) => !m.report || !visible.has(m.report.taskId);
+  return {
+    ...group,
+    items: group.items.filter(own),
+    turns: group.turns.map(turn => ({ ...turn, items: turn.items.filter(own) })),
+  };
 }
 
 export interface AssistantThreadSibling {
@@ -646,10 +664,10 @@ export function threadMode(row: WorkSourceRow, since: number): "threads" | "mult
   if (row.kind === "role-main") {
     const legacy = (Date.parse(row.startedAt) || 0) < since;
     // 角色主会话：V3 之前不上看板（用户定），V3 之后按问切；没读到消息就不知道问了什么，不上。
-    // 但「待批准 / 失败」不管新旧都得上「等你」（评审第 11 条）：藏起来就没人知道它卡着——
+    // 但确实在跑、等人或出错的不能被历史窗口藏起来。
     // work-items.json 重建时 since 取现在，所有会话一下子都成了「V3 之前」，以前会再隐身一次
     const k = taskState(row)?.key;
-    if (legacy || !row.convo || !askCount(row.convo)) return k === "pending" || k === "failed" ? "single" : "skip";
+    if (legacy || !row.convo || !askCount(row.convo)) return k && k !== "done" ? "single" : "skip";
     return "threads";
   }
   if (!row.convo || askCount(row.convo) < 2) return "single";
@@ -660,22 +678,27 @@ export function threadMode(row: WorkSourceRow, since: number): "threads" | "mult
 const PR_ACT: Record<string, string> = { "ci-fail": "我的 PR：CI 没过", conflict: "我的 PR：有冲突", changes: "我的 PR：被要求修改", ready: "我的 PR：可以合了" };
 type Draft = Omit<WorkItem, "seen" | "fresh" | "column" | "reason" | "acts"> & { column?: WorkColumn; reason?: string; acts?: WorkAct[] };
 
+// 只延长仍需跟进的执行卡。检查不会更新会话活动时间、未读和请求数，也不替共享会话猜是第几问。
+const needsPrFollowup = (r: WorkSourceRow) => r.kind !== "role-main" &&
+  !!r.prTracking?.some(p => p.state === "ci" || p.state === "review" || p.state === "failed" || p.state === "changes" || p.state === "checking");
+
 /**
  * 看板上的全部卡片（纯函数）。recent = /api/dev/recent 的行（补上任务原话、读过的消息）；st = /api/assistant；
  * prs = /api/gh/prs；store = data/work-items.json（since + seen）；now = 毫秒。
  * 判列规则原样来自 旧 web/board.js boardItems（2026-11-03 用户定），改了要先改 src/work-items.test.ts 的表。
  */
-export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState | null | undefined, prs: WorkPr[] | null | undefined, store: WorkSeenStore, now: number): WorkItem[] {
+export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState | null | undefined, prs: WorkPr[] | null | undefined, store: WorkSeenStore, now: number, signoffs: readonly PendingSignoff[] = []): WorkItem[] {
   const windowStart = now - WORK_DAYS * DAY, fromAs = assistantIndex(st), asTasks = assistantTaskIds(st), out: WorkItem[] = [];
+  const waiting = new Set(signoffs.map(s => s.taskId));
   const manualUnreadOf = (id: string) => store.unread?.[id] != null;
   const watermarkOf = (id: string) => Math.max(store.seen[id] ?? 0, store.unread?.[id] ?? 0);
   const seenAt = (id: string, lastAt: number) => !manualUnreadOf(id) && store.seen[id] != null && store.seen[id] >= lastAt;
-  const finish = (it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] }, archivedSeen = false) => {
+  const finish = (it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] }, retain = false) => {
     const manual = manualUnreadOf(it.id);
     // 「等你」里人点过「知道了」的失败、以及有结论的：只留最近 3 天；但用户手动「标为未读」的历史事项必须留住
-    if (it.column === "done" && it.lastAt < windowStart && !manual) return;
-    if (it.column === "needs-you" && it.acts.includes("seen") && it.lastAt < windowStart) return;
-    const s = !manual && (seenAt(it.id, it.lastAt) || archivedSeen);
+    if (!retain && it.column === "done" && it.lastAt < windowStart && !manual) return;
+    if (!retain && it.column === "needs-you" && it.acts.includes("seen") && it.lastAt < windowStart) return;
+    const s = seenAt(it.id, it.lastAt);
     const showUnread = it.column === "done" && !s && !it.failed && it.aged !== "pr";
     const { unreadCount: rawUnreadCount, ...rest } = it;
     out.push({
@@ -697,11 +720,22 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
     else if (state?.key === "running") Object.assign(it, { column: "running" });
     else if ((state?.key === "failed" || state?.key === "uncertain") && !seenIt) Object.assign(it, { ...failedCard(it.lastAt), reason: state.label, acts: ["open", "seen"] });
     else Object.assign(it, { column: "done", reason: "", acts: ["seen"] });
-    finish(it);
+    if (s.kind !== "role-main" && s.prTracking?.length) {
+      it.prTracking = s.prTracking;
+      // 老版原生端仍读 reason。外部状态绝不覆盖待答、失败或执行中的说明。
+      const waits = s.prTracking.filter(x => x.state === "ci" || x.state === "review");
+      const p = waits.find(x => x.staleAt && x.staleAt > now) ?? waits[0];
+      if (it.column === "done" && !it.failed && p && !it.nodes.some(n => n.state === "failed")) {
+        const label = p.staleAt && p.staleAt <= now ? "请刷新核对" : p.state === "ci" ? "等 CI" : "等评审";
+        const when = p.checkedAt ? fmt(new Date(p.checkedAt), "datetime").slice(5, 16) + " 已检查" : "";
+        it.reason = [label, `${p.repo}#${p.number}`, when].filter(Boolean).join(" · ");
+      }
+    }
+    finish(it, waiting.has(s.id) || needsPrFollowup(s));
   };
   for (const s of recent || []) {
     const mode = threadMode(s, store.since || 0);
-    if (mode === "skip") continue;
+    if (mode === "skip" && !waiting.has(s.id)) continue;
     const a = fromAs.get(s.id) || {};
     const who = { ...(s.roleId ? { roleId: s.roleId } : {}), roleName: s.roleName || "", project: s.project || "" };
     const title = workItemTitle(s, a.ask);
@@ -709,7 +743,7 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
     const base: Draft = { id: s.id, kind: "task", title, headline: workHeadline("task", title, s.title), who, pending: 0, nodes: [], conclusion: workSummary(a.report, s.last),
       lastAt: s.lastAt || 0, ...(s.startedAt ? { startedAt: s.startedAt } : {}), links: { sessionId: s.id },
       ...(s.automated ? { automated: true as const } : {}), ...(fromAssistant ? { fromAssistant: true as const } : {}) };
-    if (mode === "single") { live(s, base); continue; }
+    if (mode === "single" || mode === "skip") { live(s, base); continue; }
     const threads = splitThreads(s.convo!);
     if (mode === "multi") {
       // 派出去的任务被追问过：还是一件事一张卡，标题 / headline 留派发原话，结论取最后一问的答复（还没答就照旧）
@@ -743,10 +777,10 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       const hasDispatch = dispatchedIds.length > 0;
       const dispatchedSet = isMultiDispatch ? new Set(dispatchedIds) : null;
       const childCards = dispatchedSet ? out.filter((x) => x.kind === "task" && dispatchedSet.has(x.id)) : [];
-      let state = isMultiDispatch
-        ? assistantGroupState(g, st, [], { ignoreOpenDispatches: true })
-        : assistantGroupState(g, st, recent || []);
-      if (hasDispatch && !isMultiDispatch) {
+      // 子任务的在途/审批归子行。单派发同轮另有独立提问或选角时，仍保留原会话的待答入口。
+      const own = withoutChildReports(g, childCards);
+      let state = assistantGroupState(own, st, [], { ignoreOpenDispatches: true });
+      if (hasDispatch && !isMultiDispatch && state.key !== "ask" && state.key !== "run") {
         const tailTurn = g.turns?.at(-1);
         if (!tailTurn || tailTurn.items.some((m) => m.dispatch)) continue;
         const tailState = assistantGroupState({ key: tailTurn.key, items: tailTurn.items, turns: [tailTurn] }, st, recent || []);
@@ -772,7 +806,7 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       const isAsArchived = !!archivedIso && (!lastAt || lastAt <= archivedMs);
       // 已归档的主助手事卡移出活跃看板（与已归档任务同口径）；在跑、等你决策或仍有未归档子任务时恢复显示
       if (isAsArchived && state.key !== "run" && state.key !== "ask" && childCards.length === 0) continue;
-      const reply = [...g.items].reverse().find((m) => (state.key === "warn" ? m.shift?.status === "alert" : !m.error) && m.text);
+      const reply = [...own.items].reverse().find((m) => (state.key === "warn" ? m.shift?.status === "alert" : !m.error) && m.text);
       const pendingAsk = g.items.some((m) => m.ask && !resolved.has(m.id));
       const wm = watermarkOf(id);
       // 多派发父卡下的各子任务已在子行单独计未读，不把派发回执与回传报告重复叠进父卡数字角标
@@ -793,7 +827,8 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       else if (state.key === "ask") Object.assign(it, { column: "needs-you", reason: state.label, acts: [pendingAsk ? "choose" : "assistant"] });
       else if (state.key === "warn" && !seenIt) Object.assign(it, { shiftAlert: true, column: "needs-you", reason: state.label, acts: ["assistant", "seen"] });
       else if (state.key === "bad" && !seenIt) Object.assign(it, { ...failedCard(ownLastAt), reason: state.label, acts: ["assistant", "seen"] });
-      finish(it, false);
+      // 多派发至少还有一个子项显示时父行必须存在，否则旧任务会被当作同项目重派折叠。
+      finish(it, childCards.length > 0);
     }
   }
   // PR（GitHub 外部来源）：全部移出「待处理 / 需要你」（大多数 PR 不会立即手动处理），
@@ -809,7 +844,8 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       lastAt, nodes: [], reason, conclusion: "", links: { sessionId: "", url }, seen: dismissed, fresh: false, acts: ["prLink", "seen"],
       ...(!dismissed ? { aged: "pr" as const } : {}) });
   }
-  const linked = st ? withAssistantCollaboration(out, st, store, now) : out;
+  const signed = withSignoffs(out, signoffs);
+  const linked = st ? withAssistantCollaboration(signed, st, store, now) : signed;
   return withFamilies(linked.sort((x, y) => y.lastAt - x.lastAt));
 }
 
@@ -838,7 +874,7 @@ export function withAssistantCollaboration(
     const ownLastAt = Date.parse(g.lastTs) || 0;
     const manuallyUnread = store?.unread?.[parentId] != null;
     const ownSeen = !manuallyUnread && (store ? (store.seen[parentId] ?? -1) >= ownLastAt : parent.seen);
-    const ownState = assistantGroupState(g, st, [], { ignoreOpenDispatches: true });
+    const ownState = assistantGroupState(withoutChildReports(g, children), st, [], { ignoreOpenDispatches: true });
     const ownFailed = ownState.key === "bad" && !ownSeen;
     const ownColumn: WorkColumn = ownState.key === "run"
       ? "running"
@@ -974,7 +1010,7 @@ export function computeDeskActiveCount(
 
 // ---------------- 拍板钩子（W7：kernel/approval/signoff.ts） ----------------
 /** 这件事有 pending 的拍板 Decision（kind=signoff）→ 进「需要你」：reason「等你拍板：<brief>」、pending 计入、decisionIds 填上。
- *  只认 kind=task 的卡（id = taskId）；切成线程的任务认最后一条线程（只有它跟着会话状态走）。独立的后处理，不改 projectWorkItems 的判列 */
+ *  只认 kind=task 的卡（id = taskId）；切成线程的任务认最后一条线程（只有它跟着会话状态走）。在聚合同一事项前应用。 */
 export interface PendingSignoff { id: string; taskId: string; brief: string; requestedAt: string }
 export function withSignoffs(items: WorkItem[], signoffs: readonly PendingSignoff[]): WorkItem[] {
   if (!signoffs.length) return items;
@@ -1165,6 +1201,43 @@ function wantsConvo(r: RecentRow, now: number): boolean {
   return !!r.ik && r.lastAt >= now - WORK_DAYS * DAY && (r.kind === "role-main" || (r.userMsgs ?? 0) >= 2);
 }
 
+/** 最近 100 条之外只补有明确状态的会话。Runner 的 idle 优先于旧任务上残留的 running。
+ *  已读不影响进行中、审批或拍板；异常保留原来三天的查看窗口和 24h 老化规则。 */
+export function selectWorkRows(rows: readonly RecentRow[], store: WorkSeenStore, now: number, signoffs: readonly PendingSignoff[]): RecentRow[] {
+  const wanted = new Set(Object.keys(store.unread ?? {}).map(id => id.split("#")[0]!));
+  for (const s of signoffs) wanted.add(s.taskId);
+  const windowStart = now - WORK_DAYS * DAY;
+  return rows.filter((r, i) => {
+    if (i < 100 || wanted.has(r.id) || needsPrFollowup(r)) return true;
+    const state = taskState(r)?.key;
+    return state === "running" || state === "pending"
+      || ((state === "failed" || state === "uncertain") && r.lastAt >= windowStart);
+  });
+}
+
+/** 主助手窗口与任务窗口独立滚动。找回选中任务的派发轮及未结束的问答，交给原有根锚点逻辑补齐同一话题。
+ *  不按历史任务逐个读会话，不把过去所有已完成的话题放回工作台。 */
+export function workAssistantAnchors(messages: readonly WorkAssistantMsg[], busy: ReadonlySet<string>, rows: readonly RecentRow[], store: WorkSeenStore, now: number) {
+  const ids = new Set(busy);
+  for (const id of Object.keys(store.unread ?? {})) if (id.startsWith("as:")) ids.add(id.slice(3));
+  const tasks = new Set(rows.map(r => r.id));
+  const resolved = new Set<string>(), undelivered = new Set<string>(), answered = new Set<string>();
+  for (const m of messages) {
+    if (m.resolves) resolved.add(m.resolves);
+    if (m.delivery && m.replyTo) undelivered.add(m.replyTo);
+  }
+  for (const m of messages) if (m.answers && !undelivered.has(m.id)) answered.add(m.answers.askId);
+  for (const m of messages) {
+    const task = m.dispatch?.taskId || m.roleProposal?.taskId;
+    if ((task && tasks.has(task)) || (m.ask && !resolved.has(m.id))
+      || (m.askUser && !m.askUser.answer && !answered.has(m.askUser.id))
+      // 角色建议的初始 pending 快照不会原地更新；只补可确认期内的建议，避免逐张重读过期的提案。
+      || (m.roleProposal && ["pending", "retry", "preparing"].includes(m.roleProposal.status) && Date.parse(m.ts) >= now - 7 * DAY)
+      || ((m.error || m.shift?.status === "alert") && Date.parse(m.ts) >= now - WORK_DAYS * DAY)) ids.add(m.id);
+  }
+  return ids;
+}
+
 /** 拼一份投影的输入：最近会话（同 /api/dev/recent，不含已归档）+ 主助手 + PR 缓存 + 看过 */
 async function sources(now: number) {
   const { recentSessionRows } = await import("./workbench.ts");
@@ -1177,19 +1250,16 @@ async function sources(now: number) {
   const allRows = await recentSessionRows() as RecentRow[];
   const foldedTasks = foldedRoomTaskIds(DATA, roomsOn);
   const visibleRows = allRows.filter((s) => !foldedTasks.has(s.id));
-  const allUnarchived = allRows.filter((s) => !isArchived(s.id, s.lastAt));
+  const { loadTasks } = await import("./dispatch.ts");
+  const { prTracking } = await import("./pr-watch-runner.ts");
+  const tasksAll = loadTasks();
+  const tracked = new Map(tasksAll.filter(t => t.subscriptions || t.subscribedAt || t.threadSeen).map(t => [t.id, prTracking(t, now)]));
+  const allUnarchived = allRows.filter((s) => !isArchived(s.id, s.lastAt)).map(s =>
+    tracked.has(s.id) ? { ...s, prTracking: tracked.get(s.id) } : s);
   const archivedTaskCount = visibleRows.filter((s) => s.kind !== "role-main" && isArchived(s.id, s.lastAt)).length;
   const archivedRoomCount = roomsOn ? listRoomSummaries({ includeArchived: true, dataRoot: DATA }).filter((r) => r.archived).length : 0;
-  const top = allUnarchived.slice(0, 100);
-  const unreadIds = store.unread ? Object.keys(store.unread) : [];
-  if (unreadIds.length) {
-    const inTop = new Set(top.map((r) => r.id));
-    const wanted = new Set(unreadIds.map((id) => id.split("#")[0]!));
-    for (const r of allUnarchived.slice(100)) {
-      if (wanted.has(r.id) && !inTop.has(r.id)) { top.push(r); inTop.add(r.id); }
-    }
-  }
-  const rows = top;
+  const pendingList = await pendingSignoffs();
+  const rows = selectWorkRows(allUnarchived, store, now, pendingList);
   const idx = sessionIndex();
   const recent: WorkSourceRow[] = rows.map((r) => {
     const { ik, ...row } = r;
@@ -1197,13 +1267,13 @@ async function sources(now: number) {
     try { return { ...row, convo: idx.conversation(ik!, THREAD_TAIL) }; }
     catch (e) { log(`work-items: 读不出 ${r.id} 的消息（${e instanceof Error ? e.message : e}），按一会话一卡`); return row; }
   });
-  const st = assistantState() as WorkAssistantState;
+  const st = assistantState(undefined, DATA, undefined, (messages, busy) => workAssistantAnchors(messages, busy, rows, store, now)) as WorkAssistantState;
   const archivedAsCount = assistantGroups(st).filter((g) => {
     if (!isAssistantGroupAnchored(g) || g.items.some((m) => m.dispatch)) return false;
     const archIso = st.archivedThreads?.[g.key];
     return !!archIso && (!g.lastTs || g.lastTs <= archIso);
   }).length;
-  return { recent, rows, st, prs: await cachedPrs(now), store, archivedCount: archivedTaskCount + archivedAsCount + archivedRoomCount };
+  return { recent, rows, st, pendingList, tasksAll, prs: await cachedPrs(now), store, archivedCount: archivedTaskCount + archivedAsCount + archivedRoomCount };
 }
 
 /** 给卡片的 who 填上角色色（纯函数，有单测）：先按 roleId，再按角色名；查不到 / 不是合法 #rrggbb 就不带 color */
@@ -1298,10 +1368,10 @@ export function workItemsSnapshot(opts: { fresh?: boolean; maxAgeMs?: number } =
 
 async function projectSnapshot(now: number) {
   const s = await sources(now);
-  const { withCollaboration } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts"), { loadTasks } = await import("./dispatch.ts");
-  const tasksAll = loadTasks();
-  const pendingList = await pendingSignoffs();
-  const base = await withDiffstat(withRoleColors(withSignoffs(projectWorkItems(s.recent, s.st, s.prs, s.store, now), pendingList), await roleColors(now)));
+  const { withCollaboration } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts");
+  const tasksAll = s.tasksAll;
+  const pendingList = s.pendingList;
+  const base = await withDiffstat(withRoleColors(projectWorkItems(s.recent, s.st, s.prs, s.store, now, pendingList), await roleColors(now)));
   const collab = withAssistantCollaboration(withCollaboration(base, tasksAll, readLedger(), s.store), s.st, s.store, now);
   const items = (await withRoomItems(collab, pendingList, s.store)).sort((x, y) => y.lastAt - x.lastAt);
   const { listPinned } = await import("./pinned-sessions.ts");

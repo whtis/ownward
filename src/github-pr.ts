@@ -126,7 +126,7 @@ export function checkRollup(rollup: unknown): CheckRollup {
   return { state: !list.length ? "none" : failed.length ? "fail" : pending ? "pending" : "pass", failed, pending };
 }
 /** 每个检查只留最近一次：按（工作流名, 检查名 / context）分组，取 startedAt（没有就 completedAt / createdAt）最晚的；都没时间按出现顺序取后一条 */
-function latestChecks(list: any[]): any[] {
+export function latestChecks<T extends { name?: string; context?: string; workflowName?: string }>(list: T[]): T[] {
   const at = (c: any) => String(c?.startedAt || c?.completedAt || c?.createdAt || "");
   const latest = new Map<string, { c: any; i: number }>();
   list.forEach((c, i) => {

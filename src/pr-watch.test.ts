@@ -57,7 +57,7 @@ describe("PR 线程", () => {
   });
 });
 
-import { fetchPr, watchOne, type WatchIO } from "./pr-watch-runner.ts";
+import { fetchPr, prTracking, watchOne, type WatchIO } from "./pr-watch-runner.ts";
 import type { WorkTask } from "./dispatch.ts";
 
 describe("PR 动静怎么进任务", () => {
@@ -76,6 +76,63 @@ describe("PR 动静怎么进任务", () => {
   const base = { id: "t1", task: "x", cwd: "/w", startedAt: "2026-11-03T09:00:00Z", subscriptions: [KEY] } as unknown as WorkTask;
   const createdAt = "2026-11-03T10:01:00Z";
   const withComment = (who: string, id = "c1") => snap({ comments: [{ id, author: { login: who }, body: "这里要判空", createdAt }] });
+  test("PR 等待仅依据当前检查与明确评审请求，重跑、无证据、草稿和合并都能撤掉旧状态", async () => {
+    const job = { name: "build", status: "IN_PROGRESS", detailsUrl: "https://github.com/o/r/actions/runs/482/job/4" };
+    const h = io([
+      snap({ checks: [{ name: "build", status: "COMPLETED", conclusion: "FAILURE" }, job] }),
+      snap({ reviewDecision: "REVIEW_REQUIRED", checks: [{ name: "build", status: "COMPLETED", conclusion: "SUCCESS" }] }),
+      snap({ checks: [{ state: "EXPECTED", targetUrl: "https://github.com/other/repo/actions/runs/600" }] }),
+      snap({ reviewRequested: true }), snap({ reviewRequested: true, isDraft: true }),
+      snap({ checks: [{ name: "x" }] }), snap({ reviewDecision: "CHANGES_REQUESTED" }),
+      snap({ checks: [{ name: "test", status: "COMPLETED", conclusion: "SUCCESS" }] }),
+      snap({ state: "MERGED", checks: [job] }),
+    ], base);
+    const rows = () => prTracking(h.get(), h.x.now());
+    expect(rows()[0].state).toBe("checking");
+    await watchOne(h.get(), KEY, h.x);
+    expect(rows()).toEqual([{ repo: "o/r", number: "7", state: "ci", check: "build", runId: "482", checkedAt: h.x.now(), staleAt: h.x.now() + 600_000 }]);
+    for (const state of ["review", "ci", "review", "open", "open", "changes", "passed", "merged"] as const) {
+      await watchOne(h.get(), KEY, h.x);
+      expect(rows()[0].state).toBe(state);
+      expect(rows()[0].runId).toBeUndefined();
+    }
+    expect(h.calls).toEqual([]);
+    expect(h.get().threadInbox).toBeUndefined();
+  });
+  test("他人评论、CI 失败和失败的刷新只留原始上下文，不投递也不更新上次检查时间", async () => {
+    const h = io([snap(), { ...withComment("alice"), checks: [{ context: "build", state: "FAILURE" }] }], base);
+    await watchOne(h.get(), KEY, h.x);
+    await watchOne(h.get(), KEY, h.x);
+    const now = h.x.now();
+    h.x.fetch = async () => { throw new Error("gh offline"); };
+    h.x.now = () => now + 601_000;
+    await expect(watchOne(h.get(), KEY, h.x)).rejects.toThrow("gh offline");
+    expect(prTracking(h.get(), h.x.now())[0]).toMatchObject({ state: "failed", checkedAt: now, staleAt: now + 600_000 });
+    expect(h.get().threadInbox).toHaveLength(2);
+    expect(h.calls).toEqual([]);
+    expect(prTracking(h.get(), now + 14 * 86_400_000)[0].state).toBe("untracked");
+    expect(prTracking({ ...h.get(), subscriptions: [] }, now)[0].state).toBe("untracked");
+    expect(prTracking({ ...h.get(), subscriptions: [], threadSeen: {}, subscribedAt: { [KEY]: base.startedAt } }, now)).toEqual([{ repo: "o/r", number: "7", state: "untracked" }]);
+    expect(prTracking({ ...base, subscriptions: [] }, now)).toEqual([]);
+  });
+  test("一件事同时跟踪两个 PR，各自取本次提交最近的同名检查，旧失败和检查时间不串", async () => {
+    const other = "github:o/r#8";
+    const failed = { name: "build", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", startedAt: "2026-11-03T09:00:00Z" };
+    const running = { name: "build", workflowName: "CI", status: "IN_PROGRESS", startedAt: "2026-11-03T10:10:00Z", detailsUrl: "https://github.com/o/r/actions/runs/482" };
+    const h = io([snap({ checks: [failed] }), snap({ url: "https://github.com/o/r/pull/8", checks: [running, failed] }),
+      snap({ checks: [{ ...running, status: "COMPLETED", conclusion: "SUCCESS" }, failed] })], { ...base, subscriptions: [KEY, other] });
+    await watchOne(h.get(), KEY, h.x);
+    const first = h.x.now();
+    h.x.now = () => first + 660_000;
+    await watchOne(h.get(), other, h.x);
+    const rows = prTracking(h.get(), h.x.now());
+    expect(rows[0]).toMatchObject({ number: "7", state: "failed", checkedAt: first, staleAt: first + 600_000 });
+    expect(rows[1]).toMatchObject({ number: "8", state: "ci", checkedAt: h.x.now(), runId: "482" });
+    await watchOne(h.get(), KEY, h.x);
+    expect(prTracking(h.get(), h.x.now()).map(p => p.state)).toEqual(["passed", "ci"]);
+    expect(h.get().threadInbox?.map(i => i.key)).toEqual([KEY]);
+    expect(h.calls).toEqual([]);
+  });
   test("普通任务：本人的评论当追加发进去；别人的只攒起来，下次说话带上", async () => {
     const mine = io([snap(), withComment("whtis")], base);
     await watchOne(mine.get(), KEY, mine.x); await watchOne(mine.get(), KEY, mine.x);

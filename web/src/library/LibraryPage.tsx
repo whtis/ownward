@@ -1,23 +1,21 @@
-// /library?tab=notes|shares|files。笔记与分享共用全文搜索，私人文件仅按文件名搜索；三页签顺序支持拖拽与菜单自定义（首位为默认页）。
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+// /library?tab=notes|shares|files。三类列表各自搜索；三页签顺序支持拖拽与菜单自定义（首位为默认页）。
+import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
-import { nameMatches } from "../notes/model.ts";
+import { SidebarToggle } from "../layout/SidebarToggle.tsx";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { NotesPage } from "../notes/NotesPage.tsx";
 import {
   files as noteFiles,
+  listError as noteListError,
   loadList as loadNoteList,
   loadPrefs as loadNotePrefs,
-  openNote,
-  query as noteQuery,
   saveLibraryTabs,
-  search as noteSearch,
-  setQuery as setNoteQuery,
 } from "../notes/store.ts";
 import { navigate, route } from "../router.ts";
+import { effectivePaneWidth, libraryNavCollapsed, setLibraryNavCollapsed } from "../state/panes.ts";
 import { FilesTab } from "./FilesTab.tsx";
 import { filesLoaded, libraryFiles, loadFiles } from "./files-store.ts";
-import { matchesShareQuery } from "./shares-model.ts";
-import { loadShares, shareCounts, shares } from "./shares-store.ts";
+import { loadShares, shareCounts, shares, sharesError } from "./shares-store.ts";
 import { SharesTab } from "./SharesTab.tsx";
 import {
   DEFAULT_LIBRARY_TABS,
@@ -35,17 +33,40 @@ import {
 export function LibraryPage() {
   const r = route.value;
   const activeTab: LibraryTabKey = r.libraryTab ?? "notes";
-  const [fileQuery, setFileQuery] = useState("");
   const inFiles = activeTab === "files";
-  const [searchInput, setSearchInput] = useState(noteQuery.value);
+  const [shareQuery, setShareQuery] = useState("");
+  const [fileQuery, setFileQuery] = useState("");
   const [orderOpen, setOrderOpen] = useState(false);
   const [draggingTab, setDraggingTab] = useState<LibraryTabKey | null>(null);
 
+  const pageRef = useRef<HTMLElement>(null);
+  const [narrow, setNarrow] = useState(() => window.innerWidth <= 760);
+  const [availableWidth, setAvailableWidth] = useState<number>();
+  // 首次加载失败时先露出列表内的错误与重试入口，不改写桌面开合偏好。
+  const listFailed = (activeTab === "notes" && !!noteListError.value && !noteFiles.value.length)
+    || (activeTab === "shares" && !!sharesError.value && !shares.value.length);
+  const collapsible = !narrow && !listFailed;
+  const collapsed = collapsible && libraryNavCollapsed.value;
+  const sideWidth = effectivePaneWidth(activeTab, availableWidth);
   const topbarLeftRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<HTMLDivElement>(null);
   const orderBtnRef = useRef<HTMLButtonElement>(null);
   const suppressClickRef = useRef(false);
   const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  // 窄屏沿用各页签的单栏交互。桌面还可能被停靠栏挤窄，只夹紧当前宽度，保留每个列表的偏好。
+  useEffect(() => {
+    const sync = () => setNarrow(window.innerWidth <= 760);
+    window.addEventListener("resize", sync);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(([entry]) => {
+      if (entry) setAvailableWidth(entry.contentRect.width);
+    });
+    if (pageRef.current) observer?.observe(pageRef.current);
+    return () => {
+      window.removeEventListener("resize", sync);
+      observer?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -87,37 +108,6 @@ export function LibraryPage() {
       document.removeEventListener("keydown", onKey, true);
     };
   }, [orderOpen]);
-
-  const updateSearch = (val: string, composing = false) => {
-    if (inFiles) return setFileQuery(val);
-    setSearchInput(val);
-    if (!composing) setNoteQuery(val);
-  };
-
-  const clearSearch = () => {
-    if (inFiles) return setFileQuery("");
-    setSearchInput("");
-    setNoteQuery("");
-  };
-
-  const trimmed = searchInput.trim();
-
-  // 计算另一 Tab 的命中数，供顶部轻量提示一键切换
-  const noteHitCount = useMemo(() => {
-    if (!trimmed) return 0;
-    const named = nameMatches(noteFiles.value, trimmed);
-    const seen = new Set(named.map((f) => f.path));
-    const s = noteSearch.value;
-    const extra = s && s.q === trimmed && s.ok
-      ? s.hits.filter((h) => !seen.has(h.path)).length
-      : 0;
-    return named.length + extra;
-  }, [trimmed, noteFiles.value, noteSearch.value]);
-
-  const shareHitCount = useMemo(() => {
-    if (!trimmed) return 0;
-    return shares.value.filter((item) => matchesShareQuery(item, trimmed)).length;
-  }, [trimmed, shares.value]);
 
   const switchTab = (next: LibraryTabKey) => {
     clearBareLibraryEntry();
@@ -226,13 +216,12 @@ export function LibraryPage() {
 
   const order = libraryTabOrder.value;
   const isDefaultOrder = sameLibraryTabs(order, DEFAULT_LIBRARY_TABS);
-  const otherTab: "notes" | "shares" = activeTab === "notes" ? "shares" : "notes";
-  const otherHits = activeTab === "notes" ? shareHitCount : noteHitCount;
   const notesCount = noteFiles.value.length;
   const sharesCount = shareCounts.value.total;
 
   return (
-    <main class="nx-main lib-page" aria-label={t("资料库")}>
+    <main ref={pageRef} class="nx-main lib-page" aria-label={t("资料库")}
+      data-nav-collapsed={collapsed || undefined} style={`--lib-side-w:${sideWidth}px`}>
       <header class="lib-topbar">
         <div class="lib-topbar-l" ref={topbarLeftRef}>
           <div
@@ -294,6 +283,16 @@ export function LibraryPage() {
             </svg>
           </button>
 
+          {collapsible && (
+            <SidebarToggle
+              expanded={!collapsed}
+              controls="lib-sidebar"
+              action={collapsed ? "expand-library-nav" : "collapse-library-nav"}
+              label={collapsed ? t("展开资料库侧栏") : t("收起资料库侧栏")}
+              onClick={() => { setOrderOpen(false); setLibraryNavCollapsed(!collapsed); }}
+            />
+          )}
+
           {orderOpen && (
             <div class="lib-order-pop" role="dialog" aria-label={t("自定义页签顺序")}>
               <div class="lib-order-head">
@@ -353,58 +352,26 @@ export function LibraryPage() {
             </div>
           )}
         </div>
-
-        <div class="lib-topbar-r">
-          {!inFiles && trimmed && otherHits > 0 && (
-            <button
-              type="button"
-              class="lib-cross-hit"
-              data-cross-tab={otherTab}
-              onClick={() => switchTab(otherTab)}
-            >
-              {otherTab === "shares" ? t("分享命中 {0}", otherHits) : t("笔记命中 {0}", otherHits)} →
-            </button>
-          )}
-          <label class="lib-search-box">
-            <svg class="lib-ic lib-search-ic" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
-              <circle cx="8.8" cy="8.8" r="5.2" />
-              <path d="m13 13 3.8 3.8" />
-            </svg>
-            <input
-              type="search"
-              class="lib-search-in"
-              value={inFiles ? fileQuery : searchInput}
-              placeholder={inFiles ? t("搜索文件名…") : t("搜索笔记与分享…")}
-              aria-label={inFiles ? t("搜索文件名") : t("搜索笔记与分享")}
-              spellcheck={false}
-              autocomplete="off"
-              enterkeyhint="search"
-              onInput={(e) => updateSearch((e.target as HTMLInputElement).value, (e as InputEvent).isComposing)}
-              onCompositionEnd={(e) => updateSearch((e.target as HTMLInputElement).value, false)}
-              onKeyDown={(e) => {
-                if (e.isComposing) return;
-                if (e.key === "Escape" && (inFiles ? fileQuery : searchInput)) {
-                  e.preventDefault();
-                  clearSearch();
-                } else if (e.key === "Enter" && activeTab === "notes") {
-                  e.preventDefault();
-                  const first = nameMatches(noteFiles.value, noteQuery.value)[0] || noteSearch.value?.hits[0];
-                  if (first) void openNote(first.path, { reveal: noteQuery.value.split(/\s+/)[0] || "" });
-                }
-              }}
-            />
-            {(inFiles ? fileQuery : searchInput) && (
-              <button type="button" class="lib-search-clear" aria-label={t("清空搜索")} onClick={clearSearch}>×</button>
-            )}
-          </label>
-        </div>
       </header>
 
       <div class="lib-body">
-        {inFiles ? <FilesTab query={fileQuery.trim()} clear={clearSearch} /> : activeTab === "notes" ? (
+        {inFiles ? <FilesTab query={fileQuery} onQueryChange={setFileQuery} narrow={narrow} /> : activeTab === "notes" ? (
           <NotesPage embedded />
         ) : (
-          <SharesTab searchQuery={trimmed} onClearSearch={clearSearch} />
+          <SharesTab searchQuery={shareQuery} onQueryChange={setShareQuery} />
+        )}
+        {!narrow && !collapsed && (
+          <SplitHandle
+            key={activeTab}
+            pane={activeTab}
+            side="left"
+            label={inFiles ? t("调整文件列表宽度") : activeTab === "notes" ? t("调整笔记目录宽度") : t("调整分享列表宽度")}
+            value={sideWidth}
+            containerWidth={availableWidth}
+            cssVar="--lib-side-w"
+            targetRef={pageRef}
+            onSnapCollapse={collapsible ? () => setLibraryNavCollapsed(true) : undefined}
+          />
         )}
       </div>
     </main>

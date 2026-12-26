@@ -37,6 +37,7 @@ enum Route: Hashable, Sendable {
     case todayDraft(jobId: String, date: String)    // 深链：今日并自动打开指定报告草稿审阅面板
     case sources                                    // 更多 → 来源：通知流 + 飞书会话 + 外部会话
     case larkChat(id: String, name: String)         // 来源 → 一个飞书会话（只读）
+    case justSentAssistant(String)                  // 仅由当前草稿发送成功后替换进入，不可通过深链伪造
     case assistant(focus: String?)                  // 主助手页；focus = 定位到哪一问（ask 卡 as:<id> 的 id）
     case draft(NewTarget)                           // ＋ 新建选了主助手 / 角色：草稿态（头部 + 输入框）
     case notes                                      // 更多 → 笔记库
@@ -275,6 +276,7 @@ private func parseOwnwardURL(_ s: String) -> Route? {
 func linkPlacement(_ route: Route) -> (tab: AppTab, stack: [Route]) {
     switch route {
     case .today, .todayDraft: return (.today, [])
+    case .justSentAssistant: return (.assistant, [route])
     case .assistant(let focus): return (.assistant, (focus == nil || focus?.isEmpty == true) ? [] : [route])
     case .roles, .roleHub, .notes, .noteDetail, .sources, .larkChat, .settings:
         return (.more, [route])

@@ -5,7 +5,7 @@
 //   codebuddy → `codebuddy --help`（Currently supported 与 --effort）+ `~/.codebuddy/settings.json`（仅在 enabled 时探测）
 //   agy       → `agy models`（TSV 模型族与思考深度）+ `~/.gemini/antigravity-cli/settings.json`（仅在 enabled 时探测）
 //   pi        → `pi --list-models`（provider/model 与 thinking/images）+ `~/.pi/agent/settings.json`（仅在 enabled 时探测）
-import { probeCodexCatalog, readCodexCliDefaults, resetCodexCatalogCache, type CodexCatalog } from "./codex-catalog.ts";
+import { CODEX_EFFORTS, probeCodexCatalog, readCodexCliDefaults, resetCodexCatalogCache, type CodexCatalog } from "./codex-catalog.ts";
 import { claudeAdditionalModels, claudeCliDefaults, claudeSettingsModels, codebuddyCliDefaults, probeCliHelp, resetCliHelpCache } from "./cli-catalog.ts";
 import { AGY_EFFORTS, probeAgyCatalog, readAgyCliDefaults, resetAgyCatalogCache, type AgyCatalog } from "./agy-catalog.ts";
 import { PI_EFFORTS, probePiCatalog, readPiCliDefaults, resetPiCatalogCache, type PiCatalog } from "./pi-catalog.ts";
@@ -14,20 +14,20 @@ import { cfg } from "./util.ts";
 
 export interface StaticProviderCapability {
   label: string; models: readonly string[]; efforts: readonly string[];
-  defaultModel: string; handoffModel: string; handoffEffort: string;
+  defaultModel: string; defaultEffort: string; handoffModel: string; handoffEffort: string;
 }
 /** 仅保留协议层固定元信息（不含硬编码模型名，具体模型全部从 CLI 与 CLI 配置动态拉取） */
 export const CLAUDE_CAPABILITY: StaticProviderCapability = Object.freeze({
   label: "Claude Code", models: Object.freeze([]), efforts: CLAUDE_EFFORTS,
-  defaultModel: "", handoffModel: "", handoffEffort: "",
+  defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "",
 });
 export const CODEBUDDY_CAPABILITY: StaticProviderCapability = Object.freeze({
   label: "CodeBuddy", models: Object.freeze([]),
-  efforts: CODEBUDDY_EFFORTS, defaultModel: "", handoffModel: "", handoffEffort: "",
+  efforts: CODEBUDDY_EFFORTS, defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "",
 });
 export const PI_CAPABILITY: StaticProviderCapability = Object.freeze({
   label: "pi", models: Object.freeze([]),
-  efforts: PI_EFFORTS, defaultModel: "", handoffModel: "", handoffEffort: "",
+  efforts: PI_EFFORTS, defaultModel: "", defaultEffort: "", handoffModel: "", handoffEffort: "",
 });
 
 export interface CliDefault { model?: string; effort?: string }
@@ -38,7 +38,7 @@ export interface CliProviderCatalog extends StaticProviderCapability {
   modelInfo?: Record<string, { displayName: string; description: string }>;
   /** 可选按型号细分的思考深度（如 pi 的 thinking=false 型号仅支持 off） */
   modelEfforts?: Record<string, readonly string[]>;
-  /** 选「默认」时 CLI 自己会用的型号/档位（读 CLI 的用户配置，只用于展示；派发时不传） */
+  /** CLI 本机用户配置声明的默认型号/档位（供设置页提示与无 Ownward 覆盖时回退） */
   cliDefault?: CliDefault;
 }
 export interface AgyProviderCatalog extends StaticProviderCapability {
@@ -57,10 +57,57 @@ export interface ProviderCatalog {
   enabled: Record<"claude" | "codex" | "codebuddy" | "agy" | "pi", boolean>;
   codex: {
     label: string; source: CodexCatalog["source"]; fetchedAt: string | null; reason?: string;
-    defaultModel: string; handoffModel: string; handoffEffort: string;
+    defaultModel: string; defaultEffort: string; handoffModel: string; handoffEffort: string;
     cliDefault: CliDefault;
     models: { slug: string; displayName: string; description: string; efforts: readonly string[]; defaultEffort: string; fast: { name: string; description: string } | null; contextWindow: number | null }[];
   };
+}
+
+export function providerConfigKey(providerId: string): string {
+  return providerId === "claude" ? "claude-code" : providerId;
+}
+
+/** 读取 Ownward 设置项（providers.<key>.defaultModel / defaultEffort）声明的引擎默认偏好 */
+export function configuredProviderDefault(
+  providerId: string,
+  config: Record<string, any> = cfg,
+): { model?: string; effort?: string } {
+  const sec = config?.providers?.[providerConfigKey(providerId)];
+  const model = typeof sec?.defaultModel === "string" && sec.defaultModel.trim() ? sec.defaultModel.trim() : undefined;
+  const effort = typeof sec?.defaultEffort === "string" && sec.defaultEffort.trim() ? sec.defaultEffort.trim() : undefined;
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+}
+
+/** 按实时目录软校验并收敛引擎生效默认（Ownward 设置项 > CLI 本机默认 > 实时目录回退）：
+ *  配置项指向已退市型号时自动回落，绝不把客户端锁死在非法型号/档位。 */
+function resolveProviderDefault(opts: {
+  provider: "claude" | "codex" | "codebuddy" | "agy" | "pi";
+  models: readonly string[];
+  configured: { model?: string; effort?: string };
+  cliDefault: CliDefault;
+  fallbackModel?: string;
+  effortsFor: (model: string) => readonly string[];
+  modelDefaultEffort?: (model: string) => string;
+}): { defaultModel: string; defaultEffort: string } {
+  const { provider, models, configured, cliDefault, fallbackModel = "", effortsFor, modelDefaultEffort } = opts;
+  const modelAvailable = (m: string | undefined) => !!m && (!models.length || models.includes(m));
+  const defaultModel =
+    (modelAvailable(configured.model) ? configured.model! : "")
+    || cliDefault.model
+    || fallbackModel
+    || "";
+  const allowed = effortsFor(defaultModel);
+  const configuredMatches = !configured.model || !defaultModel || configured.model === defaultModel;
+  const cliMatches = (provider === "claude" || provider === "codebuddy")
+    || !defaultModel || !cliDefault.model || cliDefault.model === defaultModel;
+  const modelDef = defaultModel ? (modelDefaultEffort?.(defaultModel) || "") : "";
+  const defaultEffort =
+    (configuredMatches && configured.effort && allowed.includes(configured.effort) ? configured.effort : "")
+    || (cliMatches && cliDefault.effort && allowed.includes(cliDefault.effort) ? cliDefault.effort : "")
+    || (modelDef && allowed.includes(modelDef) ? modelDef : "")
+    || (allowed.length === 1 ? allowed[0]! : "")
+    || "";
+  return { defaultModel, defaultEffort };
 }
 
 const providerCommand = (id: "claude-code" | "codex" | "codebuddy" | "agy" | "pi", fallback: string): string[] => {
@@ -102,15 +149,23 @@ async function claudeCatalog(force: boolean): Promise<CliProviderCatalog> {
   const source: CliProviderCatalog["source"] = probe.ok
     ? (hasAccountOrSettings ? "cli-help+account" : "cli-help")
     : (models.length ? "cli-help+account" : "unavailable");
-  const handoffModel = cliDefault.model || (models.includes("sonnet") ? "sonnet" : models[0] || "");
-  /** 仅从 CLI 自身明确声明的默认档位推导，不猜测 medium 或首档 */
-  const handoffEffort = cliDefault.effort && efforts.includes(cliDefault.effort) ? cliDefault.effort : "";
+  const fallbackModel = models.includes("sonnet") ? "sonnet" : models[0] || "";
+  const { defaultModel, defaultEffort } = resolveProviderDefault({
+    provider: "claude",
+    models,
+    configured: configuredProviderDefault("claude"),
+    cliDefault,
+    fallbackModel,
+    effortsFor: () => efforts,
+  });
   return {
     ...CLAUDE_CAPABILITY,
     models,
     efforts,
-    handoffModel,
-    handoffEffort,
+    defaultModel,
+    defaultEffort,
+    handoffModel: defaultModel,
+    handoffEffort: defaultEffort,
     source,
     ...(!probe.ok ? { reason: probe.reason } : {}),
     ...(Object.keys(modelInfo).length ? { modelInfo } : {}),
@@ -127,15 +182,23 @@ async function codebuddyCatalog(force: boolean): Promise<CliProviderCatalog> {
   if (!probe.ok) {
     return { ...CODEBUDDY_CAPABILITY, source: "unavailable", reason: probe.reason, cliDefault };
   }
-  const handoffModel = cliDefault.model || probe.models[0] || "";
   const efforts = probe.efforts.length ? probe.efforts : CODEBUDDY_CAPABILITY.efforts;
-  const handoffEffort = cliDefault.effort && efforts.includes(cliDefault.effort) ? cliDefault.effort : "";
+  const { defaultModel, defaultEffort } = resolveProviderDefault({
+    provider: "codebuddy",
+    models: probe.models,
+    configured: configuredProviderDefault("codebuddy"),
+    cliDefault,
+    fallbackModel: probe.models[0] || "",
+    effortsFor: () => efforts,
+  });
   return {
     ...CODEBUDDY_CAPABILITY,
     models: probe.models,
     efforts,
-    handoffModel,
-    handoffEffort,
+    defaultModel,
+    defaultEffort,
+    handoffModel: defaultModel,
+    handoffEffort: defaultEffort,
     source: "cli-help",
     cliDefault,
   };
@@ -145,22 +208,27 @@ async function agyCatalog(force: boolean): Promise<AgyProviderCatalog> {
   const cat = await probeAgyCatalog(providerCommand("agy", "agy"), { enabled: cfg.providers?.agy?.enabled === true, force });
   const cliDefault = readAgyCliDefaults(cat.models);
   const models = cat.models.map((m) => m.slug);
-  const handoffModel = cliDefault.model || models[0] || "";
   const modelEfforts = Object.fromEntries(cat.models.map((m) => [m.slug, [...m.efforts]]));
   const modelInfo = Object.fromEntries(cat.models.map((m) => [m.slug, { displayName: m.displayName, defaultEffort: m.defaultEffort }]));
-  const handoffAllowed = handoffModel ? (modelEfforts[handoffModel] ?? AGY_EFFORTS) : AGY_EFFORTS;
-  const cliMatchesHandoff = !handoffModel || !cliDefault.model || cliDefault.model === handoffModel;
-  const agyModelDefault = handoffModel ? modelInfo[handoffModel]?.defaultEffort || "" : "";
-  const handoffEffort = (cliMatchesHandoff && cliDefault.effort && handoffAllowed.includes(cliDefault.effort))
-    ? cliDefault.effort
-    : (agyModelDefault && handoffAllowed.includes(agyModelDefault) ? agyModelDefault : "");
+  const { defaultModel, defaultEffort } = cat.source === "disabled"
+    ? { defaultModel: "", defaultEffort: "" }
+    : resolveProviderDefault({
+      provider: "agy",
+      models,
+      configured: configuredProviderDefault("agy"),
+      cliDefault,
+      fallbackModel: models[0] || "",
+      effortsFor: (m) => (m ? (modelEfforts[m] ?? (models.length ? [] : AGY_EFFORTS)) : AGY_EFFORTS),
+      modelDefaultEffort: (m) => modelInfo[m]?.defaultEffort || "",
+    });
   return {
     label: "Antigravity",
     models,
     efforts: AGY_EFFORTS,
-    defaultModel: "",
-    handoffModel,
-    handoffEffort,
+    defaultModel,
+    defaultEffort,
+    handoffModel: defaultModel,
+    handoffEffort: defaultEffort,
     source: cat.source,
     ...(cat.reason ? { reason: cat.reason } : {}),
     cliDefault,
@@ -185,17 +253,24 @@ async function piCatalog(force: boolean): Promise<CliProviderCatalog> {
       },
     ]),
   );
-  const handoffModel = cliDefault.model || models[0] || "";
-  const handoffAllowed = handoffModel ? (modelEfforts[handoffModel] ?? PI_EFFORTS) : PI_EFFORTS;
-  const handoffEffort = (cliDefault.effort && handoffAllowed.includes(cliDefault.effort))
-    ? cliDefault.effort
-    : (handoffAllowed.length === 1 ? handoffAllowed[0]! : "");
+  const { defaultModel, defaultEffort } = cat.source === "disabled"
+    ? { defaultModel: "", defaultEffort: "" }
+    : resolveProviderDefault({
+      provider: "pi",
+      models,
+      configured: configuredProviderDefault("pi"),
+      cliDefault,
+      fallbackModel: models[0] || "",
+      effortsFor: (m) => (m ? (modelEfforts[m] ?? (models.length ? [] : PI_EFFORTS)) : PI_EFFORTS),
+    });
   return {
     ...PI_CAPABILITY,
     models,
     efforts: PI_EFFORTS,
-    handoffModel,
-    handoffEffort,
+    defaultModel,
+    defaultEffort,
+    handoffModel: defaultModel,
+    handoffEffort: defaultEffort,
     source: cat.source,
     ...(cat.reason ? { reason: cat.reason } : {}),
     ...(Object.keys(modelInfo).length ? { modelInfo } : {}),
@@ -222,12 +297,18 @@ export async function providerCatalog(options: { force?: boolean } = {}): Promis
     piCatalog(force),
   ]);
   const codexCli = readCodexCliDefaults();
-  const codexDefault = codexCli.model || codex.models[0]?.slug || cfg.llm?.codexModel || "";
-  const codexDefaultModelEntry = codex.models.find((m) => m.slug === codexDefault);
-  const codexHandoffEfforts = codexDefaultModelEntry?.efforts ?? [];
-  const codexHandoffEffort = (codexCli.effort && (!codexHandoffEfforts.length || codexHandoffEfforts.includes(codexCli.effort)))
-    ? codexCli.effort
-    : (codexDefaultModelEntry?.defaultEffort ?? "");
+  const codexSlugs = codex.models.map((m) => m.slug);
+  const { defaultModel: codexDefault, defaultEffort: codexDefaultEffort } = !codexEnabled
+    ? { defaultModel: "", defaultEffort: "" }
+    : resolveProviderDefault({
+      provider: "codex",
+      models: codexSlugs,
+      configured: configuredProviderDefault("codex"),
+      cliDefault: { ...(codexCli.model ? { model: codexCli.model } : {}), ...(codexCli.effort ? { effort: codexCli.effort } : {}) },
+      fallbackModel: codex.models[0]?.slug || cfg.llm?.codexModel || "",
+      effortsFor: (m) => codex.models.find((x) => x.slug === m)?.efforts ?? (codex.models.length ? [] : CODEX_EFFORTS),
+      modelDefaultEffort: (m) => codex.models.find((x) => x.slug === m)?.defaultEffort ?? "",
+    });
   return {
     claude,
     codebuddy,
@@ -247,8 +328,9 @@ export async function providerCatalog(options: { force?: boolean } = {}): Promis
       fetchedAt: codex.fetchedAt,
       ...(codex.reason ? { reason: codex.reason } : {}),
       defaultModel: codexDefault,
+      defaultEffort: codexDefaultEffort,
       handoffModel: codexDefault,
-      handoffEffort: codexHandoffEffort,
+      handoffEffort: codexDefaultEffort,
       cliDefault: { ...(codexCli.model ? { model: codexCli.model } : {}), ...(codexCli.effort ? { effort: codexCli.effort } : {}) },
       models: codex.models.map((m) => ({
         slug: m.slug,

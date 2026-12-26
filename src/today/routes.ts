@@ -2,11 +2,46 @@
 import { chooseActionOption } from "../action-choice.ts";
 import { isInvestigable, listActions, patchActionRef, setActionState, setActionStates } from "../actions.ts";
 import { log } from "../util.ts";
-import { json } from "../workbench.ts";
+import { json, readLimitedBody } from "../workbench.ts";
 
 export async function routeToday(req: Request, url: URL): Promise<Response | null> {
   const p = url.pathname;
 
+  if (p === "/api/today/comparisons") {
+    const { comparisons } = await import("./comparisons.ts");
+    const { QueueError } = await import("./dispatch-queue.ts");
+    try {
+      if (req.method === "GET") return json(await comparisons.snapshot(Number(url.searchParams.get("limit"))));
+      if (req.method !== "POST") return json({ ok: false, msg: "方法不支持" }, 405);
+      const body = await readLimitedBody(req, 80_000);
+      if (!body.ok) return json({ ok: false, msg: "任务内容过长" }, 413);
+      let action: unknown;
+      try { action = JSON.parse(body.bin.toString("utf8")); }
+      catch { return json({ ok: false, msg: "请求体必须是合法 JSON" }, 400); }
+      return json(await comparisons.apply(action));
+    } catch (e) {
+      if (e instanceof QueueError) return json({ ok: false, msg: e.message }, e.status);
+      log(`comparisons: ${e}`);
+      return json({ ok: false, msg: "无法读写双方案记录，请检查服务日志" }, 500);
+    }
+  }
+  if (p === "/api/today/dispatch-queue") {
+    const { dispatchQueue, QueueError } = await import("./dispatch-queue.ts");
+    try {
+      if (req.method === "GET") return json(dispatchQueue.snapshot());
+      if (req.method !== "POST") return json({ ok: false, msg: "方法不支持" }, 405);
+      const body = await readLimitedBody(req, 1_250_000); // 20 × 10000 字，含 JSON 转义
+      if (!body.ok) return json({ ok: false, msg: "任务内容过长" }, 413);
+      let action: unknown;
+      try { action = JSON.parse(body.bin.toString("utf8")); }
+      catch { return json({ ok: false, msg: "请求体必须是合法 JSON" }, 400); }
+      return json(dispatchQueue.apply(action));
+    } catch (e) {
+      if (e instanceof QueueError) return json({ ok: false, msg: e.message }, e.status);
+      log(`dispatch queue: ${e}`);
+      return json({ ok: false, msg: "无法读写派发队列，请检查服务日志" }, 500);
+    }
+  }
   if (p === "/api/schedules") {
     const { listSchedules } = await import("../schedules.ts");
     const all = url.searchParams.get("all") === "1";
@@ -65,6 +100,42 @@ export async function routeToday(req: Request, url: URL): Promise<Response | nul
       return json(r);
     }
   }
+  if (req.method === "GET" && p === "/api/today/memory-triage") {
+    const { buildMemoryBriefing } = await import("../memory-triage.ts");
+    const days = Number(url.searchParams.get("days")) || undefined;
+    const limit = Number(url.searchParams.get("limit")) || undefined;
+    const { briefing, records } = buildMemoryBriefing({ days, limit });
+    return json({ ok: true, briefing, records });
+  }
+  if (req.method === "POST" && p === "/api/today/memory-triage/undo") {
+    const body = await req.json().catch(() => null) as { scope?: string; id?: string; restoreToPending?: boolean } | null;
+    if (!body || typeof body.id !== "string" || !body.id.trim()) return json({ ok: false, msg: "缺少处理记录 id" }, 400);
+    const { WORK_SCOPE } = await import("../paths.ts");
+    const { undoMemoryTriageEntry } = await import("../memory-triage.ts");
+    const scope = (body.scope === undefined ? WORK_SCOPE : body.scope) as import("../paths.ts").Scope;
+    const r = undoMemoryTriageEntry(scope, body.id.trim(), { restoreToPending: body.restoreToPending });
+    if (r.ok) {
+      try { await (await import("../memory.ts")).sweepCandidateReminders(); }
+      catch (e) { log("memory: 撤销后刷新提醒失败 " + e); }
+      (await import("../server.ts")).broadcastInbox("actions");
+    }
+    const status = r.ok ? 200 : (r as { code?: string }).code === "not_found" ? 404 : (r as { code?: string }).code === "conflict" ? 409 : 400;
+    return json(r, status);
+  }
+  if (req.method === "POST" && p === "/api/today/memory-triage/run") {
+    const body = await req.json().catch(() => ({})) as { scopes?: string[]; dryRun?: boolean } | null;
+    const { triagePendingCandidates } = await import("../memory-triage.ts");
+    const res = triagePendingCandidates({
+      scopes: Array.isArray(body?.scopes) ? body!.scopes as import("../paths.ts").Scope[] : undefined,
+      dryRun: body?.dryRun === true,
+    });
+    if (!res.dryRun) {
+      try { await (await import("../memory.ts")).sweepCandidateReminders(); }
+      catch (e) { log("memory: 批处理后刷新提醒失败 " + e); }
+      (await import("../server.ts")).broadcastInbox("actions");
+    }
+    return json(res);
+  }
   if (req.method === "POST" && p === "/api/today/runner-recheck") {
     const { recheckRunnerAlert } = await import("./recovery.ts");
     const r = await recheckRunnerAlert();
@@ -84,35 +155,62 @@ export async function routeToday(req: Request, url: URL): Promise<Response | nul
       return json(r);
     } catch (e) { return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }); }
   }
-  // 供整理员 Shift / 自动化安全合并追加到 <scope>/memory/_candidates/YYYY-MM-DD.md（只写待审池、幂等去重、不覆盖）
+  // 供整理员 Shift / 自动化写入记忆：默认兼容原有待审池追加；传 autoTriage=true 时走服务端分级自动处理引擎（保留证据、可撤销、强制隔离）
   if (req.method === "POST" && p === "/api/memory/candidates") {
     const body = await req.json().catch(() => null) as {
       scope?: string;
       date?: string;
-      items?: Array<{ type?: string; text?: string; evidence?: string; suggest?: string; sourceId?: string }>;
+      autoTriage?: boolean;
+      items?: Array<{
+        type?: string; text?: string; evidence?: string; suggest?: string; sourceId?: string;
+        confidence?: "high" | "medium" | "low"; uncertain?: boolean; major?: boolean;
+        lowValue?: boolean; progressUpdate?: boolean; dispositionHint?: import("../memory-triage.ts").TriageAction; reason?: string;
+      }>;
       type?: string;
       text?: string;
       evidence?: string;
       suggest?: string;
       sourceId?: string;
+      confidence?: "high" | "medium" | "low";
+      uncertain?: boolean;
+      major?: boolean;
+      lowValue?: boolean;
+      progressUpdate?: boolean;
+      dispositionHint?: import("../memory-triage.ts").TriageAction;
+      reason?: string;
     } | null;
     if (!body) return json({ ok: false, msg: "请求体不是 JSON" }, 400);
     const { WORK_SCOPE } = await import("../paths.ts");
-    const { appendGlobalMemoryCandidates } = await import("../memory.ts");
     const { fmt } = await import("../util.ts");
     const scope = (body.scope === undefined ? WORK_SCOPE : body.scope) as import("../paths.ts").Scope;
     const date = typeof body.date === "string" && body.date.trim() ? body.date.trim() : fmt(new Date(), "date");
-    const items = Array.isArray(body.items)
-      ? body.items.map((x) => ({
-        type: String(x?.type ?? "note"),
-        text: String(x?.text ?? ""),
-        evidence: x?.evidence ? String(x.evidence) : undefined,
-        suggest: x?.suggest ? String(x.suggest) : undefined,
-        sourceId: x?.sourceId ? String(x.sourceId) : undefined,
-      }))
+    const rawItems = Array.isArray(body.items)
+      ? body.items
       : body.text
-        ? [{ type: String(body.type ?? "note"), text: String(body.text), evidence: body.evidence, suggest: body.suggest, sourceId: body.sourceId }]
+        ? [{
+          type: body.type, text: body.text, evidence: body.evidence, suggest: body.suggest, sourceId: body.sourceId,
+          confidence: body.confidence, uncertain: body.uncertain, major: body.major,
+          lowValue: body.lowValue, progressUpdate: body.progressUpdate, dispositionHint: body.dispositionHint, reason: body.reason,
+        }]
         : [];
+    if (body.autoTriage === true) {
+      const { ingestGlobalMemoryItems } = await import("../memory-triage.ts");
+      const r = ingestGlobalMemoryItems(scope, date, rawItems);
+      if (r.ok && (r.added > 0 || r.summary.total > 0)) {
+        try { await (await import("../memory.ts")).sweepCandidateReminders(); }
+        catch (e) { log("memory: 自动分级写入后刷新提醒失败 " + e); }
+        (await import("../server.ts")).broadcastInbox("actions");
+      }
+      return json(r, r.ok ? 200 : 400);
+    }
+    const { appendGlobalMemoryCandidates } = await import("../memory.ts");
+    const items = rawItems.map((x) => ({
+      type: String(x?.type ?? "note"),
+      text: String(x?.text ?? ""),
+      evidence: x?.evidence ? String(x.evidence) : undefined,
+      suggest: x?.suggest ? String(x.suggest) : undefined,
+      sourceId: x?.sourceId ? String(x.sourceId) : undefined,
+    }));
     const r = appendGlobalMemoryCandidates(scope, date, items);
     return json(r, r.ok ? 200 : 400);
   }

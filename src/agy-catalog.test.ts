@@ -44,6 +44,17 @@ describe("agy-catalog", () => {
     expect(readAgyCliDefaults(liveModels, file)).toEqual({ model: "gemini-4-carbon", effort: "medium" });
     writeFileSync(file, JSON.stringify({ model: "Orchestrator (Carbon)" }));
     expect(readAgyCliDefaults(liveModels, file)).toEqual({ model: "gemini-pro-orchestrator" });
+    // `agy models` 展示名省略版本号（如 "Gemini Neon (XHigh)"）而 settings.json 保留版本号（"Gemini 4 Neon (XHigh)"）时按 slug 反查命中
+    const shortLabelModels = parseAgyModelsOutput(`
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-neon-xhigh\tGemini Neon (XHigh)
+gemini-4-carbon-medium\tGemini Carbon (Medium)
+gemini-4-carbon-high\tGemini Carbon (High)
+`).models;
+    writeFileSync(file, JSON.stringify({ model: "Gemini 4 Neon (XHigh)" }));
+    expect(readAgyCliDefaults(shortLabelModels, file)).toEqual({ model: "gemini-4-neon", effort: "xhigh" });
+    writeFileSync(file, JSON.stringify({ model: "Gemini 4 Carbon (Medium)" }));
+    expect(readAgyCliDefaults(shortLabelModels, file)).toEqual({ model: "gemini-4-carbon", effort: "medium" });
   });
 
   test("model × effort 组合校验拦截越界档位与无档模型", () => {

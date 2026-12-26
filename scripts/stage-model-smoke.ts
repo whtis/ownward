@@ -20,7 +20,7 @@ export async function draftModelCheck(cdp: Cdp): Promise<string | undefined> {
     provider.click();
     if (!await pick(() => provider.getAttribute('aria-selected') === 'true'))
       return '引擎标签未切换';
-    const model = await pick(() => [...document.querySelectorAll('.nx-etp-models [role=option]')].slice(1)
+    const model = await pick(() => [...document.querySelectorAll('.nx-etp-models [role=option]')]
       .find(el => el.getAttribute('aria-selected') !== 'true'));
     if (!model) return '未找到可切换的模型';
     const label = model.querySelector('.nx-etp-model-t').textContent;

@@ -104,7 +104,7 @@ async function summarizeConversationToVault(conversation: string, project: strin
     `项目：${project}`,
     "",
     "=== git 状态 ===",
-    cwd && existsSync(cwd) ? await gitSummary(cwd) : "(工作目录已不存在)",
+    cwd ? (existsSync(cwd) ? await gitSummary(cwd) : "(工作目录已不存在)") : "(无关联工作目录)",
     "",
     "=== 会话记录 ===",
     conversation,

@@ -40,4 +40,4 @@ export function contactGroups(roles: RoleView[] | null, recent: { roleName?: str
 }
 
 /** 选中一个联系人后中间栏的地址：草稿态是 new:<对象>（刷新 / 后退都回得来），草稿按这个 id 存 */
-export const draftItemId = (key: Contact["key"]) => `new:${key}`;
+export const draftItemId = (key: Contact["key"]) => key === "assistant" ? "assistant" : `new:${key}`;

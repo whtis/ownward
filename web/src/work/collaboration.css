@@ -39,3 +39,26 @@
 .nx-collaboration-report { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; padding-top: 8px; max-height: 240px; overflow: auto; user-select: text; }
 .nx-collaboration a { font-size: 12px; }
 @media (max-width: 640px) { .nx-collaboration { margin: 6px 12px; } .nx-collaboration li { margin-left: calc(var(--depth) * 8px); } }
+.nx-collaboration-strip { max-height: 18vh; overflow: auto; }
+.nx-collaboration li summary, .nx-collaboration-row strong { overflow-wrap: anywhere; }
+.nx-child-request { display: flex; align-items: center; gap: 10px; padding: 6px 0; color: var(--text-primary); }
+.nx-child-request > span { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5em; overflow: auto; user-select: text; }
+.nx-child-request > button { flex: none; color: var(--attention-ink); border-color: var(--attention); }
+.nx-child-decision { --nx-dialog-w: 620px; }
+.nx-child-decision .nx-dialog-head b { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.nx-child-body { padding: 12px 16px 16px; overflow: auto; }
+.nx-child-body .nx-collaboration-link { margin: 0 0 10px; }
+.nx-child-body .nx-dock { width: 100%; max-height: min(56dvh, 480px); }
+.nx-child-body .nx-dock [data-act="deny"] kbd { display: none; }
+@media (max-width: 640px) {
+  .nx-child-request > button, .nx-child-body .nx-collaboration-link { min-height: 44px; }
+  .nx-child-body { padding: 6px 10px 12px; }
+}
+
+.nx-pr-tracking { color: var(--text-secondary); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.nx-pr-tracking > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; overflow-wrap: anywhere; padding: 4px 0; }
+.nx-pr-tracking > div > :first-child { font-weight: 500; }
+.nx-pr-tracking > [data-pr-status="failed"] > :first-child { color: var(--danger); }
+.nx-pr-tracking a { display: inline-flex; align-items: center; min-height: 24px; color: var(--accent); }
+.nx-td-board-group .nx-pr-tracking { padding: 0 8px 4px; }
+@media (max-width: 760px) { .nx-pr-tracking a { min-height: 44px; } }

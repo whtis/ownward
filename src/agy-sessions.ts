@@ -1,7 +1,9 @@
-// Antigravity CLI（agy）外部会话：旁观 + 接管，对齐 CC / Codex 会话。
-// 会话正文落在 ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl，
-// 元数据（workspace / title / status / 子代理层级）落在 ~/.gemini/antigravity-cli/conversation_summaries.db，
-// 活跃占用锁在 ~/.gemini/antigravity-cli/presence/<id>.lock（flock 独占锁，进程活着即持锁、退出即释锁）。
+// Antigravity（agy CLI + Antigravity App 桌面端）外部会话：旁观、收割与 CLI 接管，对齐 CC / Codex 会话。
+// CLI 数据落在 ~/.gemini/antigravity-cli/，App 数据落在 ~/.gemini/antigravity/：
+// 会话正文位于 <root>/brain/<id>/.system_generated/logs/transcript.jsonl，
+// 元数据（workspace / title / status / 子代理层级）落在 <root>/conversation_summaries.db，
+// 活跃占用锁在 <root>/presence/<id>.lock（flock 独占锁，进程活着即持锁、退出即释锁）。
+// App 桌面端会话使用稳定 ID `agy:app:<id>` 并标记 readOnly=true（阶段一仅只读旁观与收割，不碰共享 Hub LS 锁）。
 import { observationWindow } from "./observation-window.ts";
 import { Database } from "bun:sqlite";
 import { dlopen, FFIType } from "bun:ffi";
@@ -9,7 +11,7 @@ import { closeSync, existsSync, openSync, readSync, readdirSync, statSync, type 
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import type { CcMessage, CcSessionMeta } from "./cc-sessions.ts";
-import { agyRootDir } from "./host-homes.ts";
+import { agyRootDir, agySessionRoots, type AgySessionSource } from "./host-homes.ts";
 import { isWithinDataDir } from "./internal-path.ts";
 import { formatAskToolBrief, normalizeAskQuestions, unquoteTranscriptToolArgs } from "./ask-questions.ts";
 import { normalizeAgyToolCall } from "./providers/agy/protocol.ts";
@@ -17,14 +19,19 @@ import { loadAgyFullContentByStep, unwrapAgyUserContent } from "./providers/agy/
 import { humanText, sessionTitle } from "./session-head.ts";
 import { DATA, log } from "./util.ts";
 
+export type { AgySessionSource };
+export type AgySessionRootsInput = string | ReadonlyArray<readonly [AgySessionSource, string]>;
+export const AGY_APP_READONLY_REASON = "Antigravity App 会话目前仅支持只读旁观与收割，暂不支持接管续聊";
+
 const AGY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const STABLE_ID_RE = /^agy:([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
+const STABLE_ID_RE = /^agy:(?:(app):)?([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
 const RUNNING_STALE_MS = 10 * 60_000;
 const ACTIVE_MTIME_MS = 120_000;
 
 export interface AgyMeta extends CcSessionMeta {
   kind: "agy";
   conversationId: string;
+  source: AgySessionSource;
 }
 
 interface AgySummaryRow {
@@ -462,9 +469,33 @@ function transcriptPathFor(root: string, conversationId: string): string {
   return full;
 }
 
-function buildMeta(conversationId: string, path: string, st: Stats, summary: AgySummaryRow | null, historyCwd: string, root: string): AgyMeta {
+export function parseAgyStableId(stableId: string): { source: AgySessionSource; conversationId: string } | null {
+  const match = STABLE_ID_RE.exec(stableId);
+  if (!match) return null;
+  const conversationId = match[2]!;
+  if (!validConversationId(conversationId)) return null;
+  return { source: match[1] === "app" ? "app" : "cli", conversationId };
+}
+
+function resolveAgyRoots(roots?: AgySessionRootsInput): ReadonlyArray<readonly [AgySessionSource, string]> {
+  if (!roots) return agySessionRoots();
+  if (typeof roots === "string") return [["cli", roots]];
+  return roots;
+}
+
+function buildMeta(
+  conversationId: string,
+  path: string,
+  st: Stats,
+  summary: AgySummaryRow | null,
+  historyCwd: string,
+  root: string,
+  source: AgySessionSource = "cli",
+): AgyMeta {
   const cwd = summary?.cwd || historyCwd || "";
-  const project = cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() || cwd : "agy";
+  const project = cwd
+    ? cwd.split(/[\\/]/).filter(Boolean).pop() || cwd
+    : source === "app" ? "antigravity-app" : "agy";
   const firstUser = headFirstUser(path, st);
   const title = firstUser
     ? sessionTitle(firstUser, project)
@@ -472,10 +503,13 @@ function buildMeta(conversationId: string, path: string, st: Stats, summary: Agy
       ? sessionTitle(summary.title, project)
       : sessionTitle("", project);
   const active = isAgyTurnRunning(conversationId, root, { mtimeMs: st.mtimeMs, summary });
+  const id = source === "app" ? `agy:app:${conversationId}` : `agy:${conversationId}`;
   const meta: AgyMeta & { _path: string } = {
     kind: "agy",
-    id: `agy:${conversationId}`,
+    id,
     conversationId,
+    source,
+    ...(source === "app" ? { readOnly: true, readOnlyReason: AGY_APP_READONLY_REASON } : {}),
     cwd,
     project,
     title,
@@ -489,21 +523,16 @@ function buildMeta(conversationId: string, path: string, st: Stats, summary: Agy
 }
 
 /** 绕过列表缓存的精确单文件检查，供安全敏感的接管凭证签发与核销使用 */
-export function inspectAgySessionFile(path: string, conversationId: string, root = agyRootDir()): AgyMeta {
+export function inspectAgySessionFile(path: string, conversationId: string, root = agyRootDir(), source: AgySessionSource = "cli"): AgyMeta {
   if (!validConversationId(conversationId)) throw new Error("Antigravity 会话 id 非法");
   const st = statSync(path);
   const summary = readSummaryOne(root, conversationId);
   if (summary?.isSubagent) throw new Error("子代理内部会话不支持接管");
   const historyCwd = summary?.cwd ? "" : (readHistoryWorkspaces(root).get(conversationId) || "");
-  return buildMeta(conversationId, path, st, summary, historyCwd, root);
+  return buildMeta(conversationId, path, st, summary, historyCwd, root, source);
 }
 
-let listCache: { at: number; root: string; items: AgyMeta[] } | null = null;
-
-export function listAgySessions(limit = 30, root?: string): AgyMeta[] {
-  const cacheable = !root;
-  const resolvedRoot = root ?? agyRootDir();
-  if (cacheable && listCache && listCache.root === resolvedRoot && Date.now() - listCache.at < 15_000) return listCache.items;
+function listAgySessionsInRoot(limit: number, source: AgySessionSource, resolvedRoot: string): AgyMeta[] {
   const brain = join(resolvedRoot, "brain");
   if (!existsSync(brain)) return [];
 
@@ -536,24 +565,50 @@ export function listAgySessions(limit = 30, root?: string): AgyMeta[] {
       }
       const cwd = summary?.cwd || historyCwd || "";
       if (cwd && isWithinDataDir(cwd, DATA)) continue;
-      items.push(buildMeta(x.conversationId, x.path, x.st, summary, historyCwd, resolvedRoot));
+      items.push(buildMeta(x.conversationId, x.path, x.st, summary, historyCwd, resolvedRoot, source));
     } catch { /* 单文件坏不影响整体列表 */ }
   }
-  if (cacheable) listCache = { at: Date.now(), root: resolvedRoot, items };
   return items;
 }
 
-/** 精确按稳定 id（agy:<conversationId>）查磁盘最新状态，不依赖列表缓存和窗口上限 */
-export function findAgySessionFresh(stableId: string, root = agyRootDir()): { meta: AgyMeta; path: string } | null {
-  const match = STABLE_ID_RE.exec(stableId);
-  if (!match) return null;
-  const conversationId = match[1]!;
-  if (!validConversationId(conversationId)) return null;
+let listCache: { at: number; key: string; limit: number; items: AgyMeta[] } | null = null;
+
+/** 扫描外部 Antigravity 会话（默认同时扫描 cli 与 app 两个目录，每个来源各取最多 limit 条再按 mtime 合并，避免 CLI 自身任务挤掉 App 会话） */
+export function listAgySessions(limit = 30, roots?: AgySessionRootsInput): AgyMeta[] {
+  const cacheable = !roots;
+  const resolvedRoots = resolveAgyRoots(roots);
+  const key = resolvedRoots.map(([source, dir]) => `${source}:${dir}`).join("\0");
+  if (cacheable && listCache && listCache.key === key && listCache.limit === limit && Date.now() - listCache.at < 15_000) {
+    return listCache.items;
+  }
+
+  const seen = new Set<string>();
+  const items: AgyMeta[] = [];
+  for (const [source, dir] of resolvedRoots) {
+    for (const meta of listAgySessionsInRoot(limit, source, dir)) {
+      if (seen.has(meta.id)) continue;
+      seen.add(meta.id);
+      items.push(meta);
+    }
+  }
+  items.sort((a, b) => b.mtime - a.mtime);
+  if (cacheable) listCache = { at: Date.now(), key, limit, items };
+  return items;
+}
+
+/** 精确按稳定 id（agy:<conversationId> 或 agy:app:<conversationId>）查磁盘最新状态，不依赖列表缓存和窗口上限 */
+export function findAgySessionFresh(stableId: string, roots?: AgySessionRootsInput): { meta: AgyMeta; path: string } | null {
+  const parsed = parseAgyStableId(stableId);
+  if (!parsed) return null;
+  const resolvedRoots = resolveAgyRoots(roots);
+  const matched = resolvedRoots.find(([source]) => source === parsed.source);
+  if (!matched) return null;
+  const [source, root] = matched;
   let path: string;
-  try { path = transcriptPathFor(root, conversationId); } catch { return null; }
+  try { path = transcriptPathFor(root, parsed.conversationId); } catch { return null; }
   if (!existsSync(path)) return null;
   try {
-    const meta = inspectAgySessionFile(path, conversationId, root);
+    const meta = inspectAgySessionFile(path, parsed.conversationId, root, source);
     if (meta.cwd && isWithinDataDir(meta.cwd, DATA)) return null;
     return { meta, path };
   } catch {
@@ -561,8 +616,8 @@ export function findAgySessionFresh(stableId: string, root = agyRootDir()): { me
   }
 }
 
-export function agySessionPath(stableId: string, root = agyRootDir()): string {
-  const found = findAgySessionFresh(stableId, root);
+export function agySessionPath(stableId: string, roots?: AgySessionRootsInput): string {
+  const found = findAgySessionFresh(stableId, roots);
   if (found) return found.path;
   throw new Error("Antigravity 会话不存在（刷新后再试）");
 }

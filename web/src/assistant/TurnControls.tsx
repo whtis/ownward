@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postResult } from "../api.ts";
 import { t } from "../i18n.ts";
-import { decisionsFor, refreshPending } from "../state/decisions.ts";
+import { refreshPending } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
 import { formatTime } from "../time.ts";
@@ -11,7 +11,7 @@ import { activeTurnHeadline, activeTurnMeta, stepRowVerb } from "./turn-progress
 
 const WAIT_RETRY_MS = 5_000;
 
-export function TurnControls({ state, control }: { state: AssistantState; control: AssistantTurnControl }) {
+export function TurnControls({ state, control, hasDecision }: { state: AssistantState; control: AssistantTurnControl; hasDecision: boolean }) {
   const { active, queued, stalled } = control;
   const [confirmId, setConfirmId] = useState<string>();
   const [stopId, setStopId] = useState<string>();
@@ -21,7 +21,6 @@ export function TurnControls({ state, control }: { state: AssistantState; contro
   const [stepsOpen, setStepsOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const posting = useRef(false);
-  const hasDecision = !!active?.sessionId && decisionsFor(active.sessionId).length > 0;
   const waitKey = active?.waiting && stopId !== active.commandId && !hasDecision
     ? `${active.commandId}:${active.sessionId || ""}`
     : "";

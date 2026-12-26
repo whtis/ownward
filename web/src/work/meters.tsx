@@ -2,6 +2,7 @@
 // ctx 窗口：优先使用 provider 回报的真实 ctxWindow（Claude / Antigravity / CodeBuddy / pi 均支持）；
 // 未回报窗口时仅 Claude 按模型名估算（haiku 200k，其余 1M），其余引擎只展示绝对 token 不硬猜百分比。
 import { signal } from "@preact/signals";
+import { useEffect } from "preact/hooks";
 import { getJSON } from "../api.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
@@ -55,7 +56,7 @@ function hasAccountQuota(provider: string): provider is "claude" | "codex" {
   return provider === "claude" || provider === "codex";
 }
 
-/** /api/usage 只有两家账号的已用比例。自动、未接入或无数据时不借用另一家的窗口。 */
+/** 两家账号级额度。AGY 按模型组单独展示。自动、未接入或无数据时不借用另一家的窗口。 */
 export function quotaWindows(u: UsageResponse | null | undefined, provider: string): UsageWindow[] {
   if (!u || u.ok === false || !hasAccountQuota(provider)) return [];
   const windows = u[provider]?.windows;
@@ -69,7 +70,30 @@ function windowLabel(label: string) {
   return days ? t("{0}天", days[1]) : t(label);
 }
 
+type AgyQuotaComp = typeof import("./AgyQuota.tsx").AgyQuota;
+const agyQuotaComp = signal<AgyQuotaComp | null>(null);
+const agyQuotaErr = signal(false);
+let agyQuotaLoading: Promise<void> | undefined;
+
+function loadAgyQuota() {
+  if (agyQuotaComp.value || agyQuotaLoading) return;
+  agyQuotaErr.value = false;
+  agyQuotaLoading = import("./AgyQuota.tsx")
+    .then((m) => { agyQuotaComp.value = m.AgyQuota; })
+    .catch(() => { agyQuotaErr.value = true; })
+    .finally(() => { agyQuotaLoading = undefined; });
+}
+
+function LazyAgyQuota({ sidebar = false }: { sidebar?: boolean }) {
+  useEffect(() => { if (!agyQuotaComp.value) loadAgyQuota(); }, []);
+  const Comp = agyQuotaComp.value;
+  if (Comp) return <Comp sidebar={sidebar} />;
+  if (agyQuotaErr.value) return <span class="nx-dim">{t("额度刷新失败")}</span>;
+  return <span class="nx-dim">{t("加载中…")}</span>;
+}
+
 export function UsagePill({ provider, quiet }: { provider: string; quiet?: boolean }) {
+  if (provider === "agy") return <LazyAgyQuota />;
   const ws = quotaWindows(usage.value, provider);
   if (!ws.length) return quiet ? null : <span class="nx-dim">—</span>;
   const worst = Math.max(...ws.map((w) => w.percent));
@@ -80,6 +104,7 @@ export function UsagePill({ provider, quiet }: { provider: string; quiet?: boole
 
 export function QuotaBars({ provider }: { provider: string }) {
   if (!provider) return <span>{t("跟随角色")}</span>;
+  if (provider === "agy") return <LazyAgyQuota sidebar />;
   if (!hasAccountQuota(provider)) return <span>{t("暂无额度数据")}</span>;
   const u = usage.value;
   const ws = quotaWindows(u, provider);

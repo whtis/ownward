@@ -131,8 +131,9 @@ export function SplitHandle({
       onCommit(def);
       applyWidth(host, def);
     } else {
+      // 偏好恢复默认值，当前布局仍须给正文留宽。偏好原本就是默认值时不会触发重绘。
       const next = resetPaneWidth(pane);
-      applyWidth(host, next);
+      applyWidth(host, Math.min(next, max));
     }
   };
 

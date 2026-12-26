@@ -17,6 +17,7 @@ import "./work/gaps.css";
 import "./work/collaboration.css";
 import "./new/new.css";
 import "./today/today.css";
+import "./today/compare.css";
 import "./today/memory-review.css";
 import "./calendar/calendar.css";
 import "./settings/settings.css";

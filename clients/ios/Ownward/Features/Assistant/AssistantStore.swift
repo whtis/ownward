@@ -44,6 +44,18 @@ final class AssistantStore {
     var workAvailable = false
     var pendingIds: Set<String> = []
     private var generation = 0
+    private var visit = 0
+    private var handoffAction: String?
+
+    func cancelHandoff() {
+        visit += 1
+        handoffAction = nil
+    }
+
+    var handoffTarget: String? {
+        guard let thread, let state, error == nil, workAvailable, !sending else { return nil }
+        return singleHandoffTarget(thread, state, action: handoffAction)
+    }
     private let workOrder = WorkSnapshotOrder(polling: true)
     private var seenOnOpen = false
     private var resendKeys: [String: String] = [:]
@@ -59,7 +71,8 @@ final class AssistantStore {
     /// 「提交」按卡 id 记住 clientMutationId：没回包再点一次复用，成功才删（跨页面进出也留着，web answerIds 同口径）
     static var answerIds: [String: String] = [:]
 
-    init(client: OwnwardClient, focusKey: String) {
+    init(client: OwnwardClient, focusKey: String, justSent: Bool = false) {
+        handoffAction = justSent ? focusKey : nil
         self.client = client
         self.focusKey = focusKey
     }
@@ -75,15 +88,18 @@ final class AssistantStore {
     func answer(_ card: AssistantAskUser) async {
         let p = picks(for: card)
         guard card.answer == nil, !askSending.contains(card.id), !askSent.contains(card.id), askComplete(card, p) else { return }
+        cancelHandoff()
+        let current = visit
         askSending.insert(card.id)
         defer { askSending.remove(card.id) }
         let list = askPickList(card, p)
         let cid = Self.answerIds[card.id] ?? mutationId()
         Self.answerIds[card.id] = cid
         do {
-            let r = try await client.assistantSend(text: askAnswerText(card, list), clientMutationId: cid, answers: (askId: card.id, picks: list))
+            let r = try await client.assistantSend(text: askAnswerText(card, list), clientMutationId: cid, threadId: thread?.key, answers: (askId: card.id, picks: list))
             if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
             Self.answerIds[card.id] = nil
+            if visit == current && !askAlreadyAnswered(r.msg) { handoffAction = r.id }
             askSent.insert(card.id)
             notice = askAlreadyAnswered(r.msg) ? tr("这张卡已经答过了", "This card was already answered") : tr("已提交", "Submitted")
             Haptics.success()
@@ -148,14 +164,14 @@ final class AssistantStore {
 
     func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil) async -> Bool {
         guard !sending else { return false }
+        cancelHandoff()
+        let current = visit
         sending = true
         defer { sending = false }
         do {
             let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId, engine: engine, images: images, uploadScope: uploadScope)
             if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
-            if resetsAssistantContext(text, hasAttachments: !images.isEmpty || uploadScope != nil) {
-                notice = tr("主助手上下文已重置，这里的消息仍保存在原会话。", "Assistant context reset. This chat keeps its message history.")
-            }
+            if visit == current { handoffAction = r.id }
             Haptics.success()
             await refresh()
             return true
@@ -202,8 +218,12 @@ final class AssistantStore {
     }
 
     func choose(askId: String, roleId: String) async {
+        cancelHandoff()
+        let current = visit
         do {
             let r = try await client.assistantChoose(askId: askId, roleId: roleId)
+            _ = try r.requireOk()
+            if visit == current { handoffAction = askId }
             notice = r.msg.isEmpty ? tr("已派出", "Dispatched") : r.msg
             Haptics.success()
         } catch { notice = error.userMessage; Haptics.error() }

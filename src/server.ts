@@ -31,6 +31,7 @@ import { routeLocalFiles } from "./local-files.ts";
 import { routePlugins } from "./plugins/loader.ts";
 import { routePortfolio } from "./portfolio/index.ts";
 import { highRiskMode, type HighRiskMode } from "./approval.ts";
+import { privateGatePolicy, privateGateScript, privateShareViewer, shareLoginResponse } from "./share-viewer.ts";
 
 /** 前端（web/，Preact + Bun 打包）的构建产物；见 scripts/build-web.ts。它就是 / */
 export const WEB_DIST = join(ROOT, "web", "dist");
@@ -502,7 +503,13 @@ export function browserApprovalDenial(req: Request): string | null {
 export function isBrowserApprovalRequest(req: Request): boolean { return browserApprovalDenial(req) === null; }
 
 function todayHumanWrite(path: string) {
-  return path === "/api/today/memory-review" || path === "/api/memory/goals/confirm" || path === "/api/today/runner-recheck";
+  return path === "/api/today/dispatch-queue"
+    || path === "/api/today/comparisons"
+    || path === "/api/today/memory-review"
+    || path === "/api/today/memory-triage/undo"
+    || path === "/api/today/memory-triage/run"
+    || path === "/api/memory/goals/confirm"
+    || path === "/api/today/runner-recheck";
 }
 
 /** 只许人调用的写接口：作答审批、切审批档位 / 全部放行、往任务里记「用户的决定」、点决策卡。
@@ -649,7 +656,7 @@ function escGateAttr(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function renderSharePrivateDeniedHtml(text: string): string {
+function renderSharePrivateDeniedHtml(text: string, crossSite: boolean): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -664,8 +671,10 @@ function renderSharePrivateDeniedHtml(text: string): string {
   <main>
     <div class="badge">私密分享 · 仅本人</div>
     <h1>${escGateAttr(text)}</h1>
-    <p>此链接仅限已登录工作台的本人查看，不提供对外访问凭证入口。如需分享给他人，请在工作台「资料库 → 分享」将其切换为「凭码」或「免登」。</p>
+    <p>如果这是你的工作台，请先登录。登录后会自动返回这份分享。</p>
+    <a id="share-login" href="/" style="color:var(--accent)"${crossSite ? " data-resume" : ""}>登录工作台</a>
   </main>
+  <script>${privateGateScript}</script>
 </body>
 </html>`;
 }
@@ -884,12 +893,16 @@ async function tryServeShareRoute(
 
   const cookieHeader = req.headers.get("cookie") || "";
   const passcodeCookie = cookieHeader.match(new RegExp(`(?:^|;\\s*)${SHARE_PASSCODE_COOKIE}=([A-Za-z0-9_.-]+)`))?.[1];
-  const previewMode = url.searchParams.get("preview") === "1";
+  const dest = req.headers.get("sec-fetch-dest");
+  const previewMode = url.searchParams.get("preview") === "1" && !(parsed.mode === "private" && dest === "document");
 
   const resolved = resolveShareRequest(parsed.token, parsed.subPath, {
     ownerAuthed: opts.authed,
     passcodeCookie,
     previewMode,
+    // 只在浏览器顶层使用查看器。Bearer 客户端不一定能把请求头传给子框架。
+    browserDocument: (dest === "document" || (!dest && wantsHtml)) && !req.headers.has("authorization"),
+    publicOrigin: workbenchPublicOrigin(),
     desktop: /\bOwnwardDesktop\//i.test(req.headers.get("user-agent") ?? ""),
     assetGrant: parsed.assetGrant,
     routeMode: parsed.mode,
@@ -899,11 +912,13 @@ async function tryServeShareRoute(
 
   if (resolved.kind === "private-denied") {
     if (wantsHtml) {
-      return new Response(req.method === "HEAD" ? null : renderSharePrivateDeniedHtml(SHARE_PRIVATE_DENIED_TEXT), {
+      // 站外进入时 Strict Cookie 可能未发送。仅允许跨站首跳自动恢复，之后的同源请求不再重试。
+      const crossSite = req.headers.get("sec-fetch-site") === "cross-site";
+      return new Response(req.method === "HEAD" ? null : renderSharePrivateDeniedHtml(SHARE_PRIVATE_DENIED_TEXT, crossSite), {
         status: 401,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
-          "Content-Security-Policy": SHARE_GATE_CSP,
+          "Content-Security-Policy": privateGatePolicy,
           "Cache-Control": "no-store",
           "X-Robots-Tag": "noindex, nofollow",
         },
@@ -980,11 +995,11 @@ async function tryServeShareRoute(
     });
   }
   if (opts.authed) opts.onAuthOk?.();
-  if (req.method === "GET" && resolved.isHtml) {
+  if (req.method === "GET" && (resolved.kind === "private-viewer" || resolved.isHtml)) {
     let hasSensitiveQuery = false;
     for (const [k] of url.searchParams) {
       const kl = k.toLowerCase();
-      if (kl === "code" || kl === "pwd" || kl === "passcode" || kl === "password") {
+      if (kl === "token" || kl === "code" || kl === "pwd" || kl === "passcode" || kl === "password") {
         hasSensitiveQuery = true;
         break;
       }
@@ -1000,24 +1015,8 @@ async function tryServeShareRoute(
       });
     }
   }
+  if (resolved.kind === "private-viewer") return privateShareViewer(resolved.title, req.method === "HEAD", SHARE_GATE_BASE_CSS);
   const cacheControl = resolved.noStore ? "private, no-store" : "private, no-cache, must-revalidate";
-  if (!resolved.noStore && resolved.etag) {
-    const inm = req.headers.get("if-none-match");
-    if (inm) {
-      const matched = inm === "*" || inm.split(",").some((part) => part.trim().replace(/^W\//i, "") === resolved.etag);
-      if (matched) {
-        return new Response(null, {
-          status: 304,
-          headers: {
-            "ETag": resolved.etag,
-            ...(resolved.isHtml ? { "Vary": "User-Agent" } : {}),
-            "Cache-Control": cacheControl,
-            "X-Robots-Tag": "noindex, nofollow",
-          },
-        });
-      }
-    }
-  }
   const headers: Record<string, string> = {
     "Content-Type": resolved.mime,
     "Cache-Control": cacheControl,
@@ -1027,8 +1026,15 @@ async function tryServeShareRoute(
     "X-Frame-Options": resolved.allowFrame ? "SAMEORIGIN" : "DENY",
   };
   if (resolved.etag) headers["ETag"] = resolved.etag;
-  if (resolved.isHtml) headers["Vary"] = "User-Agent";
+  if (resolved.isHtml) headers["Vary"] = parsed.mode === "private" ? "User-Agent, Sec-Fetch-Dest, Accept" : "User-Agent";
   if (resolved.csp) headers["Content-Security-Policy"] = resolved.csp;
+  // 304 也要保留同一份沙箱和嵌入策略，避免 secureResponse 回退到工作台的 DENY。
+  if (!resolved.noStore && resolved.etag) {
+    const inm = req.headers.get("if-none-match") || "";
+    if (inm === "*" || inm.split(",").some(part => part.trim().replace(/^W\//i, "") === resolved.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+  }
   return new Response(req.method === "HEAD" ? null : resolved.bin, { headers });
 }
 
@@ -1166,6 +1172,9 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
               return new Response(req.method === "HEAD" ? null : readFileSync(iconHit.file), { headers });
             }
           }
+          if (!authed && p === "/auth/share" && (req.method === "GET" || req.method === "HEAD")) {
+            return shareLoginResponse(false, req.method === "HEAD", SHARE_GATE_BASE_CSS);
+          }
           if (!authed) {
             // 浏览器引导:?token=xxx 验证通过 → 换 HttpOnly cookie → 跳回干净 URL(令牌不留在地址栏)
             const qt = url.searchParams.get("token") || "";
@@ -1207,6 +1216,9 @@ location.replace(next.href);
         }
       }
 
+      if (p === "/auth/share" && (req.method === "GET" || req.method === "HEAD")) {
+        return shareLoginResponse(true, req.method === "HEAD", SHARE_GATE_BASE_CSS);
+      }
       if (p === "/api/library/files" || p.startsWith("/api/library/files/")) {
         // 本机直连也必须有 daemon 签发的页面会话；分享凭码 Cookie 不代表实例主人。
         const site = req.headers.get("sec-fetch-site");

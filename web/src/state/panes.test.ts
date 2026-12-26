@@ -9,11 +9,13 @@ import {
   clampPaneWidth,
   effectivePaneWidth,
   fitsRightColumn,
+  libraryNavCollapsed,
   paneBounds,
   paneWidth,
   pluginsNavCollapsed,
   railCollapsed,
   resetPaneWidth,
+  setLibraryNavCollapsed,
   setPaneWidth,
   setPluginsNavCollapsed,
   setRailCollapsed,
@@ -114,6 +116,26 @@ describe("panes state & guardrails", () => {
     setPaneWidth("rail", 360);
     expect(shellRailFootprint(true, false)).toBe(366);
     expect(fitsRightColumn(1280 - shellRailFootprint(true, false), DRAWER_FIT_W, CHAT_MIN_W)).toBe(true);
+  });
+
+  test("资料库开合独立于全局导航和插件目录，恢复时保留各页签的列表宽度", () => {
+    expect(libraryNavCollapsed.value).toBe(false);
+    setPaneWidth("notes", 260);
+    setPaneWidth("shares", 362);
+    setPaneWidth("files", 320);
+    setLibraryNavCollapsed(true);
+    libraryNavCollapsed.value = false;
+    syncPanePreferences();
+    expect(libraryNavCollapsed.value).toBe(true);
+    expect(railCollapsed.value).toBe(false);
+    expect(pluginsNavCollapsed.value).toBe(false);
+    setLibraryNavCollapsed(false);
+    setPluginsNavCollapsed(true);
+    syncPanePreferences();
+    expect(libraryNavCollapsed.value).toBe(false);
+    expect(paneWidth("notes")).toBe(260);
+    expect(paneWidth("shares")).toBe(362);
+    expect(paneWidth("files")).toBe(320);
   });
 
   test("plugins nav collapse persists and frees stage space for docked inspector", () => {

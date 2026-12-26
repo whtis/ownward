@@ -52,9 +52,10 @@ fun askShownPicks(card: AssistantAskUser, local: Map<String, List<String>>): Map
     card.answer?.picks?.associate { it.id to it.labels } ?: local
 
 /** 卡上「提交」的 body（与 web AssistantView answer 同形；单测逐字断言）：{text, clientMutationId, answers:{askId, picks}} */
-fun assistantAnswerBody(text: String, clientMutationId: String, askId: String, picks: List<AskUserPick>): JsonObject = buildJsonObject {
+fun assistantAnswerBody(text: String, clientMutationId: String, askId: String, picks: List<AskUserPick>, threadId: String? = null): JsonObject = buildJsonObject {
     put("text", JsonPrimitive(text))
     put("clientMutationId", JsonPrimitive(clientMutationId))
+    if (!threadId.isNullOrBlank()) put("threadId", JsonPrimitive(threadId))
     put("answers", buildJsonObject {
         put("askId", JsonPrimitive(askId))
         put("picks", JsonArray(picks.map { p -> buildJsonObject { put("id", JsonPrimitive(p.id)); put("labels", JsonArray(p.labels.map(::JsonPrimitive))) } }))

@@ -22,6 +22,11 @@ class ApprovalCenter(val client: OwnwardClient) {
         private set
     var disabled by mutableStateOf(false)
         private set
+    var loadFailed by mutableStateOf(false)
+        private set
+    var loaded by mutableStateOf(false)
+        private set
+    private var revision = 0L
     /** 审批 sheet 里每张卡的状态（按 decisionId） */
     var phases by mutableStateOf(mapOf<String, CardPhase>())
         private set
@@ -31,69 +36,106 @@ class ApprovalCenter(val client: OwnwardClient) {
 
     fun permOf(d: Decision): PendingPerm = decisionToPerm(d)
 
-    fun canQuickApprove(d: Decision): Boolean = quickApprovable(d, d.rememberLimit)
+    private fun current(d: Decision): Boolean = d.id.isNotBlank() && items.firstOrNull { it.id == d.id } == d
+    private fun changedMessage() = tr("请求已更新或已处理，请重新核对。", "This request changed or was resolved. Review it again.")
+
+    fun canQuickApprove(d: Decision): Boolean = current(d) && d.workItemId != null && d.id !in inflight &&
+        phases[d.id] !is CardPhase.Submitting && phases[d.id] !is CardPhase.Settled && quickApprovable(d, d.rememberLimit)
 
     internal fun ingest(list: List<Decision>) {
+        revision++
+        loadFailed = false
+        loaded = true
         // 服务端新→旧；条上先露最早等的那条
-        items = list.filter { it.state == "pending" }.sortedBy { it.requestedAt }
-        val ids = items.map { it.id }.toSet()
-        inflight = inflight.intersect(ids)
+        val previous = items.associateBy { it.id }
+        items = list.filter { it.state == "pending" && it.id.isNotBlank() }.distinctBy { it.id }.sortedBy { it.requestedAt }
+        val unchanged = items.filter { previous[it.id] == it }.mapTo(mutableSetOf()) { it.id }
+        inflight = inflight.intersect(unchanged)
+        phases = phases.filterKeys { it in unchanged }
         // 轮询拉到的不提醒（打开 App 时已经在等的，条上看得见），只提醒 SSE 新来的
-        notified = notified + ids
+        notified = notified + items.map { it.id }
     }
 
     suspend fun tick(): Long {
         if (disabled) return 300_000L
+        val request = ++revision
         try {
-            ingest(client.decisions("pending"))
+            val list = client.decisions("pending", limit = 1000)
+            if (request != revision) return 5_000L
+            ingest(list)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            if (request != revision) return 5_000L
             // 老 daemon 没有 /api/decisions：停掉，不每 5s 撞一次 404
             if ((e as? ApiException)?.code == 404) disabled = true
+            loadFailed = !disabled
         }
-        return if (pending.isEmpty()) 20_000L else 5_000L
+        return if (pending.isEmpty() && !loadFailed) 20_000L else 5_000L
     }
 
     /** SSE `decision` 的一帧。返回非空 = 新来的待批，调用方提醒一次（震动 / 提示） */
     suspend fun onDecisionEvent(data: String): Decision? {
         val d = runCatching { AppJson.decodeFromString<Decision>(data) }.getOrNull() ?: return null
+        if (d.id.isBlank()) return null
+        // 相同 ID 的更新也可能换了题目。立即作废旧表单，按新一帧重新拉取归属。
+        if (d.state == "pending") items.find { it.id == d.id }?.let { old ->
+            if (old.subject != d.subject || old.kind != d.kind || old.requestId != d.requestId) markSettled(d.id)
+        }
         return when (val c = barChange(items, notified, d)) {
             is BarChange.Added -> {
-                items = (items + c.d).sortedBy { it.requestedAt }
+                // SSE 是原始 Decision，只有 GET 才有共享 Runner → 话题的归属投影。
+                // 补拉期间和断网时仍可按原 decision.id 作答，不能用 Runner ID 跳转。
+                val provisional = if (c.d.workItemId == "") c.d.copy(workItemId = null) else c.d
+                items = (items + provisional).sortedBy { it.requestedAt }
                 notified = notified + c.d.id
-                if (c.notify) c.d else null
+                tick()
+                if (c.notify) items.find { it.id == c.d.id } else null
             }
             is BarChange.Removed -> {
-                items = items.filter { it.id != c.id }
+                markSettled(c.id)
                 null
             }
-            BarChange.None -> null
+            BarChange.None -> {
+                if (d.state == "decided" || d.state == "expired") revision++
+                null
+            }
         }
     }
 
     /** 胶囊条上的一键批准：只这一次（remember=null）。409 已收敛 = 别处答过了，照样出条 */
     suspend fun quickApprove(d: Decision): String? {
+        if (!current(d)) return changedMessage()
         if (!canQuickApprove(d)) return tr("这条要打开看过再答", "Open this one and review it before answering")
         inflight = inflight + d.id
         return try {
             client.decide(d.id, decideBody("allow"))
-            items = items.filter { it.id != d.id }
+            if (!current(d)) return null
+            markSettled(d.id)
             null
         } catch (e: Exception) {
+            if (current(d)) inflight = inflight - d.id
             if (e is CancellationException) throw e
-            if ((e as? ApiException)?.errorCode == "DECISION_ALREADY_SETTLED") { items = items.filter { it.id != d.id }; null }
-            else { inflight = inflight - d.id; e.message ?: tr("操作失败", "Action failed") }
+            if (!current(d)) return null
+            if ((e as? ApiException)?.errorCode == "DECISION_ALREADY_SETTLED") { markSettled(d.id); null }
+            else e.message ?: tr("操作失败", "Action failed")
         }
     }
 
     /** 会话页直接完成作答后同步移除（不等下一次轮询/SSE） */
     fun markSettled(id: String) {
+        revision++
         items = items.filter { it.id != id }
         inflight = inflight - id
+        phases = phases - id
     }
 
     /** 审批 sheet 里的卡：与会话页同一个状态机（nextPhase）、同一个入口（POST /api/decisions/:id） */
     suspend fun submit(d: Decision, choice: String, answer: String, remember: String) {
+        if (d.id in inflight) return
+        if (!current(d)) {
+            if (items.any { it.id == d.id } && d.id !in phases) phases = phases + (d.id to CardPhase.Error(changedMessage()))
+            return
+        }
         val cur = phases[d.id] ?: CardPhase.Idle
         val started = nextPhase(cur, CardEvent.Submit(choice))
         if (started === cur) return
@@ -104,10 +146,21 @@ class ApprovalCenter(val client: OwnwardClient) {
         } catch (e: ApiException) {
             CardEvent.Fail(e.code, e.errorCode, e.message ?: "", decisionFromErrorBody(e.body), now)
         } catch (e: Exception) {
-            if (e is CancellationException) throw e
+            if (e is CancellationException) {
+                if (phases[d.id] === started) phases = phases - d.id
+                throw e
+            }
             CardEvent.Fail(0, null, e.message ?: "", null, now)
         }
-        phases = phases + (d.id to nextPhase(phases[d.id] ?: started, ev))
+        if (!current(d) || phases[d.id] !== started) return
+        phases = phases + (d.id to nextPhase(started, ev))
         // 答过的卡灰着留一会儿让人看到结果，下一轮 tick / SSE 把它收走
     }
 }
+
+internal val Decision.pendingKey: String
+    get() = when (workItemId) {
+        null -> "unmapped:" + sessionId.ifBlank { taskId.ifBlank { id } }
+        "" -> sessionId.ifBlank { taskId }
+        else -> workItemId
+    }

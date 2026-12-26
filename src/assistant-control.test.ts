@@ -179,7 +179,7 @@ test("paused org-main can withdraw its exact unsent message and drain an old res
   const importPath = (file: string) => JSON.stringify(join(import.meta.dir, file));
   const script = `
     import { expect, test } from "bun:test";
-    import { mkdirSync, readFileSync, writeFileSync } from "fs";
+    import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "fs";
     import { join } from "path";
     import { cfg, DATA } from ${importPath("util.ts")};
     import { createBreaker } from ${importPath("heartbeat-breaker.ts")};
@@ -326,6 +326,62 @@ test("paused org-main can withdraw its exact unsent message and drain an old res
       expect(stored.filter((m) => m.resendOf === original.id)).toMatchObject([{ id: retried.body.id, text: full, images: original.images }]);
       await complete(retried.body.id);
       expect(executed).toBe(2);
+
+      // 两个显式新建的会话共用默认引擎，实际 Runner 命令必须分属不同 session。
+      const { useOrgMainDepsForTest } = await import(${importPath("org-main.ts")});
+      useOrgMainDepsForTest({
+        vaultRoot: () => DATA, grant: async () => {},
+        createSession: async input => new SessionRepository(DATA).reserve(input),
+      });
+      const startA = { newThread: true, clientMutationId: "open-a", text: "甲", images: [{ media_type: "image/png", data: png }] };
+      const [a, b] = await Promise.all([post(send, startA), post(send, { newThread: true, clientMutationId: "open-b", text: "乙" })]);
+      expect(a.status).toBe(200);
+      expect(b.status).toBe(200);
+      const aId = a.body.id, bId = b.body.id;
+      expect(aId).not.toBe(bId);
+      expect((await post(send, startA)).body.id).toBe(aId);
+      for (const body of [{ newThread: "true" }, { newThread: true, threadId: aId }, { newThread: true, resendOf: aId },
+          { newThread: true, answers }, { newThread: true, text: "/clear" }, { threadId: bId, resendOf: aId }]) {
+        expect((await post(send, { text: "错误归属", ...body })).status).toBe(400);
+      }
+      const sessionFor = messageId => waitFor(() => bridge.list().find(c => c.terminal && c.clientMutationId === "assistant:" + messageId)?.sessionId);
+      const [sessionA, sessionB] = await Promise.all([sessionFor(aId), sessionFor(bId)]);
+      expect(new Set([session.id, sessionA, sessionB]).size).toBe(3);
+      const { resolveDecisionNotifyTarget } = await import(${importPath("kernel/approval/service.ts")});
+      const taskA = bridge.list(sessionA).find(c => c.clientMutationId === "assistant:" + aId).taskId;
+      expect(await resolveDecisionNotifyTarget({ id: "approval-a", taskId: taskA, sessionId: sessionA }))
+        .toMatchObject({ threadId: aId, itemId: "as:" + aId });
+      const follow = await post(send, { threadId: bId, text: "继续乙" });
+      expect(await sessionFor(follow.body.id)).toBe(sessionB);
+      const byThread = id => fetch(base + "/api/assistant?threadId=" + id, { headers: auth }).then(r => r.json());
+      const question = { id: "ask-a", role: "assistant", replyTo: aId, ts: at, text: "选择", askUser: { ...ask, id: "q-a" } };
+      appendFileSync(thread, JSON.stringify(question) + "\\n");
+      expect((await byThread("q-a")).messages[0].id).toBe(aId);
+      const choice = { answers: { ...answers, askId: "q-a" } };
+      expect((await post(send, { ...choice, threadId: bId })).status).toBe(400);
+      const answered = await post(send, choice);
+      expect(await sessionFor(answered.body.id)).toBe(sessionA);
+      const retry = await post(send, { resendOf: aId, text: "重发甲" });
+      expect(await sessionFor(retry.body.id)).toBe(sessionA);
+      const messagesA = (await byThread(aId)).messages;
+      expect(messagesA.filter(m => m.role === "user").map(m => m.id)).toEqual([aId, answered.body.id, retry.body.id]);
+      expect(messagesA.find(m => m.id === retry.body.id)).toMatchObject({ threadId: aId, isolated: true, images: messagesA[0].images });
+      expect((await byThread(bId)).messages.filter(m => m.role === "user").map(m => m.id)).toEqual([bId, follow.body.id]);
+      const stageQueued = (threadId, sessionId, id) => {
+        const row = parseQueued(id, [], "assistant:" + id, true);
+        appendFileSync(thread, JSON.stringify({ id, role: "user", ts: at, text: id, threadId, isolated: true }) + "\\n");
+        queue.push(sessionId, row);
+        return row;
+      };
+      const rowA = stageQueued(aId, sessionA, "queue-a");
+      const rowB = stageQueued(bId, sessionB, "queue-b");
+      expect((await byThread(aId)).control.queued).toEqual([{ queueId: rowA.id, messageId: "queue-a" }]);
+      expect((await byThread(bId)).control.queued).toEqual([{ queueId: rowB.id, messageId: "queue-b" }]);
+      expect((await post(control, { action: "withdraw", target: rowA.id })).status).toBe(200);
+      expect(queue.list(sessionA)).toEqual([]);
+      expect(queue.list(sessionB)).toEqual([rowB]);
+      queue.remove(sessionB, rowB.id);
+      useOrgMainDepsForTest(null);
 
       const { command: durable } = bridge.reserve({ taskId: "org", sessionId: session.id, providerId: "claude", kind: "send-input", serializedInput: "{}", clientMutationId: "assistant:durable" });
       const identity = { commandId: durable.commandId, runId: durable.runId, sessionId: durable.sessionId, providerId: durable.providerId };

@@ -17,7 +17,7 @@ import { DecisionKeys } from "../work/DecisionKeys.tsx";
 import type { ActionView, DecisionView } from "../types.ts";
 import { ActionCard } from "./ActionCard.tsx";
 import { Card, Mono, SectionHead, Times } from "./bits.tsx";
-import { MemoryReview, MemoryReceipt } from "./MemoryReview.tsx";
+import { MemoryBriefingCard, MemoryReview, MemoryReceipt } from "./MemoryReview.tsx";
 import { FollowUp } from "./FollowUp.tsx";
 import { ConfirmButton } from "./ConfirmButton.tsx";
 import { cardGlyph, decisionKeyState, decisionTitle, decisionWhy, familyCount, itemHeadline, memoryGroup, needsBreakdown, prunePicked, snoozeUntilTomorrowMin, type BatchState, type DecisionX, type NeedCard, type NeedsSummary, type WorkItemX } from "./model.ts";
@@ -38,7 +38,7 @@ function DecisionCard({ d, item }: { d: DecisionView; item: WorkItemX | null }) 
     <Card glyph={d.kind === "question" ? "half" : d.kind === "signoff" ? "diamond" : "lock"} dataKind="decision"
       title={<>{t(tt.lead, ...tt.args)}{tt.body && <> <Mono>{tt.body}</Mono></>}{item && familyCount(item) > 1 && <Times n={familyCount(item)} />}</>}
       why={why.map((p) => (/^第 \d+ 轮$/.test(p) ? t("第 {0} 轮", p.replace(/\D/g, "")) : p === "高危" ? t("高危") : p)).join(dot)}
-      acts={ph.k === "settled" ? <span class="nx-td-settled" role="status">{settledText(ph, ago(ph.at), t)}</span> : <>{/* 老 daemon 没给 rememberLimit：当 none（「本任务」灰掉），不让 keyTarget 退回默认档 */}<DecisionKeys decision={{ ...dx, rememberLimit: dx.rememberLimit || "none" }} size="sm" /><OpenLink id={item?.id || d.taskId} /></>}>
+      acts={ph.k === "settled" ? <span class="nx-td-settled" role="status">{settledText(ph, ago(ph.at), t)}</span> : <>{/* 老 daemon 没给 rememberLimit：当 none（「本任务」灰掉），不让 keyTarget 退回默认档 */}<DecisionKeys decision={{ ...dx, rememberLimit: dx.rememberLimit || "none" }} size="sm" />{d.workItemId === null ? <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ tab: "today", todayView: "board", item: null })}>{t("会话看板")}</button> : <OpenLink id={d.workItemId || item?.id || d.taskId} />}</>}>
       {d.kind === "signoff" && d.subject.question && d.subject.question !== d.subject.brief && <div class="nx-td-detail">{d.subject.question}</div>}
       {d.kind === "signoff" && !item && <details class="nx-td-request-source"><summary>{t("请求来源")}</summary><code>{d.taskId}</code></details>}
       {d.kind !== "signoff" && ks.sessionWhy && ph.k !== "settled" && <div class="nx-td-note">{t(ks.sessionWhy)}</div>}
@@ -185,7 +185,7 @@ export function NeedsYou({ summary, loading, error, boardError, initialLimit }: 
         : c.kind === "item" ? <ItemCard key={c.key} c={c} />
         : <ActionCard key={c.key} a={c.a} glyph={cardGlyph(c)} multi={multi && canBatch(c.a)} picked={live.has(c.a.id)} onPick={(on) => pick(c.a.id, on)} />)}
       {limited && !multi && <button type="button" class="nx-btn sm ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? t("收起其余事项") : t("展开其余 {0} 项", cards.length - initialLimit!)}</button>}
-      {memory.length > 0 && <MemoryReview actions={memory} />}
+      {memory.length > 0 ? <MemoryReview actions={memory} /> : <MemoryBriefingCard />}
       <MemoryReceipt />
       {!loading && <Fold id="pr" label={failedChecks ? "PR（有检查未通过）" : "PR"} n={prs.length}>{prs.map((it) => <PrCard key={it.id} it={it} quiet />)}</Fold>}
       {!loading && (

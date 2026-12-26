@@ -9,14 +9,14 @@
 // 它们不在会话 pending[] 里，从 GET /api/decisions?state=pending 补进来。/api/state.approval.oneAtATime=false 时这件事的 pending 全叠着画。
 // 头部右侧的预审芯片、「为什么问你」末尾的「Codex 预审：…」只在 Decision 带 precheck 时画（只是参考）；脚注「已通知手机 · HH:mm」看 notified。
 import { signal } from "@preact/signals";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useContext, useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
-import { decisionsFor, firstPendingFor, phaseOf, resetPhase, signoffsFor, submitDecision } from "../state/decisions.ts";
+import { firstPendingFor, phaseOf, resetPhase, signoffsFor, submitDecision } from "../state/decisions.ts";
 import { session } from "../state/session.ts";
 import { approvalOneAtATime } from "../state.ts";
 import { ageText, formatTime } from "../time.ts";
-import type { PendingItem } from "../types.ts";
-import { DecisionKeys, pressKey } from "./DecisionKeys.tsx";
+import type { DecisionView, PendingItem } from "../types.ts";
+import { DecisionGuard, DecisionKeys, pressKey } from "./DecisionKeys.tsx";
 import { dockFootnote, dockKeys, dockQueue, dockTitle, isLongBody, keyTarget, notifiedText, pendingBody, pendingFromDecision, pendingKind, precheckChip, questionOf, riskChip, settledText, whyText, type CardPhase } from "./decision-model.ts";
 // dock.css 由 work/WorkPage.tsx 静态带进 main.css：Dock 同时被 main 与面板 chunk 引用，会被打包器提成共享 chunk，
 // 跟着进共享 chunk 的 CSS 没有任何 js / html 引用、浏览器不会加载（release 的 build.test 也不许出现 chunk-*.css）
@@ -94,7 +94,7 @@ function Foot({ notes, p }: { notes: string[]; p: PendingItem }) {
 }
 
 /** 拍板：标题已在头部；正文只有「为什么问你」（来源的理由），键是选项 +「搁置」 */
-function Signoff({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: () => void }) {
+function Signoff({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: (phase: CardPhase) => void }) {
   const ph = phaseOf(id), why = whyText(p, t);
   return (
     <>
@@ -106,7 +106,8 @@ function Signoff({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: strin
   );
 }
 
-function Approval({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: () => void }) {
+function Approval({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: (phase: CardPhase) => void }) {
+  const guard = useContext(DecisionGuard);
   const ph = phaseOf(id), busy = ph.k === "submitting";
   const body = pendingBody(p), long = isLongBody(body);
   const [open, setOpen] = useState(!long), [more, setMore] = useState(false);
@@ -136,7 +137,7 @@ function Approval({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: stri
                 <div class="nx-dock-menu" role="menu" aria-label={t("记住更久")}>
                   {keys.more.map((k) => (
                     <button key={k.act} type="button" role="menuitem" class="nx-dock-menu-item" data-act={k.act} disabled={busy || k.disabled} title={k.why ? t(k.why) : undefined}
-                      onClick={() => { setMore(false); void pressKey(id, k, onDecided); }}>
+                      onClick={() => { setMore(false); void pressKey(id, k, onDecided, guard); }}>
                       <span>{t(k.label)}</span>{k.why && <span class="nx-dock-menu-why">{t(k.why)}</span>}
                     </button>
                   ))}
@@ -152,12 +153,13 @@ function Approval({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: stri
   );
 }
 
-function Question({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: () => void }) {
+function Question({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: (phase: CardPhase) => void }) {
+  const guard = useContext(DecisionGuard);
   const ph = phaseOf(id), busy = ph.k === "submitting";
   const q = questionOf(p);
   const [picked, setPicked] = useState<string[]>([]);
   const [text, setText] = useState("");
-  const answer = (a: string) => { if (a.trim()) void submitDecision(id, "answer", { answer: a.trim() }).then(() => onDecided?.()); };
+  const answer = (a: string) => { if (a.trim()) void submitDecision(id, "answer", { answer: a.trim() }, guard).then(onDecided); };
   const notes = dockFootnote("none", rest, { mobile, kind: "question" }, t);
   return (
     <>
@@ -187,7 +189,7 @@ function Question({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: stri
             onClick={() => text.trim() ? answer(text) : answer(picked.join("、"))}>
             {busy && ph.k === "submitting" && ph.choice === "answer" ? t("提交中…") : t("回答")}{q.multiSelect && picked.length && !text.trim() ? ` (${picked.length})` : ""}{!mobile && <kbd class="nx-kbd" aria-hidden="true">⏎</kbd>}
           </button>
-          <button type="button" class="nx-btn ghost" data-act="deny" disabled={busy} title={t("不回答，告诉 agent 你跳过了这个问题")} onClick={() => void submitDecision(id, "deny", { answer: text }).then(() => onDecided?.())}>{t("跳过")}{!mobile && <kbd class="nx-kbd" aria-hidden="true">esc</kbd>}</button>
+          <button type="button" class="nx-btn ghost" data-act="deny" disabled={busy} title={t("不回答，告诉 agent 你跳过了这个问题")} onClick={() => void submitDecision(id, "deny", { answer: text }, guard).then(onDecided)}>{t("跳过")}{!mobile && <kbd class="nx-kbd" aria-hidden="true">esc</kbd>}</button>
         </div>
       )}
       <ErrLine ph={ph} id={id} />
@@ -199,10 +201,13 @@ function Question({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: stri
 /** 这件事（会话 id）的请求坞：没有待处理的就什么都不画。C 的 Item 把它放在对话与输入框之间。
  *  待处理 = 会话 DTO 的 pending[]（Runner 审批 / 提问）+ 这件事的 pending 拍板（GET /api/decisions）。
  *  oneAtATime（缺省）：按 at 最早的一条画坞、其余只报个数；关掉时全部叠着画、各自带键 */
-export function Dock({ sessionId, includeDecisions = false, onDecided }: { sessionId: string; includeDecisions?: boolean; onDecided?: () => void }) {
+export function Dock({ sessionId, decisions, onDecided }: (
+  { sessionId: string; decisions?: never } | { sessionId?: never; decisions: DecisionView[] }
+) & { onDecided?: (phase: CardPhase) => void }) {
   const sv = session.value;
-  const runner: PendingItem[] = sv && sv.id === sessionId && sv.dev ? sv.dev.pending || [] : [];
-  const extraSource = includeDecisions ? decisionsFor(sessionId) : signoffsFor(sessionId);
+  // 助手只复用原话题的 Decision 队列，不能拼进共享 Runner 会话中其他轮的请求。
+  const runner: PendingItem[] = sessionId && sv && sv.id === sessionId && sv.dev ? sv.dev.pending || [] : [];
+  const extraSource = decisions ?? signoffsFor(sessionId);
   const pending = [...runner, ...extraSource.filter((d) => !runner.some((p) => p.decisionId === d.id)).map(pendingFromDecision)];
   const mobile = dockMobile.value;
   if (!approvalOneAtATime() && pending.length > 1) {
@@ -215,7 +220,8 @@ export function Dock({ sessionId, includeDecisions = false, onDecided }: { sessi
 }
 
 /** 一张坞：一条 Decision 的三段 + 键盘（Enter 允许一次 / Esc 拒绝·跳过·搁置）。focus：出现 / 换到下一条时焦点落到第一个键 */
-function DockCard({ p: current, rest, mobile, focus, onDecided }: { p: PendingItem; rest: number; mobile: boolean; focus: boolean; onDecided?: () => void }) {
+function DockCard({ p: current, rest, mobile, focus, onDecided }: { p: PendingItem; rest: number; mobile: boolean; focus: boolean; onDecided?: (phase: CardPhase) => void }) {
+  const guard = useContext(DecisionGuard);
   const id = current.decisionId || "";
   const ph = id ? phaseOf(id) : null;
   const ref = useRef<HTMLElement>(null);
@@ -239,13 +245,13 @@ function DockCard({ p: current, rest, mobile, focus, onDecided }: { p: PendingIt
     if (cur.k === "submitting" || cur.k === "settled") return;
     if (e.key === "Escape") {
       e.preventDefault(); e.stopPropagation();
-      void submitDecision(id, "deny", {}).then(() => onDecided?.());
+      void submitDecision(id, "deny", {}, guard).then(onDecided);
       return;
     }
     // Enter = 允许一次；输入框里（提问答复）和按钮 / 链接上让浏览器自己来（焦点在「本任务」上按 Enter 是点按，不是快捷键）；拍板没有「允许」
     if (e.key === "Enter" && !inField && tgt.tagName !== "BUTTON" && tgt.tagName !== "A" && kind !== "question" && kind !== "signoff") {
       e.preventDefault(); e.stopPropagation();
-      void submitDecision(id, "allow", {}).then(() => onDecided?.());
+      void submitDecision(id, "allow", {}, guard).then(onDecided);
     }
   };
   return (

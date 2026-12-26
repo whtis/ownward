@@ -571,7 +571,35 @@ struct DecisionOutcome: Decodable, Sendable, Equatable {
     var note: String?
 }
 
+/// 旧服务没有 workItemId，可以回退任务 ID。显式 null 表示共享 Runner 的来源不可证，不能猜话题。
+enum DecisionOwner: Decodable, Sendable, Equatable {
+    case legacy, unmapped, item(String)
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let id = try? container.decode(String.self), !id.isEmpty { self = .item(id) }
+        else { self = .unmapped }
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: DecisionOwner.Type, forKey key: Key) throws -> DecisionOwner {
+        guard contains(key) else { return .legacy }
+        return try decodeIfPresent(type, forKey: key) ?? .unmapped
+    }
+}
+
 struct Decision: Decodable, Sendable, Equatable {
+    var workItemId: DecisionOwner = .legacy
+    /// 看板和徽标按同一会话计数。缺失的话题归属只用作分组，不能作为路由。
+    var pendingKey: String {
+        let sid = sessionId.isEmpty ? taskId : sessionId
+        switch workItemId {
+        case .legacy: return sid
+        case .item(let id): return id
+        case .unmapped: return "unmapped:" + (sid.isEmpty ? id : sid)
+        }
+    }
     @Defaulted var id: String
     @Defaulted var taskId: String
     @Defaulted var sessionId: String
@@ -697,7 +725,13 @@ struct WorkRoomInfo: Decodable, Sendable, Equatable, Hashable {
     }
 }
 
+struct WorkFamily: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var key: String
+}
+
 struct WorkItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    var decisionIds: [String]? = nil
+    var family: WorkFamily? = nil
     var id: String
     @Defaulted var kind: String          // task | thread | ask | pr
     @Defaulted var title: String         // 人的原话（workItemTitle）
@@ -882,6 +916,11 @@ struct WorkItemDetail: Decodable, Sendable, Equatable {
     @Defaulted var final: String
 }
 
+/// 任务详情只取服务端明确给出的原话题。旧服务没有此字段时不按任务标题或最近聊天猜测。
+struct AssistantThreadOrigin: Decodable, Sendable, Equatable {
+    @Defaulted var threadId: String
+}
+
 /// GET /api/work/items/:id（src/workbench.ts workItemDetail）：任务 / 线程有 item；as: / pr: 只有 card
 struct WorkItemDetailResponse: Decodable, Sendable, Equatable {
     var item: WorkItemDetail?
@@ -890,6 +929,7 @@ struct WorkItemDetailResponse: Decodable, Sendable, Equatable {
     @Defaulted var report: String
     var thread: WorkThreadSlice?
     var collaboration: CollaborationView? = nil
+    var assistantThread: AssistantThreadOrigin? = nil
 }
 
 // MARK: - 主助手（src/assistant.ts threadState；GET /api/assistant）
@@ -1326,12 +1366,14 @@ struct AgentState: Decodable, Sendable, Equatable {
 /// GET /api/usage：各家订阅额度窗口（src/provider-usage.ts）。窗口按各家实际返回：Claude 5h + 周，
 /// Codex 按套餐（Pro 只有周）；label 已是「5h」「周」这种展示用短标签，resetsAt 是标准 ISO
 struct UsageWindow: Decodable, Sendable, Equatable {
+    var group: String?
     @Defaulted var label: String
     @Defaulted var seconds: Int64
-    @Defaulted var percent: Double
+    var percent: Double?
     var resetsAt: String?
 }
 struct ProviderUsage: Decodable, Sendable, Equatable {
+    var status: String?
     @Defaulted var windows: [UsageWindow]
     var plan: String?
     var fetchedAt: String?
@@ -1339,9 +1381,10 @@ struct ProviderUsage: Decodable, Sendable, Equatable {
 struct ProvidersUsage: Decodable, Sendable, Equatable {
     var claude: ProviderUsage?
     var codex: ProviderUsage?
+    var agy: ProviderUsage?
     /// 会话是谁的引擎就取谁的额度；codebuddy 之类没有额度源返回 nil
     func usage(for provider: String) -> ProviderUsage? {
-        switch provider { case "claude": return claude; case "codex": return codex; default: return nil }
+        switch provider { case "claude": return claude; case "codex": return codex; case "agy": return agy; default: return nil }
     }
 }
 

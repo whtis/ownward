@@ -91,7 +91,16 @@ export function needsYou(items: readonly WorkItemX[] | null | undefined, decisio
   const out: NeedCard[] = [];
   // 工作这一半和轨徽标、工作页是同一个函数（list-model needsYouWork），计数不各算一份
   for (const w of needsYouWork(items as WorkItemX[] | null | undefined, decisions)) {
-    if (w.decision) { out.push({ kind: "decision", key: `d:${w.decision.id}`, d: w.decision, item: w.item }); continue; }
+    if (w.decision) {
+      // 计数归事，原地处理展示发出请求的角色，打开时直达子任务。
+      const d = w.decision;
+      const item = d.workItemId === null ? null : d.workItemId ? items?.find((it) => it.id === d.workItemId) || null
+        : items?.find((it) => it.id === d.taskId || it.id === d.sessionId || it.decisionIds?.includes(d.id))
+        || items?.find((it) => it.links?.sessionId === d.sessionId && it.pending)
+        || w.item;
+      out.push({ kind: "decision", key: `d:${d.id}`, d, item });
+      continue;
+    }
     const it = w.item!;
     if (it.kind === "pr") out.push({ kind: "pr", key: `w:${it.id}`, item: it });
     else out.push({ kind: "item", key: `w:${it.id}`, item: it });
@@ -235,6 +244,8 @@ export function doneToday(items: readonly WorkItemX[] | null | undefined, now: n
   const today = dateOf(now), out: DoneRow[] = [], seen = new Set<string>();
   for (const it of items || []) {
     // PR 卡不是「今天收口的事」（M3）：updatedAt 落在今天的旧 PR、点过不再提醒的 PR 都不算
+    if (it.failed || it.pending || it.nodes.some((n) => n.state === "failed")) continue;
+    if (it.kind === "ask" && it.collaboration?.rootTaskId === it.id) continue;
     if (it.column !== "done" || it.kind === "pr" || it.unjudged || !it.lastAt || !isFamilyLatest(it) || dateOf(it.lastAt) !== today) continue;
     const key = it.kind === "thread" ? it.id : sessionOf(it);
     if (seen.has(key)) continue;

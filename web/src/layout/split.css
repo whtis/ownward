@@ -1,5 +1,15 @@
 /* 全站统一可拖拽分割条（web/DESIGN.md）：10px 隐形热区 + 2px 悬停/拖拽指示线，零阴影、零硬编码色值。 */
 
+.nx-sidebar-toggle {
+  width: 26px;
+  height: 26px;
+  color: var(--text-tertiary);
+  flex: none;
+}
+.nx-sidebar-toggle:hover {
+  color: var(--text-primary);
+}
+
 .nx-split-handle {
   position: absolute;
   top: 0;
@@ -80,6 +90,7 @@ html[data-nx-resizing="true"] iframe {
 }
 
 @media (max-width: 760px) {
+  .nx-sidebar-toggle { display: none; }
   .nx-split-hide-760 { display: none !important; }
 }
 

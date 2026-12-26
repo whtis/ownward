@@ -74,10 +74,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -178,7 +184,7 @@ fun NewPickerSheet(client: OwnwardClient, onPick: (Contact) -> Unit, onDismiss: 
 /* ---------------- 草稿态的一件事页 ---------------- */
 /**
  * 选了主助手 / 角色之后：只有头部 + 输入框，写明发给谁。
- * 主助手 → POST /api/assistant/send {text}；角色 → POST /api/assistant/dispatch-role {roleId, text}。
+ * 主助手 → POST /api/assistant/send {text, newThread:true}；角色 → POST /api/assistant/dispatch-role {roleId, text}。
  * 成功后直接进入返回的会话，返回键回到新建前的位置。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -231,6 +237,8 @@ private fun ConversationComposer(
     name: String,
     snackbar: SnackbarHostState,
     threadKey: String? = null,
+    onEditing: () -> Unit = {},
+    onNewChat: () -> Unit = {},
     onSent: (String?) -> Unit,
 ) {
     var input by rememberSaveable { mutableStateOf("") }
@@ -319,6 +327,15 @@ private fun ConversationComposer(
         val imgs = pendingImages.map { it.second }
         val sc = uploadScope?.takeIf { pendingUploads.isNotEmpty() }
         if ((text.isEmpty() && imgs.isEmpty() && sc == null) || sending || processingAttachment || uploadingCount > 0) return
+        // 新版独立话题中 /new 和 /clear 只在本地开启草稿，不能把旧式分隔符发送到具体话题。
+        if (isAssistant && isAssistantDivider(text, imgs.isNotEmpty() || sc != null)) {
+            input = ""
+            mutationId = null
+            newEngine = null
+            if (threadKey == null) scope.launch { snackbar.showSnackbar(tr("已开启新对话", "Started a new conversation")) }
+            else onNewChat()
+            return
+        }
         if (text.isEmpty() && threadKey == null) {
             scope.launch {
                 snackbar.showSnackbar(
@@ -345,10 +362,7 @@ private fun ConversationComposer(
                     pendingUploads = emptyList()
                     uploadScope = null
                     newEngine = null
-                    if (isAssistant && isAssistantDivider(text, imgs.isNotEmpty() || sc != null)) {
-                        snackbar.showSnackbar(tr("已开启新对话", "Started a new conversation"))
-                        if (threadKey != null) onSent(null)
-                    } else onSent(newCardId(target, r))
+                    onSent(newCardId(target, r))
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -365,10 +379,10 @@ private fun ConversationComposer(
         }
         OwnwardComposer(
             input = input,
-            onInput = { input = it },
+            onInput = { input = it; if (it.isNotEmpty()) onEditing() },
             pendingImages = pendingImages,
             onRemoveImage = { uri -> if (!sending) pendingImages = pendingImages.filterNot { it.first == uri } },
-            onPickImages = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+            onPickImages = { onEditing(); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             canSend = !sending && !processingAttachment,
             busy = sending || processingAttachment,
             placeholder = when {
@@ -380,7 +394,7 @@ private fun ConversationComposer(
             pendingUploads = pendingUploads,
             uploadingCount = uploadingCount,
             onRemoveUpload = if (sending || uploadingCount > 0 || processingAttachment) null else ::removeUpload,
-            onPickFiles = { filePicker.launch(arrayOf("*/*")) },
+            onPickFiles = { onEditing(); filePicker.launch(arrayOf("*/*")) },
         )
     }
 }
@@ -395,6 +409,10 @@ fun AssistantScreen(
     onOpenTask: (String) -> Unit,
     onSelfDispatch: () -> Unit,
     pendingSessionIds: List<String>,
+    approvalCenter: ApprovalCenter,
+    initialAction: String?,
+    onHandoff: (String) -> Unit,
+    onNewChat: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -410,8 +428,43 @@ fun AssistantScreen(
     val thread = remember(st, focusKey) { focusedThread(st, focusKey) }
     val controls = remember(st, thread) { if (thread != null) chatControls(st, thread) else emptyList() }
     val archived = thread?.let { isThreadArchived(it, st) } == true
+    // 只在当前访问响应自己发起的动作。历史深链、返回和后台期间迟到的回执不改变路由。
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var visit by remember { mutableIntStateOf(0) }
+    var handoff by remember(client, focusKey) { mutableStateOf(initialAction) }
+    val submittedHere = visit
+    fun arm(id: String?) {
+        if (submittedHere == visit && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) handoff = id
+    }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) { visit++; handoff = null }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val decisions = approvalCenter.pending.filter { d ->
+        thread != null && when (d.workItemId) {
+            null -> false
+            "" -> controls.any { c -> c.active?.sessionId?.let { it.isNotEmpty() && (it == d.sessionId || it == d.taskId) } == true }
+            else -> d.workItemId == "as:${thread.key}"
+        }
+    }
+    val approvalsReady = approvalCenter.loaded || approvalCenter.disabled
+    LaunchedEffect(st, handoff, decisions, error, approvalsReady) {
+        val state = st ?: return@LaunchedEffect
+        val action = handoff ?: return@LaunchedEffect
+        if (thread == null || !approvalsReady || decisions.isNotEmpty() || error != null) return@LaunchedEffect
+        val target = singleHandoffTarget(thread, state, action) ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (handoff == action && submittedHere == visit) {
+                handoff = null
+                onHandoff(target)
+            }
+        }
+    }
     val status = remember(st, thread, work) { thread?.let { asThreadState(it, st!!, workTaskLookup(work.orEmpty())) } }
-    val canArchive = thread != null && work != null && status?.key in setOf("done", "bad", "warn") &&
+    val canArchive = decisions.isEmpty() && thread != null && work != null && status?.key in setOf("done", "bad", "warn") &&
         !hasActiveLinkedWork(thread, work.orEmpty()) && threadTaskIds(thread).none { it in pendingSessionIds } &&
         work.orEmpty().none { it.id == "as:${thread.key}" && !canArchiveMobileItem(it) }
     LaunchedEffect(client) {
@@ -439,9 +492,9 @@ fun AssistantScreen(
         if (visibleTurnControls(st).isNotEmpty() || st?.busy?.isNotEmpty() == true ||
             st?.activity?.any { it.state == "running" } == true) 1500L else 10_000L
     }
-    LaunchedEffect(thread?.key, work != null) {
+    LaunchedEffect(thread?.key, work != null, approvalsReady) {
         val active = thread ?: return@LaunchedEffect
-        if (archived) return@LaunchedEffect
+        if (archived || !approvalsReady || decisions.isNotEmpty()) return@LaunchedEffect
         val ordinary = chatUnreadIds(active, work.orEmpty(), pendingSessionIds)
         if (ordinary.isNotEmpty()) {
             try { client.workItemsSeen(ordinary) }
@@ -476,18 +529,20 @@ fun AssistantScreen(
             } finally { archiving = false }
         }
     }
-    fun post(block: suspend () -> AssistantResult, okMsg: String) {
+    fun post(block: suspend () -> AssistantResult, okMsg: String, askId: String? = null) {
         scope.launch {
             val r = try { block() } catch (e: ApiException) { AssistantResult(false, e.message ?: "") } catch (e: Exception) { if (e is CancellationException) throw e; AssistantResult(false, e.message ?: "") }
-            snackbar.showSnackbar(if (r.ok) r.msg.ifBlank { okMsg } else r.msg.ifBlank { tr("没发出去", "Not sent") })
+            if (r.ok) arm(askId ?: r.id)
             refresh()
+            snackbar.showSnackbar(if (r.ok) r.msg.ifBlank { okMsg } else r.msg.ifBlank { tr("没发出去", "Not sent") })
         }
     }
 
     val answer: suspend (String, String, List<AskUserPick>) -> Boolean = { askId, text, picks ->
-        val r = try { client.assistantAnswer(text, askId, picks, AskMutationIds.take(askId)) }
+        val r = try { client.assistantAnswer(text, askId, picks, AskMutationIds.take(askId), thread?.key) }
             catch (e: Exception) { if (e is CancellationException) throw e; AssistantResult(false, e.message ?: "") }
         if (r.ok) AskMutationIds.done(askId)
+        if (r.ok && r.msg != ASK_ALREADY_ANSWERED) arm(r.id)
         val note = if (r.ok) (if (r.msg == ASK_ALREADY_ANSWERED) tr("这张卡已经答过了", "This card was already answered") else tr("已提交", "Submitted"))
             else r.msg.ifBlank { tr("没发出去", "Not sent") }
         scope.launch { snackbar.showSnackbar(note) }
@@ -547,7 +602,9 @@ fun AssistantScreen(
                     Text(tr("恢复会话", "Restore chat"))
                 }
             } else if (thread != null && canContinueThread(thread)) {
-                ConversationComposer(client, "assistant", assistantName, snackbar, thread.key) {
+                ConversationComposer(client, "assistant", assistantName, snackbar, thread.key,
+                    onEditing = { visit++; handoff = null }, onNewChat = { onNewChat(assistantName) }) { sent ->
+                    arm(sent?.removePrefix("as:"))
                     scope.launch { following = true; refresh(); listState.scrollToItem(0) }
                 }
             }
@@ -567,6 +624,9 @@ fun AssistantScreen(
         Box(Modifier.fillMaxSize().padding(padding)) {
             LazyColumn(Modifier.fillMaxSize().hazeContent(), state = listState, reverseLayout = true,
                 verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top), contentPadding = PaddingValues(vertical = 12.dp)) {
+                items(decisions.size, key = { "request-" + decisions[it].id }) { i ->
+                    BoardDecision(approvalCenter, decisions[i])
+                }
                 if (controls.isNotEmpty()) item("control") { ThreadControls(client, controls, snackbar) { refresh() } }
                 if (consults.isNotEmpty()) item("consult") {
                     Box(Modifier.padding(horizontal = 16.dp)) { ConsultCard(consults) }
@@ -579,7 +639,7 @@ fun AssistantScreen(
                     val idx = thread.turns.lastIndex - i
                     AssistantTurn(client, thread.turns[idx], idx, assistantName, snapshot, work.orEmpty(), !archived, answer,
                         onOpenTask = onOpenTask,
-                        onChoose = { askId, roleId -> post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched")) },
+                        onChoose = { askId, roleId -> post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched"), askId) },
                         onResend = { message ->
                             post({ client.assistantSend(message.text, "m-" + java.util.UUID.randomUUID(), resendOf = message.id, threadId = thread.key) },
                                 tr("已重发", "Resent"))

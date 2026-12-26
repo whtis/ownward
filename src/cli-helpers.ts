@@ -342,6 +342,13 @@ const COMMAND_HELP: Record<string, string> = {
     "用法: own plugins <list | link <dir> [--id <id>] [--replace] | unlink <id> [--force] | enable <id> | disable <id> | monitors-now>",
     "管理远程 MCP OAuth 连接器状态与本地标准插件（~/.ownward/plugins；支持 plugin / plugins 别名）。",
   ].join("\n"),
+  memory: [
+    "用法:",
+    "  own memory briefing [--days <N>] [--json]                  查看近期记忆自动处理简报与记录",
+    "  own memory triage [--scope work|private|all] [--dry-run] [--json]  按分级规则幂等批处理存量待确认候选",
+    "  own memory undo <id> [--scope work|private] [--restore] [--json]   撤销指定自动处理记录",
+    "  own memory sync-curators [--dry-run] [--json]              同步 work/private 整理员 Shift 提示词",
+  ].join("\n"),
   stage: [
     "用法:",
     "  own stage [--ref <分支>] [--reset] [--ship] [--keep-staging] [--with <id,...>] [--skip-verify] [--no-wait]",
@@ -404,6 +411,7 @@ export function formatHelp(topic?: string): string {
     "",
     "排班、分享与工作区:",
     "  shift <list|run|history|enable|disable>  管理 Shift 定时排班",
+    "  memory <briefing|triage|undo|sync-curators>  管理记忆分级处理与整理员同步",
     "  shares <list|publish|update|rollback|visibility|expire|reset-code|delete>",
     "  git-hygiene [--json] [--notify] [--force]",
     "  worktrees [clean [name...]]         查看或清理 worktree",

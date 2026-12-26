@@ -117,7 +117,7 @@ fun canQuickMarkSeen(it: WorkItem): Boolean =
 /** 点开事项自动消未读判定：仅限普通未读（done、非失败、非 PR），绝不自动消除待处理 */
 fun canAutoMarkSeen(it: WorkItem): Boolean {
     if (it.column != "done") return false
-    if (it.failed) return false
+    if (it.failed || it.pending > 0 || it.nodes.any { node -> node.state == "failed" }) return false
     if (it.kind == "pr" || it.aged == "pr") return false
     return !it.seen || it.manualUnread
 }
@@ -158,7 +158,7 @@ fun unseenDone(g: WorkGroup): List<String> {
     return (g.items + mounted).filter { canQuickMarkSeen(it) }.map { it.id }
 }
 
-private fun childUrgency(it: WorkItem): Int = when (val gk = groupKey(it)) {
+internal fun childUrgency(it: WorkItem): Int = when (groupKey(it)) {
     "needs-you" -> if (!it.seen) 0 else 4
     "running" -> 1
     "done" -> if (!it.seen) 2 else 4

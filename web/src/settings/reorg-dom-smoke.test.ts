@@ -142,6 +142,15 @@ test("模型节：活跃引擎可编辑、主助手按引擎联动、后台 AI �
     await act(async () => { refreshBtn.click(); await sleep(20); });
     expect(requests.some((r) => r.url === "/api/providers/catalog?refresh=1")).toBe(true);
 
+    // 0. 各引擎默认模型首屏可见，支持按实时目录下拉配置默认模型与思考深度，且切换模型时自动收敛不兼容深度
+    expect(at(root, "/providers/codex/defaultModel")?.closest(".nx-set-panel")?.querySelector("h3")?.textContent).toBe("各引擎默认模型");
+    const agyDefModel = at(root, "/providers/agy/defaultModel")!.querySelector("select") as HTMLSelectElement;
+    const agyDefEffort = at(root, "/providers/agy/defaultEffort")!.querySelector("select") as HTMLSelectElement;
+    await act(async () => { agyDefModel.value = "gemini-4-neon"; agyDefModel.dispatchEvent(new Event("change", { bubbles: true })); await sleep(15); });
+    await act(async () => { agyDefEffort.value = "high"; agyDefEffort.dispatchEvent(new Event("change", { bubbles: true })); await sleep(15); });
+    expect(draft.value.get("/providers/agy/defaultModel")).toMatchObject({ value: "gemini-4-neon" });
+    expect(draft.value.get("/providers/agy/defaultEffort")).toMatchObject({ value: "high" });
+
     // 1. 当前活跃引擎改为可编辑联动下拉
     const activeProv = at(root, "/activeEngine/provider")!.querySelector("select") as HTMLSelectElement;
     expect((at(root, "/activeEngine/model")!.querySelector("select") as HTMLSelectElement).disabled).toBe(true);

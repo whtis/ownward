@@ -19,6 +19,21 @@ const roles: RoleBrief[] = [
 const tasks: TaskBrief[] = [{ id: "20261029-f3k2", title: "派发弹窗最近目录排序", roleId: "owner-internal", roleName: "ownward Owner", project: "internal", status: "running" }];
 const ctx = (userText = "修一下排序") => ({ roles, tasks, userText });
 
+test("共享降级不接管刚派出、尚未写回派发卡的独立任务", async () => {
+  const { simpleTaskFilter, sharedConversationMessages } = await import("./assistant.ts");
+  const legacy: AssistantMsg = { role: "user", id: "old", text: "旧话题", ts: "1" };
+  const fresh: AssistantMsg = { ...legacy, id: "new", isolated: true };
+  const receipt: AssistantMsg = { role: "assistant", id: "dispatch", replyTo: fresh.id, ts: "2", text: "已派出", dispatch: { taskId: "new-task", mode: "new" } };
+  const all = [legacy, fresh, receipt];
+  const shared = simpleTaskFilter(legacy, all, sharedConversationMessages(all));
+  expect(shared({ id: "unclaimed", mainRequestId: "dispatching" })).toBe(false);
+  expect(shared({ id: "new-task" })).toBe(false);
+  expect(shared({ id: "direct" })).toBe(true);
+  const local = simpleTaskFilter(fresh, all, [fresh, receipt]);
+  expect(local({ id: "new-task", mainRequestId: "owned" })).toBe(true);
+  expect(local({ id: "direct" })).toBe(false);
+});
+
 test("局部引擎只接受允许的 provider、model 与 effort", () => {
   expect(assistantEngine(undefined)).toBeUndefined();
   expect(assistantEngine({ provider: "claude", model: "", effort: "", access: "full-access" })).toEqual({ provider: "claude" });

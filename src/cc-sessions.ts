@@ -24,6 +24,9 @@ export interface CcSessionMeta {
   mtime: number;      // 毫秒
   size: number;
   active: boolean;    // 2 分钟内有写入
+  source?: string;    // 来源细类（如 agy 的 "cli" | "app"）
+  readOnly?: boolean; // 仅支持只读旁观与收割，暂不支持接管续聊
+  readOnlyReason?: string;
 }
 
 export interface CcMessage {

@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { useDomHarness } from "../test/dom-harness.ts";
 
-const { h, render, act, sleep } = useDomHarness({
+const { h, render, act, sleep, until } = useDomHarness({
   url: "http://127.0.0.1:4517/?tab=work&item=assistant",
   resetRouter: false,
 });
@@ -70,8 +70,10 @@ test("桌面壳 ready 态显示低调胶囊、展示运行中任务护栏并支�
       await sleep(10);
     });
     expect(root.querySelector(".nx-upd-pop")).not.toBeNull();
-    const popNotes = root.querySelector(".nx-upd-pop-notes.nx-md")!;
-    expect(popNotes).not.toBeNull();
+    const popNotes = await until(() => {
+      const el = root.querySelector(".nx-upd-pop-notes.nx-md");
+      return el && el.querySelectorAll("ul > li").length === 2 ? el : null;
+    });
     expect(popNotes.querySelectorAll("ul > li").length).toBe(2);
     expect(popNotes.querySelector("strong")?.textContent).toBe("支持静默自动更新");
     expect(popNotes.querySelector("code")?.textContent).toBe("own stage");

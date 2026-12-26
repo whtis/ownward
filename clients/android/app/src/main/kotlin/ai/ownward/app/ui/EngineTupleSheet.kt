@@ -124,6 +124,7 @@ fun EngineTupleSheet(
     var catalogEfforts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var catalogHandoffModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var catalogDefaultModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var catalogDefaultEfforts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var catalogCliDefaultModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var catalogCliDefaultEfforts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var catalogDisplayNames by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
@@ -150,6 +151,7 @@ fun EngineTupleSheet(
             val eMap = mutableMapOf<String, List<String>>()
             val hMap = mutableMapOf<String, String>()
             val defModelMap = mutableMapOf<String, String>()
+            val defEffortMap = mutableMapOf<String, String>()
             val cliModelMap = mutableMapOf<String, String>()
             val cliEffortMap = mutableMapOf<String, String>()
             val dMap = mutableMapOf<String, Map<String, String>>()
@@ -163,6 +165,9 @@ fun EngineTupleSheet(
                     ?.takeIf { it.isNotEmpty() }?.let { eMap[p] = it }
                 (sec["handoffModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { hMap[p] = it }
                 (sec["defaultModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { defModelMap[p] = it }
+                ((sec["defaultEffort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)
+                    ?: (sec["handoffEffort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty))
+                    ?.let { defEffortMap[p] = it }
                 (sec["cliDefault"] as? JsonObject)?.let { cd ->
                     (cd["model"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliModelMap[p] = it }
                     (cd["effort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliEffortMap[p] = it }
@@ -205,6 +210,9 @@ fun EngineTupleSheet(
                 dMap["codex"] = cdxNames
                 if (cdxDefs.isNotEmpty()) mdeMap["codex"] = cdxDefs
                 (cdxObj["defaultModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { defModelMap["codex"] = it }
+                ((cdxObj["defaultEffort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)
+                    ?: (cdxObj["handoffEffort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty))
+                    ?.let { defEffortMap["codex"] = it }
                 (cdxObj["handoffModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { hMap["codex"] = it }
                 (cdxObj["cliDefault"] as? JsonObject)?.let { cd ->
                     (cd["model"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliModelMap["codex"] = it }
@@ -215,6 +223,7 @@ fun EngineTupleSheet(
             catalogEfforts = eMap
             catalogHandoffModels = hMap
             catalogDefaultModels = defModelMap
+            catalogDefaultEfforts = defEffortMap
             catalogCliDefaultModels = cliModelMap
             catalogCliDefaultEfforts = cliEffortMap
             catalogDisplayNames = dMap
@@ -246,17 +255,33 @@ fun EngineTupleSheet(
         return catalogEfforts[p]?.takeIf { it.isNotEmpty() } ?: workProviderEfforts(p, m)
     }
 
-    /** 仅返回引擎 / 模型明确声明的真实默认思考深度，未声明时返回空串，绝不猜测。 */
+    /** 切到该引擎时默认选中的真实模型（Ownward 引擎默认 > CLI 本机默认 > 实时目录首项） */
+    fun preferredDefaultModelFor(p: String): String {
+        if (p.isEmpty()) return ""
+        val mList = modelsFor(p)
+        val defM = catalogDefaultModels[p].orEmpty()
+        if (defM.isNotEmpty() && (mList.isEmpty() || defM in mList)) return defM
+        val cliM = catalogCliDefaultModels[p].orEmpty()
+        if (cliM.isNotEmpty()) return cliM
+        val hm = catalogHandoffModels[p].orEmpty()
+        if (hm.isNotEmpty() && (mList.isEmpty() || hm in mList)) return hm
+        return mList.firstOrNull() ?: workProviderDefaultModel(p)
+    }
+
+    /** 仅返回引擎 / 模型明确声明的真实默认思考深度（Ownward 引擎默认 > CLI 配置 > 模型目录），未声明时返回空串，绝不猜测。 */
     fun knownDefaultEffortFor(p: String, m: String): String {
         if (p.isEmpty()) return ""
         val allowed = effortsFor(p, m)
         if (allowed.isEmpty()) return ""
+        val defModel = catalogDefaultModels[p].orEmpty()
+        val defEff = catalogDefaultEfforts[p].orEmpty()
+        if ((m.isEmpty() || defModel.isEmpty() || defModel == m) && defEff.isNotEmpty() && defEff in allowed) return defEff
         val cliModel = catalogCliDefaultModels[p].orEmpty()
         val cliEff = catalogCliDefaultEfforts[p].orEmpty()
         val cliMatches = p != "agy" || m.isEmpty() || cliModel.isEmpty() || cliModel == m
         if (cliMatches && cliEff.isNotEmpty() && cliEff in allowed) return cliEff
         val effM = m.ifEmpty {
-            if (p == "codex") catalogDefaultModels["codex"] ?: catalogModels["codex"]?.firstOrNull().orEmpty() else cliModel
+            defModel.ifEmpty { cliModel.ifEmpty { catalogModels[p]?.firstOrNull().orEmpty() } }
         }
         val modelDef = modelDefaultEffortsByProvider[p]?.get(effM).orEmpty()
         if (modelDef.isNotEmpty() && modelDef in allowed) return modelDef
@@ -269,8 +294,11 @@ fun EngineTupleSheet(
     }
 
     LaunchedEffect(catalogLoaded) {
-        if (catalogLoaded && !effortTouched && providerSwitched && provider.isNotEmpty() && effort.isEmpty()) {
-            effort = knownDefaultEffortFor(provider, model)
+        if (catalogLoaded && providerSwitched && provider.isNotEmpty()) {
+            if (model.isEmpty()) model = preferredDefaultModelFor(provider)
+            if (!effortTouched && effort.isEmpty()) {
+                effort = knownDefaultEffortFor(provider, model)
+            }
         }
     }
 
@@ -309,15 +337,15 @@ fun EngineTupleSheet(
             model = ""
             effort = ""
         } else if (isDraft) {
-            model = ""
-            effort = knownDefaultEffortFor(next, "")
+            model = preferredDefaultModelFor(next)
+            effort = knownDefaultEffortFor(next, model)
         } else if (next == currentSessionProvider && sessionState != null) {
             model = sessionState.model.orEmpty()
             effort = sessionState.effort.orEmpty()
         } else {
             val mList = modelsFor(next)
-            val defM = catalogHandoffModels[next] ?: workProviderHandoffModel(next)
-            model = if (defM in mList) defM else (mList.firstOrNull() ?: defM)
+            val defM = preferredDefaultModelFor(next)
+            model = defM.ifEmpty { mList.firstOrNull() ?: workProviderHandoffModel(next) }
             effort = knownDefaultEffortFor(next, model)
         }
     }
@@ -334,7 +362,7 @@ fun EngineTupleSheet(
                         onDismiss()
                     }
                     is EngineSheetMode.Session -> {
-                        val effM = if (!allowEmptyModelEffort && model.isEmpty()) workProviderHandoffModel(provider) else model
+                        val effM = if (!allowEmptyModelEffort && model.isEmpty()) preferredDefaultModelFor(provider).ifEmpty { workProviderHandoffModel(provider) } else model
                         // 按界面当前选中值原样提交，不背着界面静默替换未展示的档位
                         client.devHandoff(
                             id = mode.taskId,
@@ -408,7 +436,7 @@ fun EngineTupleSheet(
                     Text(tr("2. 模型 (Model)", "2. Model"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface1, modifier = Modifier.fillMaxWidth()) {
                         Column {
-                            val allModels = if (allowEmptyModelEffort) listOf("" to tr("默认模型（跟随 CLI）", "Default model (CLI)")) + models.map { it to displayNameFor(provider, it) } else models.map { it to displayNameFor(provider, it) }
+                            val allModels = models.map { it to displayNameFor(provider, it) }
                             allModels.forEach { (v, lbl) ->
                                 val selected = model == v
                                 Row(

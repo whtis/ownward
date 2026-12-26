@@ -37,6 +37,10 @@
       "enabled": true,
       "time": "00:05"
     },
+    "autoTriage": {
+      "enabled": true,
+      "undoRetentionDays": 14
+    },
     "autoStatus": {
       "enabled": true,
       "staleDays": 14,
@@ -158,7 +162,9 @@
       "version": "1.0.0",
       "command": [
         "claude"
-      ]
+      ],
+      "defaultModel": "",
+      "defaultEffort": ""
     },
     "codex": {
       "enabled": true,
@@ -166,21 +172,27 @@
       "command": [
         "codex"
       ],
-      "fork": false
+      "fork": false,
+      "defaultModel": "",
+      "defaultEffort": ""
     },
     "agy": {
       "enabled": true,
       "version": "1.0.0",
       "command": [
         "agy"
-      ]
+      ],
+      "defaultModel": "",
+      "defaultEffort": ""
     },
     "pi": {
       "enabled": false,
       "version": "1.0.0",
       "command": [
         "pi"
-      ]
+      ],
+      "defaultModel": "",
+      "defaultEffort": ""
     }
   },
   "prerelease": {

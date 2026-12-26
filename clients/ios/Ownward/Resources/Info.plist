@@ -49,7 +49,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>选择照片或视频上传到资料库，或选择图片用于对话</string>
 	<key>OwnwardVersionName</key>
-	<string>4.11.0</string>
+	<string>4.12.0</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

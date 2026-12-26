@@ -13,7 +13,10 @@ const scopeLabel = (scope: string) => t(scope === "work" ? "工作" : scope === 
 const UNSELECTED = "__choose__";
 const initialScope = (p: AssistantRoleProposal) => p.scope ?? (p.scopes.length === 1 ? p.scopes[0] : UNSELECTED);
 
-export function RoleProposalCard({ proposal: p, go }: { proposal: AssistantRoleProposal; go: (itemId: string) => void }) {
+export function RoleProposalCard({ proposal, go, onDispatch }: { proposal: AssistantRoleProposal; go: (itemId: string) => void; onDispatch?: (id: string) => void }) {
+  // 即使完整话题的 GET 没有刷新成功，也立即采用操作回包中的提案，避免再次创建。
+  const [updated, setUpdated] = useState<{ before: AssistantRoleProposal; after: AssistantRoleProposal } | null>(null);
+  const p = updated?.before === proposal ? updated.after : proposal;
   const [name, setName] = useState(p.name);
   const [description, setDescription] = useState(p.description);
   const [scope, setScope] = useState<string>(() => initialScope(p));
@@ -31,10 +34,12 @@ export function RoleProposalCard({ proposal: p, go }: { proposal: AssistantRoleP
     if (action === "retry" && p.status !== "retry") return;
     if (action === "dismiss" && !dismissible) return;
     setError("");
+    if (p.dispatch && (action === "once" || action === "create-and-dispatch" || action === "retry")) onDispatch?.(p.id);
     const result = await submitRoleProposal({ id: p.id, action,
       ...(editable && action !== "dismiss" ? { scope: scope as AssistantRoleProposal["scopes"][number] } : {}),
       ...(action === "create" || action === "create-and-dispatch" ? { name: name.trim(), description: description.trim() } : {}),
     });
+    if (result.proposal?.id === p.id) setUpdated({ before: proposal, after: result.proposal });
     if (!result.ok) setError(result.msg);
   };
   const link = (item: string, label: string) => <a class="nx-link" href={`?tab=work&item=${encodeURIComponent(item)}`}

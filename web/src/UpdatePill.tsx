@@ -3,8 +3,9 @@
 //   点击打开轻量 Popover（展示更新摘要 + 运行中任务护栏 +「退出时安装」/「重启并更新」），点 × 按构建号静音。
 // - 纯浏览器访问：检测 SSE daemonState.build 变化（服务端刚升级）时提供极简「刷新加载新版界面」胶囊。
 // - 严守 web/DESIGN.md：不使用 --attention 琥珀暖色、不使用危险红、不脉冲、无渐变。
+import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { mdHtml, safeUrl } from "./conversation/md.ts";
+import { safeUrl } from "./safe-url.ts";
 import { desktopBridge } from "./desktop-bridge.ts";
 import { t } from "./i18n.ts";
 import { daemonState } from "./state.ts";
@@ -49,6 +50,17 @@ export interface DesktopUpdateState {
 }
 
 const RELEASES_URL = "https://github.com/whtis/ownward/releases";
+const mdHtmlFn = signal<((src: string) => string) | null>(null);
+let mdHtmlLoading: Promise<void> | undefined;
+let mdHtmlFailed = false;
+
+function loadMdHtml() {
+  if (mdHtmlFn.value || mdHtmlLoading || mdHtmlFailed) return;
+  mdHtmlLoading = import("./conversation/md.ts")
+    .then((m) => { mdHtmlFn.value = m.mdHtml; })
+    .catch(() => { mdHtmlFailed = true; })
+    .finally(() => { mdHtmlLoading = undefined; });
+}
 
 function formatSizeMB(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -229,6 +241,10 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
 
   const sizeLabel = formatSizeMB(rel.updateSizeBytes);
   const notesPreview = (rel.notes || "").trim();
+  const renderMd = open && notesPreview ? mdHtmlFn.value : null;
+  if (open && notesPreview && !renderMd && !mdHtmlLoading && !mdHtmlFailed) {
+    queueMicrotask(loadMdHtml);
+  }
 
   return (
     <div class="nx-upd-wrap" ref={wrapRef} data-slim={slim ? "true" : undefined}>
@@ -291,7 +307,9 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
           </div>
 
           {notesPreview && (
-            <div class="nx-upd-pop-notes nx-md" dangerouslySetInnerHTML={{ __html: mdHtml(notesPreview) }} />
+            renderMd
+              ? <div class="nx-upd-pop-notes nx-md" dangerouslySetInnerHTML={{ __html: renderMd(notesPreview) }} />
+              : <div class="nx-upd-pop-notes nx-md" style={{ whiteSpace: "pre-wrap" }}>{notesPreview}</div>
           )}
 
           <div class="nx-upd-pop-link">

@@ -91,18 +91,23 @@ export async function togglePin() {
 }
 
 /* ---------- 搜索 ---------- */
-let searchTimer: ReturnType<typeof setTimeout> | undefined;
-export function setQuery(v: string) {
-  query.value = v.trim();
-  clearTimeout(searchTimer);
-  const q = query.value;
-  if (q.length >= 2) searchTimer = setTimeout(() => void fullText(q), 220);
+export function setQuery(value: string) {
+  const q = value.trim();
+  if (q !== query.value) batch(() => { query.value = q; search.value = null; });
 }
-async function fullText(q: string) {
+
+// 由正文结果区持有搜索生命周期，换词或切走笔记时同时取消防抖和在途请求。
+export function scheduleSearch(q: string) {
+  if (q.length < 2) return;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => void fullText(q, ctrl.signal), 220);
+  return () => { clearTimeout(timer); ctrl.abort(); };
+}
+async function fullText(q: string, signal: AbortSignal) {
   let r: VaultSearch;
-  try { r = await getJSON<VaultSearch>(`/api/vault/search?q=${encodeURIComponent(q)}`); }
+  try { r = await getJSON<VaultSearch>(`/api/vault/search?q=${encodeURIComponent(q)}`, { signal }); }
   catch (e) { r = { ok: false, msg: (e as ApiError).message, hits: [], total: 0, skipped: 0, truncated: false }; }
-  if (query.value !== q) return;
+  if (signal.aborted || query.value !== q) return;
   search.value = { ...r, hits: Array.isArray(r.hits) ? r.hits : [], q };
 }
 
@@ -251,7 +256,7 @@ export function scheduleSave(ms = AUTOSAVE_MS) {
   // 冲突没解开之前不排自动保存：自动保存就是那个会静默覆盖的东西
   if (!conflict.value) saveTimer = setTimeout(() => void saveNote({ auto: true }), ms);
 }
-export function cancelTimers() { clearTimeout(saveTimer); clearTimeout(draftTimer); clearTimeout(searchTimer); }
+export function cancelTimers() { clearTimeout(saveTimer); clearTimeout(draftTimer); }
 
 let inflight: Promise<unknown> | null = null;
 /** 存盘。串行：上一次没回来就等它。成功（或本来就不用存）回 true。

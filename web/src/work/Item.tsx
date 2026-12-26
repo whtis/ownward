@@ -171,7 +171,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   const lastSeg = model?.segs.length ? model.segs[model.segs.length - 1] : null;
   const latestTurnEnd = model && lastSeg ? matchSegmentTurnEnd(model.msgs, model.segs, model.segs.length - 1, dev?.turnEnds) : null;
   const headerAlert = model && lastSeg ? segmentAlert({ seg: lastSeg, msgs: model.msgs, turnEnd: latestTurnEnd, taskFailed: failed }) : null;
-  const hasReport = !!(d?.data?.report || task?.final || item.conclusion || thread || failed ||
+  const hasReport = !!(d?.data?.report || task?.final || item.conclusion || thread || failed || item.prTracking?.length ||
     (item.column === "done" && !item.unjudged && model?.msgs.some((msg) => msg.role === "assistant" && msg.text?.trim())));
   const headCard = !model || !dev ? null
     : running ? <RunningCard item={item} task={task} model={model} dev={dev} pending={livePending} />

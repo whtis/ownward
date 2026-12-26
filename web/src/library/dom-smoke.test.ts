@@ -1,16 +1,25 @@
-// 资料库（笔记 + 分享）DOM 冒烟（happy-dom）：
-// ① 顶部三 Tab（笔记 / 分享）+ 统一搜索 + 跨 Tab 命中一键切换；
+// 资料库 DOM 冒烟（happy-dom）：
+// ① 分享、文件、笔记三类搜索独立，侧栏收起后保留搜索与选中状态；
 // ② 分享列表筛选（权限 + 隐藏已过期）、详情三档权限实时切换、显示/隐藏/重置访问码、设为永久；
 // ③ 来源溯源芯片跳回原会话、站内沙箱 iframe（严格不含 allow-same-origin）、纸墨二次确认删除。
 import { expect, test } from "bun:test";
 import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
+import type { VaultSearch } from "../notes/types.ts";
 
 const SHARE_1 = "ShareTokenOne1234567890";
 const SHARE_2 = "ShareTokenTwo1234567890";
+const NOTE_HITS: VaultSearch = {
+  ok: true, total: 1, skipped: 0, truncated: false,
+  hits: [{ path: "/v/notes/roadmap.md", dir: "notes", name: "roadmap", mtime: 1, matches: [{ line: 1, text: "竞品记录" }] }],
+};
 let shareDb: any[] = [];
+let resetResponse: Promise<void> | undefined;
+let noteSearchResponse: Promise<VaultSearch> | undefined;
 let vaultTabsDb: string[] = ["notes", "shares", "files"];
 
 function resetDb() {
+  resetResponse = undefined;
+  noteSearchResponse = undefined;
   vaultTabsDb = ["notes", "shares", "files"];
   try { localStorage.removeItem("ownward-library-tabs-v1"); } catch { /* ignore */ }
   shareDb = [
@@ -74,19 +83,24 @@ function resetDb() {
   ];
 }
 
-const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests, copied } = useDomHarness({
+const { win, h, render, act, mount, until, sleep, click, pressKey, inputValue, btnByText: findBtn, calls: requests, copied } = useDomHarness({
   url: "http://127.0.0.1:4517/library?tab=notes",
   clipboard: true,
   setup: () => { resetDb(); },
   fetch: ({ path: p, method, body }) => {
-    if (p === "/api/library/files") return { ok: true, files: [{ id: "test", name: "报告.zip", size: 42, createdAt: Date.now(), preview: "" }] };
+    if (p === "/api/library/files") return { ok: true, files: [
+      { id: "test", name: "报告.zip", size: 42, createdAt: Date.now(), preview: "" },
+      { id: "image", name: "报告.png", size: 84, createdAt: Date.now(), preview: "image/png" },
+    ] };
     if (p === "/api/vault/list") return { root: "/v", dirs: ["notes"], files: [[0, "roadmap", 1]] };
+    if (p === "/api/vault/file") return { ok: true, text: "# Roadmap", mtime: 100 };
+    if (p === "/api/vault/backlinks") return { ok: true, hits: [], skipped: 0 };
     if (p === "/api/vault/prefs" && method === "POST" && body?.op === "tabs") {
       vaultTabsDb = Array.isArray(body.tabs) ? body.tabs : vaultTabsDb;
       return { ok: true, recent: [], pinned: [], tabs: vaultTabsDb };
     }
     if (p === "/api/vault/prefs") return { ok: true, recent: [], pinned: [], tabs: vaultTabsDb };
-    if (p === "/api/vault/search") return { ok: true, hits: [], total: 0, skipped: 0, truncated: false };
+    if (p === "/api/vault/search") return noteSearchResponse ?? { ok: true, hits: [], total: 0, skipped: 0, truncated: false };
     if (p === "/api/shares" && method === "GET") return { ok: true, shares: shareDb };
     if (p === "/api/shares/batch-delete" && method === "POST") {
       const ids: string[] = Array.isArray(body?.ids) ? body.ids : [];
@@ -170,7 +184,8 @@ const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests
         cur.expired = false;
       }
       shareDb[idx] = cur;
-      return { ok: true, share: cur, ...(generatedPasscode ? { generatedPasscode: true } : {}) };
+      const result = { ok: true, share: cur, ...(generatedPasscode ? { generatedPasscode: true } : {}) };
+      return body.resetPasscode && resetResponse ? resetResponse.then(() => result) : result;
     }
     if (p.startsWith("/api/shares/") && method === "DELETE") {
       const id = decodeURIComponent(p.slice("/api/shares/".length));
@@ -181,14 +196,181 @@ const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests
   },
 });
 
-test("资料库三 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永久/溯源/沙箱预览与删除确认", async () => {
+test("三个列表收起后保留选中、筛选与内容实例，窄屏不受桌面偏好影响", async () => {
+  resetDb();
+  const { resetRouteForTests } = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetFilesStore } = await import("./files-store.ts");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const notes = await import("../notes/store.ts");
+  const panes = await import("../state/panes.ts");
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", "/library?tab=shares");
+  resetRouteForTests();
+  const root = await mount(h(LibraryPage, {}));
+  const toggle = () => root.querySelector<HTMLButtonElement>('[aria-controls="lib-sidebar"]')!;
+  const resize = (width: number) => act(() => {
+    win.happyDOM.setViewport({ width, height: 800 });
+    window.dispatchEvent(new Event("resize"));
+  });
+  const cycle = async (tab: string, list: string, content: string) => {
+    const selection = root.querySelector("#lib-sidebar [aria-current=true]");
+    const original = await until(() => root.querySelector(content));
+    const scroller = root.querySelector<HTMLElement>(list)!;
+    scroller.scrollTop = 85;
+    const url = location.href;
+    expect(selection).toBeTruthy();
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    await click(toggle());
+    expect(root.querySelector(".lib-page")?.hasAttribute("data-nav-collapsed")).toBe(true);
+    expect(root.querySelector("[data-split-pane]")).toBeNull();
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(root.querySelector(content)).toBe(original);
+    await click(toggle());
+    expect(root.querySelector(".lib-page")?.hasAttribute("data-nav-collapsed")).toBe(false);
+    expect(root.querySelector("[data-split-pane]")?.getAttribute("data-split-pane")).toBe(tab);
+    expect(root.querySelector(list)?.scrollTop).toBe(85);
+    expect(root.querySelector("#lib-sidebar [aria-current=true]")).toBe(selection);
+    expect(root.querySelector(content)).toBe(original);
+    expect(location.href).toBe(url);
+  };
+  try {
+    await click(await until(() => root.querySelector(".lib-sh-row")));
+    await inputValue(root.querySelector(".lib-sh-side .lib-search-in"), "竞品");
+    await click(root.querySelector(".lib-check input"));
+    await click(root.querySelector(".lib-sh-toggle"));
+    await cycle("shares", ".lib-sh-list", ".lib-sh-iframe");
+    expect(root.querySelector<HTMLInputElement>(".lib-sh-side .lib-search-in")?.value).toBe("竞品");
+    expect(root.querySelector<HTMLInputElement>(".lib-check input")?.checked).toBe(true);
+    expect(root.querySelector<HTMLElement>(".lib-sh-head")?.hidden).toBe(false);
+
+    await click(toggle());
+    await click(root.querySelector('[data-lib-tab="files"]'));
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    await click(toggle());
+    await inputValue(root.querySelector(".lib-file-side .lib-search-in"), "报告");
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(root.querySelector(".lib-file-preview")).toBeNull();
+    await click(root.querySelectorAll(".lib-file-select")[1]);
+    await cycle("files", ".lib-file-side", ".lib-file-preview img");
+    expect(root.querySelector(".lib-file-main a")?.getAttribute("download")).toBe("报告.png");
+    expect(root.querySelector<HTMLInputElement>(".lib-search-in")?.value).toBe("报告");
+
+    await click(root.querySelector('[data-lib-tab="notes"]'));
+    await click(await until(() => root.querySelector(".nt-row")));
+    await click(findBtn(root, "编辑"));
+    const editor = root.querySelector<HTMLTextAreaElement>(".nt-text")!;
+    editor.setSelectionRange(2, 5);
+    await cycle("notes", ".nt-tree", ".nt-text");
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
+    await click(toggle());
+    await resize(760);
+    expect(toggle()).toBeNull();
+    expect(root.querySelector(".lib-page")?.hasAttribute("data-nav-collapsed")).toBe(false);
+    expect(root.querySelector("[data-split-pane]")).toBeNull();
+    await resize(1024);
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    await click(root.querySelector('[data-lib-tab="files"]'));
+    expect(root.querySelector(".lib-file-main a")?.getAttribute("download")).toBe("报告.png");
+    expect(root.querySelector(".lib-file-preview")).toBeNull();
+    await resize(390);
+    expect(root.querySelectorAll(".lib-search-in")).toHaveLength(1);
+    expect(root.querySelector<HTMLInputElement>(".lib-file-tools .lib-search-in")?.value).toBe("报告");
+    await resize(1024);
+    expect(root.querySelector<HTMLInputElement>(".lib-file-side .lib-search-in")?.value).toBe("报告");
+
+    await click(root.querySelector('[data-lib-tab="shares"]'));
+    const store = await import("./shares-store.ts");
+    await act(() => {
+      store.shares.value = [];
+      store.sharesError.value = "加载失败";
+    });
+    expect(root.querySelector(".lib-page")?.hasAttribute("data-nav-collapsed")).toBe(false);
+    await click(findBtn(root.querySelector(".lib-sh-side")!, "重试"));
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  } finally {
+    render(null, root);
+    panes.setLibraryNavCollapsed(false);
+    notes.setMode("view");
+    notes.resetNotes();
+    resetFilesStore();
+    resetSharesStore();
+  }
+});
+
+test("分享默认读正文，展开管理和全屏保留同一预览，刷新才重载", async () => {
+  resetDb();
+  const router = await import("../router.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+  history.replaceState(null, "", `/library?tab=shares&id=${SHARE_1}`);
+  router.resetRouteForTests();
+
+  const root = await mount(h(LibraryPage, {}));
+  const frame = await until(() => root.querySelector("iframe.lib-sh-iframe"));
+  const bar = root.querySelector(".lib-sh-preview-bar")!;
+  const toggle = bar.querySelector<HTMLButtonElement>("[aria-controls]")!;
+  const panel = root.querySelector<HTMLElement>("#" + toggle.getAttribute("aria-controls"))!;
+  expect(panel.hidden).toBe(true);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(bar.querySelector(".lib-sh-title")?.textContent).toBe(shareDb[0].title);
+  expect(toggle.textContent).toContain("凭码");
+  expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+  expect(frame.getAttribute("src")).not.toContain("#code=");
+  expect(panel.querySelector(".lib-sh-summary")?.textContent).toBe(shareDb[0].summary);
+  expect(panel.querySelector(".lib-sh-history")).toBeTruthy();
+  expect(panel.querySelector(".lib-sh-controls")).toBeTruthy();
+
+  await click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(panel.hidden).toBe(false);
+  await click(findBtn(panel, "显示"));
+  await pressKey("Escape", window);
+  expect(panel.hidden).toBe(true);
+  expect(document.activeElement).toBe(toggle);
+  await click(toggle);
+  expect(panel.querySelector(".lib-code-val")?.textContent).toBe("••••••");
+  await click(findBtn(bar, "全屏"));
+  expect(panel.hidden).toBe(true);
+  expect(root.querySelector(".lib-sh-detail.is-fullscreen")).toBeTruthy();
+  expect(root.querySelector("iframe.lib-sh-iframe")).toBe(frame);
+  await pressKey("Escape", window);
+  expect(root.querySelector(".lib-sh-detail.is-fullscreen")).toBeNull();
+  expect(root.querySelector("iframe.lib-sh-iframe")).toBe(frame);
+  await click(bar.querySelector('[aria-label="刷新"]'));
+  expect(root.querySelector("iframe.lib-sh-iframe")?.getAttribute("src")).toContain("_r=1");
+  expect(root.querySelector("iframe.lib-sh-iframe")).not.toBe(frame);
+
+  // 重置响应晚于收起、重开，直达链接应更新，但不得再显示明文。
+  const pending = Promise.withResolvers<void>();
+  resetResponse = pending.promise;
+  await click(toggle);
+  await click(findBtn(panel, "重置码"));
+  await click(toggle);
+  await click(toggle);
+  pending.resolve();
+  await until(() => bar.querySelector("a")?.href.endsWith("#code=R5T9Y2"));
+  const { toastNow } = await import("../state/toast.ts");
+  expect(toastNow.value?.text).not.toContain("R5T9Y2");
+  expect(panel.querySelector(".lib-sh-url")?.getAttribute("title")).not.toContain("R5T9Y2");
+  expect(panel.querySelector(".lib-code-val")?.textContent).toBe("••••••");
+
+  render(null, root);
+  resetSharesStore();
+  resetNotes();
+});
+
+test("列表顶部按类别搜索，切换保留各自关键词，迟到的正文命中不串到分享，清空保留筛选", async () => {
   resetDb();
   requests.length = 0;
   const router = await import("../router.ts");
   const { daemonState } = await import("../state.ts");
   const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetFilesStore } = await import("./files-store.ts");
   const { resetSharesStore } = await import("./shares-store.ts");
-  const { resetNotes } = await import("../notes/store.ts");
+  const { resetNotes, query, search: noteSearch } = await import("../notes/store.ts");
 
   daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
   history.replaceState(null, "", "/notes");
@@ -200,38 +382,174 @@ test("资料库三 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永
   const root = await mount(h(LibraryPage, {}));
   await until(() => root.querySelectorAll(".lib-tabs button").length === 3 && root.querySelector('[data-lib-tab="shares"] .lib-tab-cnt')?.textContent === "2");
 
-  await act(async () => { (root.querySelector('[data-lib-tab="files"]') as HTMLButtonElement).click(); await sleep(50); });
+  const tab = (key: string) => click(root.querySelector(`[data-lib-tab="${key}"]`));
+  const search = () => root.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const shareRows = () => [...root.querySelectorAll<HTMLElement>(".lib-sh-list .lib-sh-row")].map((row) => row.dataset.shareId);
+  const fullTextRequests = () => requests.filter((r) => r.path === "/api/vault/search");
+  expect(root.querySelectorAll('input[type="search"]')).toHaveLength(1);
+  expect(root.querySelector(".nt-side > :first-child input")).toBe(search());
+  expect(search().placeholder).toBe("搜索笔记…");
+  await inputValue(search(), "R");
+  expect(root.querySelector(".nt-tree .nt-name")?.textContent).toBe("roadmap");
+
+  // 「竞品」同时命中分享标题和笔记正文。等请求发出后再切页，模拟响应晚到。
+  const pending = Promise.withResolvers<VaultSearch>();
+  noteSearchResponse = pending.promise;
+  await inputValue(search(), "竞品");
+  expect(root.querySelector(".nt-tree .nt-row")).toBeNull();
+  expect(root.querySelector(".lib-cross-hit")).toBeNull();
+  await until(() => fullTextRequests().length);
+  expect(decodeURIComponent(fullTextRequests()[0]!.url)).toContain("q=竞品");
+  await tab("shares");
+  expect(location.search).toBe("?tab=shares");
+  expect(search().closest(".lib-sh-side")).toBeTruthy();
+  expect(search().placeholder).toBe("搜索分享…");
+  expect(search().value).toBe("");
+  expect(shareRows()).toEqual([SHARE_1, SHARE_2]);
+  await inputValue(search(), "历史");
+  pending.resolve(NOTE_HITS);
+  await click(findBtn(root.querySelector(".lib-sh-pills")!, "凭码"));
+  expect(shareRows()).toEqual([]);
+  await click(findBtn(root.querySelector(".lib-sh-pills")!, "全部"));
+  expect(shareRows()).toEqual([SHARE_2]);
+  expect(root.querySelector(".nt-hit, .lib-cross-hit")).toBeNull();
+  expect(query.value).toBe("竞品");
+  expect(noteSearch.value).toBeNull();
+
+  await tab("files");
   await until(() => !!root.querySelector('.lib-files a[download="报告.zip"]'));
   expect(location.search).toBe("?tab=files");
+  expect(search().closest(".lib-files")).toBeTruthy();
+  expect(search().placeholder).toBe("搜索文件名…");
+  expect(search().value).toBe("");
+  await inputValue(search(), "历史");
+  expect(root.querySelector(".lib-file-item")).toBeNull();
+  await inputValue(search(), "ZIP");
+  expect(query.value).toBe("竞品");
   expect(root.querySelector(".lib-files a")?.getAttribute("href")).toBe("/api/library/files/test/download");
   expect(root.querySelectorAll('.lib-files input[type="file"]').length).toBe(3);
-  await act(async () => { (root.querySelector('[data-lib-tab="notes"]') as HTMLButtonElement).click(); await sleep(30); });
+  await tab("shares");
+  expect(search().value).toBe("历史");
+  expect(shareRows()).toEqual([SHARE_2]);
+  await click(root.querySelector(".lib-check input"));
+  expect(shareRows()).toEqual([]);
+  await click(root.querySelector('[aria-label="清空搜索"]'));
+  expect(search().value).toBe("");
+  expect(shareRows()).toEqual([SHARE_1]);
+  await tab("files");
+  expect(search().value).toBe("ZIP");
+  await pressKey("Escape", search(), { isComposing: true });
+  expect(search().value).toBe("ZIP");
+  await pressKey("Escape", search());
+  expect(search().value).toBe("");
+  expect(fullTextRequests()).toHaveLength(1);
+  expect(requests.some((r) => r.path === "/api/search")).toBe(false);
 
-  // 1. 统一搜索：在笔记 Tab 搜「竞品」→ 出现跨 Tab 提示「分享命中 1 →」，点击一键切到分享 Tab
-  const searchIn = root.querySelector(".lib-search-in") as HTMLInputElement;
-  expect(searchIn).toBeTruthy();
-  await act(async () => {
-    searchIn.value = "竞品";
-    searchIn.dispatchEvent(new Event("input", { bubbles: true }));
-    await sleep(30);
-  });
-  const crossBtn = root.querySelector('.lib-cross-hit[data-cross-tab="shares"]') as HTMLButtonElement;
-  expect(crossBtn).toBeTruthy();
-  expect(crossBtn.textContent).toContain("分享命中 1");
+  await tab("notes");
+  expect(search().value).toBe("竞品");
+  const snip = await until(() => root.querySelector(".nt-tree .nt-snip"));
+  expect(snip.textContent).toBe("竞品记录");
+  await inputValue(search(), "另");
+  expect(noteSearch.value).toBeNull();
+  await pressKey("Enter", search());
+  expect(requests.some((r) => r.path === "/api/vault/file")).toBe(false);
+  await pressKey("Escape", search());
+  expect(search().value).toBe("");
+  expect(root.querySelector(".nt-tree .nt-dir")).toBeTruthy();
 
-  await act(async () => { crossBtn.click(); await sleep(40); });
-  expect(location.pathname).toBe("/library");
-  expect(location.search).toBe("?tab=shares");
-  expect(root.querySelectorAll(".lib-sh-row").length).toBe(1);
+  render(null, root);
+  resetFilesStore();
+  resetSharesStore();
+  resetNotes();
+});
 
-  // 清空搜索看到全部 2 条分享；勾选「隐藏已过期」只剩 1 条
-  await act(async () => { (root.querySelector(".lib-search-clear") as HTMLButtonElement).click(); await sleep(30); });
-  expect(root.querySelectorAll(".lib-sh-row").length).toBe(2);
+test("窄屏从分享详情切到笔记时，最近打开的笔记不抢走搜索列表，切回分享也能直接搜索", async () => {
+  resetDb();
+  const router = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetFilesStore } = await import("./files-store.ts");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const notes = await import("../notes/store.ts");
+  const width = window.innerWidth, height = window.innerHeight;
+  win.happyDOM.setViewport({ width: 390, height: 844 });
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", "/library?tab=shares&id=" + SHARE_1);
+  router.resetRouteForTests();
+  const root = await mount(h(LibraryPage, {}));
+  try {
+    await until(() => root.querySelector('.lib-shares[data-mobile-view="detail"]'));
+    notes.prefs.value = { recent: [{ path: "/v/notes/roadmap.md", at: "2026-12-08T09:00:00Z" }], pinned: [] };
+    requests.length = 0;
+    await click(root.querySelector('[data-lib-tab="notes"]'));
+    expect(root.querySelector(".lib-notes-pane")?.getAttribute("data-mobile-view")).toBe("list");
+    expect(requests.some((r) => r.path === "/api/vault/file")).toBe(false);
+    await click(root.querySelector('[data-lib-tab="shares"]'));
+    expect(root.querySelector(".lib-shares")?.getAttribute("data-mobile-view")).toBe("list");
+  } finally {
+    render(null, root);
+    win.happyDOM.setViewport({ width, height });
+    resetFilesStore();
+    resetSharesStore();
+    notes.resetNotes();
+  }
+});
+
+test("分类搜索框内 ⌘K 仍跨笔记和分享搜索，关闭后保留左栏搜索", async () => {
+  resetDb();
+  const router = await import("../router.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { bindPaletteHotkey, paletteOpen } = await import("../palette/hotkey.ts");
+  const { Palette } = await import("../palette/Palette.tsx");
+  const { resetFilesStore } = await import("./files-store.ts");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+  history.replaceState(null, "", "/library?tab=shares");
+  router.resetRouteForTests();
+  bindPaletteHotkey();
+  noteSearchResponse = Promise.resolve(NOTE_HITS);
+  const LibraryWithPalette = () => h("div", {}, h(LibraryPage, {}), paletteOpen.value && h(Palette, {}));
+  const root = await mount(h(LibraryWithPalette, {}));
+  const localInput = await until(() => root.querySelector<HTMLInputElement>('input[type="search"]'));
+  await inputValue(localInput, "历史");
+  await pressKey("k", localInput, { metaKey: true });
+  const paletteInput = await until(() => root.querySelector(".nx-pal-input"));
+  await inputValue(paletteInput, "竞品");
+  await until(() => root.querySelector('.nx-pal-item[data-group="note"]'));
+  expect(root.querySelector('.nx-pal-item[data-group="share"]')?.textContent).toContain("竞品价格");
+  await pressKey("Escape", paletteInput);
+  expect(root.querySelector(".nx-pal")).toBeNull();
+  expect(localInput.value).toBe("历史");
+  expect(root.querySelectorAll(".lib-sh-row")).toHaveLength(1);
+  expect(root.querySelector(".lib-sh-row")?.getAttribute("data-share-id")).toBe(SHARE_2);
+  render(null, root);
+  resetFilesStore();
+  resetSharesStore();
+  resetNotes();
+});
+
+test("分享权限/访问码/永久/溯源/沙箱预览与删除确认", async () => {
+  resetDb();
+  requests.length = 0;
+  const router = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", "/library?tab=shares");
+  router.resetRouteForTests();
+  const root = await mount(h(LibraryPage, {}));
+  await until(() => root.querySelectorAll(".lib-sh-row").length === 2);
+
+  // 1. 勾选「隐藏已过期」只剩 1 条
   const hideExp = root.querySelector(".lib-check input") as HTMLInputElement;
   await act(async () => { hideExp.checked = true; hideExp.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
   expect(root.querySelectorAll(".lib-sh-row").length).toBe(1);
 
   // 2. 详情区：显示访问码、带码直达复制与纯链复制、重置码、直接修改有效期（缩短/指定日期/永久）、沙箱 iframe 无 allow-same-origin
+  await click(root.querySelector(".lib-sh-toggle"));
   copied.length = 0;
   expect(root.querySelector(".lib-code-val")?.textContent).toBe("••••••");
   const openExtLink = root.querySelector('a[data-open-ext="true"]') as HTMLAnchorElement;
@@ -299,6 +617,9 @@ test("资料库三 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永
   await act(async () => { hideExp.checked = false; hideExp.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
   await act(async () => { (root.querySelector(`[data-share-id="${SHARE_2}"]`) as HTMLButtonElement).click(); await sleep(30); });
   expect(root.querySelector(".lib-sh-expired-box")).toBeTruthy();
+  expect(root.querySelector(".lib-sh-toggle")?.getAttribute("aria-expanded")).toBe("false");
+  expect(root.querySelector(".lib-sh-toggle")?.textContent).toContain("免登");
+  expect(root.querySelector("iframe.lib-sh-iframe")).toBeNull();
   await act(async () => { findBtn(root, "设为 7 天")!.click(); await sleep(40); });
   expect(root.querySelector(".lib-sh-expired-box")).toBeNull();
   expect(root.querySelector("iframe.lib-sh-iframe")).toBeTruthy();
@@ -312,10 +633,45 @@ test("资料库三 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永
   expect(iframe.getAttribute("src")).toContain(`/share/code/${SHARE_1}?preview=1`);
 
   // 3. 三档权限实时切换为「私密」
+  await click(root.querySelector(".lib-sh-toggle"));
   const privBtn = [...root.querySelectorAll(".lib-vis-seg button")].find((b) => b.textContent?.includes("私密")) as HTMLButtonElement;
   await act(async () => { privBtn.click(); await sleep(40); });
   expect(requests.some((r) => r.method === "PATCH" && r.body?.visibility === "private")).toBe(true);
   expect(root.querySelector(".lib-code-val")).toBeNull();
+  expect(root.querySelector(".lib-sh-toggle")?.textContent).toContain("私密");
+  expect(root.querySelectorAll('.lib-sh-detail a[target="_blank"]')).toHaveLength(1);
+  expect(root.querySelector('.lib-sh-preview-bar a[data-open-ext]')?.getAttribute("href"))
+    .toBe(`http://127.0.0.1:4517/share/private/${SHARE_1}`);
+
+  // 预览换页后，只有当前框架、真实激活期内的本站私密分享消息可以打开新标签。
+  const current = root.querySelector<HTMLIFrameElement>("iframe.lib-sh-iframe")!;
+  // happy-dom 不加载沙箱页，用独立的对象模拟浏览器为该框架提供的 WindowProxy。
+  if (!current.contentWindow) Object.defineProperty(current, "contentWindow", { value: {}, configurable: true });
+  const oldOpen = window.open;
+  const calls: unknown[][] = [];
+  const activation = { isActive: false };
+  const oldActivation = Object.getOwnPropertyDescriptor(navigator, "userActivation");
+  const dest = `/share/private/${SHARE_2}#team=test`;
+  const send = (source: Window | null, path: string, origin = "null") => {
+    window.dispatchEvent(new window.MessageEvent("message", {source, origin, data:{type:"ownward:open-private-share", path}}));
+  };
+  try {
+    window.open = (...args) => { calls.push(args); return null; };
+    Object.defineProperty(navigator, "userActivation", { value: activation, configurable: true });
+    send(current.contentWindow, dest);
+    activation.isActive = true;
+    send(iframe.contentWindow, dest);
+    send(current.contentWindow, dest, location.origin);
+    send(current.contentWindow, "/api/state");
+    send(current.contentWindow, "https://other.example" + dest);
+    expect(calls).toHaveLength(0);
+    send(current.contentWindow, dest);
+    expect(calls).toEqual([[dest, "_blank", "noopener,noreferrer"]]);
+  } finally {
+    window.open = oldOpen;
+    if (oldActivation) Object.defineProperty(navigator, "userActivation", oldActivation);
+    else Reflect.deleteProperty(navigator, "userActivation");
+  }
 
   // 4. 来源溯源芯片跳回原任务会话
   const srcChip = root.querySelector(".lib-src-chip") as HTMLButtonElement;
@@ -413,6 +769,7 @@ test("版本展示、历史快照一键回滚与同来源重复分组快捷清�
   const root = await mount(h(LibraryPage, {}));
   await until(() => root.querySelector(".lib-ver-chip")?.textContent === "v2");
 
+  await click(root.querySelector(".lib-sh-toggle"));
   // 1. 展示当前版本号 v2、历史版本 v1 与回滚入口，确认回滚后切到 v3 并刷新预览 iframe
   expect(root.querySelector(".lib-ver-chip")?.textContent).toBe("v2");
   expect(root.querySelector(".lib-sh-updated")).toBeTruthy();
@@ -601,6 +958,7 @@ test("历史仅存哈希的凭码分享：优雅降级为纯链复制并提示�
   router.resetRouteForTests();
 
   const root = await mount(h(LibraryPage, {}));
+  await click(await until(() => root.querySelector(".lib-sh-toggle")));
   await until(() => root.querySelector(".lib-code-val")?.textContent === "仅存哈希（重置后可带码）");
 
   const bundleBtn = findBtn(root, "复制链接和访问码") as HTMLButtonElement;

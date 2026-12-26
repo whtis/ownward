@@ -143,6 +143,7 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     const { setWorkItems } = await import("../state/work.ts");
     const { SettingsPage } = await import("./SettingsPage.tsx");
     const { AssistantView } = await import("../assistant/AssistantView.tsx");
+    const { SidebarMatters } = await import("../work/SidebarMatters.tsx");
     const { ReportCard } = await import("../work/ReportCard.tsx");
     const { RoomPane } = await import("../rooms/RoomPane.tsx");
 
@@ -164,13 +165,13 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     expect(labRow.textContent).toContain("已关闭");
     expect(labRow.querySelector('[data-act="open-lab-rooms"]')).toBeNull();
 
-    // 1b. 主助手页：不显示协作室按钮、不显示协作室卡片墙
+    // 1b. 新建会话不显示协作室按钮，会话列表不显示协作室记录。
     const asRoot = document.createElement("div");
     document.body.appendChild(asRoot);
-    await act(() => render(h(AssistantView, { itemId: "assistant" }), asRoot));
-    await until(() => asRoot.querySelector('[data-act="new-card"]'));
+    await act(() => render(h("div", {}, h(AssistantView, { itemId: "assistant" }), h(SidebarMatters, {})), asRoot));
+    await until(() => asRoot.querySelector('[data-act="choose-role"]') && asRoot.querySelector('[data-id="20261206-norm01"]'));
     expect(asRoot.querySelector('[data-act="new-room"]')).toBeNull();
-    expect(asRoot.querySelector(".nx-rm-wall-card")).toBeNull();
+    expect(asRoot.querySelector('[data-room="true"]')).toBeNull();
 
     // 1c. 常规任务 ReportCard：正常展示常规交付按钮，隐藏「升为协作室」按钮
     const rcRoot = document.createElement("div");
@@ -218,9 +219,11 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     expect(requests.filter((r) => r.method === "POST" && r.path === "/api/config").length).toBe(2);
     expect(setRoot.querySelector('[data-act="open-lab-rooms"]')).not.toBeNull();
 
-    // 2a. 主助手页恢复「协作室」按钮与已有协作室卡片
+    // 2a. 新建页恢复入口，已有记录只出现在侧栏。
     await until(() => asRoot.querySelector('[data-act="new-room"]'));
-    expect(asRoot.querySelector(".nx-rm-wall-card")?.textContent).toContain("历史保留的协作室");
+    await until(() => asRoot.querySelector('[data-id="room:rm-20261206-kept01"]'));
+    expect(asRoot.querySelector('[data-room="true"]')?.textContent).toContain("历史保留的协作室");
+    expect(asRoot.querySelector(".nx-rm-wall-card")).toBeNull();
 
     // 2b. ReportCard 恢复「升为协作室」按钮
     await until(() => rcRoot.querySelector('[data-act="upgrade-room"]'));
@@ -237,6 +240,7 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     });
     expect(setRoot.querySelector('[data-field="/labs/rooms"]')?.getAttribute("data-enabled")).toBe("false");
     expect(asRoot.querySelector('[data-act="new-room"]')).toBeNull();
+    expect(asRoot.querySelector('[data-room="true"]')).toBeNull();
     // 恢复为开启态，再走用户手动点击关闭
     await act(async () => {
       daemonState.value = { ...daemonState.value!, labs: { rooms: true } };
@@ -255,7 +259,7 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     expect(roomsEnabled).toBe(false);
     expect(daemonState.value?.labs?.rooms).toBe(false);
     await until(() => !asRoot.querySelector('[data-act="new-room"]'));
-    expect(asRoot.querySelector(".nx-rm-wall-card")).toBeNull();
+    expect(asRoot.querySelector('[data-room="true"]')).toBeNull();
     expect(rcRoot.querySelector('[data-act="upgrade-room"]')).toBeNull();
     await until(() => rmRoot.querySelector('[data-lab-disabled="rooms"]'));
 

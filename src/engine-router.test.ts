@@ -78,6 +78,39 @@ describe("V4 动态引擎路由器 resolveEngineSpec", () => {
       .toMatchObject({ model: "opus", effort: "high" });
   });
 
+  test("providerDefaults 作为引擎级默认补齐未指定模型/深度，退市或不兼容配置优雅降级", () => {
+    const providerDefaults = {
+      codex: { model: "gpt-5.6-sol", effort: "xhigh" },
+      claude: { model: "opus", effort: "xhigh" },
+      agy: { model: "gemini-4-neon", effort: "xhigh" },
+    };
+    // 1. 仅指定引擎（或活跃引擎留空模型/深度）时自动落到该引擎默认模型与深度
+    expect(resolveEngineSpec({
+      activeEngine: { provider: "claude", model: "", effort: "" },
+      providerDefaults,
+    })).toEqual({ providerId: "claude", model: "opus", effort: "xhigh", source: "activeEngine" });
+    expect(resolveEngineSpec({
+      explicit: { provider: "agy", model: "", effort: "" },
+      providerDefaults,
+    })).toEqual({ providerId: "agy", model: "gemini-4-neon", effort: "xhigh", source: "explicit" });
+    // 2. 显式指定其他模型时不串入原默认模型的专属深度
+    expect(resolveEngineSpec({
+      explicit: { provider: "agy", model: "gemini-4-carbon" },
+      providerDefaults,
+    })).toEqual({ providerId: "agy", model: "gemini-4-carbon", source: "explicit" });
+    // 3. 退市/非法 providerDefaults 自动剥离，不阻塞派发
+    expect(resolveEngineSpec({
+      activeEngine: { provider: "codex", model: "", effort: "" },
+      providerDefaults: { codex: { model: "gpt-5.0-retired", effort: "ultra" } },
+      fillDefaultCodexModel: true,
+      codexFallbackModel: "gpt-5.6-sol",
+    })).toMatchObject({ providerId: "codex", source: "activeEngine" });
+    expect(resolveEngineSpec({
+      explicit: { provider: "codex", model: "gpt-5.5" },
+      providerDefaults: { codex: { effort: "ultra" } },
+    })).toEqual({ providerId: "codex", model: "gpt-5.5", source: "explicit" });
+  });
+
   test("退市或非法角色模型（如 codex/gpt-5.0-retired）优雅降级，绝不阻塞派发", () => {
     const res = resolveEngineSpec({
       role: { engine: "codex", model: "gpt-5.0-retired", effort: "xhigh" },

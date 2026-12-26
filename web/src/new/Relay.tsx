@@ -30,12 +30,14 @@ export function HandoffPop({ sessionId, dev, onClose }: { sessionId: string; dev
       <div class="nx-pop-h"><b>{t("接力到另一引擎")}</b><span class="nx-dim mono">{cur} →</span></div>
       <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { setProvider((e.target as HTMLSelectElement).value); setSel({}); }}>
         {PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{capOf(c, p).label}{p === cur ? t("（当前）") : ""}</option>)}</select></label>
-      <label class="nx-field">{t("模型")}<select class="nx-select" value={ch.model} onChange={(e) => {
+      <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!ch.model && !capOf(c, provider).models.length} value={ch.model} onChange={(e) => {
         const nextModel = (e.target as HTMLSelectElement).value;
         const nextEffs = providerEfforts(c, provider, nextModel);
         setSel({ model: nextModel, ...(ch.effort && nextEffs.includes(ch.effort) ? { effort: ch.effort } : {}) });
       }}>
-        <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
+        {!ch.model && !capOf(c, provider).models.length ? <option value="">{t("未检测到可用模型")}</option>
+          : !ch.model ? <option value="" disabled>{t("未指定")}</option> : null}
+        {[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
       <label class="nx-field">{t("思考深度")}<select class="nx-select" disabled={!ch.efforts.length} value={ch.effort} onChange={(e) => setSel({ ...sel, effort: (e.target as HTMLSelectElement).value })}>
         {!ch.efforts.length ? <option value="">{t("无档位")}</option>
           : !ch.effort ? <option value="" disabled>{t("未指定")}</option> : null}

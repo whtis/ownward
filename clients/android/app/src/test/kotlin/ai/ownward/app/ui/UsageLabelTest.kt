@@ -20,6 +20,14 @@ class UsageLabelTest {
         assertEquals(0, usageSeverity(u.forProvider("claude")))
     }
 
+    @Test fun agyUsesGroupsAndOnlyReportedResetTimes() {
+        val u = usage("""{"agy":{"status":"ok","windows":[{"group":"Gemini","label":"5h","seconds":18000},{"group":"Claude/GPT","label":"5h","seconds":18000,"percent":77,"resetsAt":"2020-01-01T01:00:00Z"},{"group":"Gemini","label":"5h","seconds":18000,"percent":46.4,"resetsAt":"2027-01-15T11:10:00.000Z"},{"group":"Claude/GPT","label":"周","seconds":604800,"percent":99.8}]}}""")
+        assertEquals("已用\nGemini · 5h 46%，3h10m 后重置\nClaude/GPT · 周 >99%", agyUsageLabel(u.forProvider("agy"), now))
+        assertNull(u.forProvider("claude"))
+        assertEquals("请检查 agy 登录", agyUsageLabel(usage("""{"agy":{"status":"sign_in"}}""").agy))
+        assertEquals("暂无额度数据", agyUsageLabel(null))
+    }
+
     @Test fun staleOrBrokenResetTimesDropTheParenthesis() {
         assertEquals("", usageEta("not-a-date", now))
         assertEquals("", usageEta("2027-01-15T07:59:00Z", now))

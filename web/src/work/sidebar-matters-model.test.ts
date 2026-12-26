@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { DevRecentItem } from "../types.ts";
+import { pendingRequestedAtMap, sidebarPendingProjection } from "./triage-model.ts";
+import type { DecisionView, DevRecentItem } from "../types.ts";
 import { NO_PROJECT, type WorkItemX } from "./list-model.ts";
 import {
   aggregateSubtasksSignal,
@@ -667,4 +668,30 @@ describe("V4 侧栏三分类模型（Y 原行稳态 × 状态 / 项目）", () =
     const idle = idleArchiveCandidates(pool, [], Date.now(), IDLE_ARCHIVE_DAYS);
     expect(idle.map((x) => x.id)).toEqual(["room:rm-keep"]);
   });
+});
+
+test("隐藏编排和协作席位按归属补待办，已读和运行中均可提升；不串共享会话、不重复计拍板", () => {
+  const decide = (id: string, workItemId: string | null | undefined, requested: number): DecisionView => ({
+    id, workItemId, taskId: "seat", sessionId: "shared", requestId: id, kind: "tool",
+    state: "pending", requestedAt: new Date(requested).toISOString(), policy: null,
+    subject: { toolName: "Read", brief: id },
+  });
+  const decisions = [
+    decide("room-b", "room:alpha", 500), decide("room-a", "room:alpha", 300),
+    decide("ask", "as:a", 200), decide("orphan", null, 1), decide("legacy", undefined, 900),
+    { ...decide("expired", "as:b", 20), state: "expired" as const },
+  ];
+  const board = [
+    item("room:alpha", "needs-you", { links: { sessionId: "dev" }, pending: 1, decisionIds: ["room-a"] }),
+    item("as:a", "done", { kind: "ask", seen: true, links: { sessionId: "shared" } }),
+    item("as:b", "running", { kind: "ask", links: { sessionId: "shared" } }),
+  ];
+  const pool = board.map(sidebarPendingProjection(decisions));
+  expect(pool.map((it) => it.pending)).toEqual([2, 1, 0]);
+  expect(pool[2]).toBe(board[2]);
+  expect(board[1]?.seen).toBe(true);
+  expect(countPendingAttention(pool)).toBe(2);
+  expect(filterSidebarPool(pool, "pending").map((it) => it.id)).toEqual(["room:alpha", "as:a"]);
+  expect(pendingRequestedAtMap(decisions)).toEqual(new Map([["room:alpha", 300], ["as:a", 200], ["shared", 900], ["seat", 900]]));
+  expect(board.map(sidebarPendingProjection([]))).toEqual(board);
 });

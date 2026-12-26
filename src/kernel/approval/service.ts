@@ -567,29 +567,35 @@ export class ApprovalService {
  *  - 协作室任务或协作室决策卡 → 映射到 `room:<roomId>`；
  *  - 普通任务 → 映射到 `taskId`（并附带 `sessionId` 与 `decisionId`）。 */
 export async function resolveDecisionNotifyTarget(
-  d: Pick<Decision, "id" | "taskId" | "sessionId" | "actionId">,
+  d: Pick<Decision, "id" | "taskId" | "sessionId" | "actionId"> & { runId?: string },
   dataRoot = DATA,
+  tasks?: ReadonlyMap<string, import("../../dispatch.ts").WorkTask>,
 ): Promise<{ route: string; itemId: string; taskId?: string; sessionId?: string; threadId?: string; roomId?: string; decisionId: string }> {
   const { assistantCardRoute, roomRoute, taskRoute } = await import("../../notify-target.ts");
   const roomFromAction = typeof d.actionId === "string"
     ? /^room-(?:plan|qa|halt|choice):([^:]+)/.exec(d.actionId)?.[1]
     : undefined;
-  let task: import("../../dispatch.ts").WorkTask | undefined;
-  try {
-    const { loadTasks } = await import("../../dispatch.ts");
-    task = loadTasks().find((t) => t.id === d.taskId);
-  } catch { /* 测试或无 tasks.json 时回退到 d.taskId */ }
+  // 列表按整页共用同一份任务快照，单次通知仍按当前注册表解析。
+  let task = tasks?.get(d.taskId);
+  if (!tasks) {
+    try {
+      const { loadTasksAt } = await import("../../dispatch.ts");
+      task = loadTasksAt(dataRoot).find((t) => t?.id === d.taskId);
+    } catch { /* 无任务注册表时回退到 d.taskId */ }
+  }
 
   if (task?.kind === "org-main") {
-    let threadId = task.orgCardKey?.trim() || "";
+    const { orgCardThreadId, userMsgIdForRun, userMsgIdOf } = await import("../../org-main.ts");
+    let threadId = orgCardThreadId(task.orgCardKey?.trim()) || "";
     if (!threadId && d.sessionId) {
       try {
-        const [{ userMsgIdOf }, { readThread, resolveThreadRoot }, { SessionRunnerBridgeStore }] = await Promise.all([
-          import("../../org-main.ts"),
+        const [{ readThread, resolveThreadRoot }, { SessionRunnerBridgeStore }] = await Promise.all([
           import("../../assistant.ts"),
           import("../sessions/bridge-store.ts"),
         ]);
-        const msgId = userMsgIdOf(new SessionRunnerBridgeStore(dataRoot).list(d.sessionId));
+        const commands = new SessionRunnerBridgeStore(dataRoot).list(d.sessionId).filter(c => c.taskId === d.taskId);
+        // 旧共享会话里可能已有下一件事在跑。只有早期缺少 runId 的通知才允许查当前轮。
+        const msgId = d.runId ? userMsgIdForRun(commands, d.runId) : userMsgIdOf(commands);
         if (msgId) threadId = resolveThreadRoot(readThread(dataRoot), msgId) ?? msgId;
       } catch { /* 容错：回退主助手首页 */ }
     }

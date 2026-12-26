@@ -214,6 +214,14 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     try { return json(await computeInsights({ days, refresh, sweepReport })); }
     catch (e) { log(`insights: 统计失败（${e instanceof Error ? e.message : e}）`); return json({ ok: false, msg: "运行洞察暂时算不出来，稍后再试", errorCode: "INSIGHTS_FAILED" }, 500); }
   }
+  // agy 启动较慢，且会访问网络。只有实际展示 AGY 的客户端才请求，不阻塞另外两家。
+  if (p === "/api/usage" && url.searchParams.get("provider") === "agy") {
+    if (req.method !== "GET") return json({ ok: false }, 405);
+    const { agyUsage } = await import("./agy-usage.ts");
+    const response = json({ ok: true, agy: await agyUsage(cfg.providers?.agy) });
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
   if (p === "/api/usage") return json({ ok: true, ...(await (await import("./provider-usage.ts")).providersUsage()) });
   if (p === "/api/providers/catalog") {
     const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";

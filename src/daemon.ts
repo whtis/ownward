@@ -20,6 +20,8 @@ import { recoverDispatchingRuns } from "./runs/repository.ts";
 import { recoverStartupLaunches } from "./kernel/sessions/startup-launch-recovery.ts";
 
 const PID_FILE = join(DATA, "daemon.pid");
+let stopping = false;
+let stopDispatchQueue: (() => void) | undefined;
 
 function acquireLock() {
   ensureDir(DATA);
@@ -32,10 +34,10 @@ function acquireLock() {
     } catch { /* stale pid */ }
   }
   writeFileSync(PID_FILE, String(process.pid));
-  let cleaning = false;
   const cleanup = async () => {
-    if (cleaning) return;
-    cleaning = true;
+    if (stopping) return;
+    stopping = true;
+    stopDispatchQueue?.();
     markLife("signal(SIGTERM/SIGINT)");
     try {
       const { shiftService } = await import("./shift/service.ts");
@@ -345,6 +347,11 @@ async function main() {
     }).catch((e) => log(`assistant recover: ${e}`));
   }
   if (!staging) {
+    void import("./today/dispatch-queue.ts").then(({ dispatchQueue }) => {
+      if (stopping) return;
+      stopDispatchQueue = () => dispatchQueue.stop();
+      dispatchQueue.start();
+    }).catch((e) => log(`dispatch queue start failed: ${e}`));
     void import("./shift/service.ts").then((m) => {
       m.shiftService().setOnSettled(() => kickReap());
       m.shiftService().start();

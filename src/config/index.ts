@@ -148,24 +148,31 @@ function valueAt(root: unknown, parts: string[]): { exists: boolean; value?: unk
   return { exists: true, value: current };
 }
 
-function validateEnginePair(prefix: string, spec: { provider?: unknown; model?: unknown; effort?: unknown }, effective: any, issues: SettingsIssue[]) {
+function validateEnginePair(
+  prefix: string,
+  spec: { provider?: unknown; model?: unknown; effort?: unknown },
+  effective: any,
+  issues: SettingsIssue[],
+  keys: { model: string; effort: string } = { model: "model", effort: "effort" },
+) {
   const provider = String(spec?.provider ?? ""), model = String(spec?.model ?? ""), effort = String(spec?.effort ?? "");
-  if (!provider && effort) issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "未选择引擎时不能设置思考深度" });
+  const modelPath = `${prefix}/${keys.model}`, effortPath = `${prefix}/${keys.effort}`;
+  if (!provider && effort) issues.push({ path: effortPath, code: "VALUE", message: "未选择引擎时不能设置思考深度" });
   else if (provider === "codex") {
-    if (model === "default") issues.push({ path: `${prefix}/model`, code: "VALUE", message: "请选择具体 Codex 模型或留空" });
-    else if (effort && !isCodexModelEffortPair(model || defaultCodexModel(effective?.llm?.codexModel), effort)) {
-      issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "Codex 模型与思考深度组合不受支持" });
+    if (model === "default") issues.push({ path: modelPath, code: "VALUE", message: "请选择具体 Codex 模型或留空" });
+    else if (effort && !isCodexModelEffortPair(model || effective?.providers?.codex?.defaultModel || defaultCodexModel(effective?.llm?.codexModel), effort)) {
+      issues.push({ path: effortPath, code: "VALUE", message: "Codex 模型与思考深度组合不受支持" });
     }
   } else if (provider === "agy") {
     if (effort && (!isAgyEffort(effort) || !isAgyModelEffortPair(model || undefined, effort))) {
-      issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "Antigravity 模型与思考深度组合不受支持" });
+      issues.push({ path: effortPath, code: "VALUE", message: "Antigravity 模型与思考深度组合不受支持" });
     }
   } else if (provider === "pi") {
     if (effort && (!isPiEffort(effort) || !isPiModelEffortPair(model || undefined, effort))) {
-      issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "pi 模型与思考深度组合不受支持" });
+      issues.push({ path: effortPath, code: "VALUE", message: "pi 模型与思考深度组合不受支持" });
     }
   } else if ((provider === "claude" || provider === "codebuddy") && effort && !effortsForProvider(provider).some((e) => e === effort)) {
-    issues.push({ path: `${prefix}/effort`, code: "VALUE", message: `${provider} 思考深度不受支持` });
+    issues.push({ path: effortPath, code: "VALUE", message: `${provider} 思考深度不受支持` });
   }
 }
 
@@ -178,6 +185,10 @@ const MODEL_SETTING_PATHS: ReadonlySet<string> = new Set([
   "/llm/agyModel",
   "/llm/codebuddyModel",
   "/llm/roleMatchModel",
+  "/providers/claude-code/defaultModel",
+  "/providers/codex/defaultModel",
+  "/providers/agy/defaultModel",
+  "/providers/pi/defaultModel",
 ]);
 
 function validateNode(value: unknown, spec: SettingSchemaNode, path: string, issues: SettingsIssue[]) {
@@ -333,6 +344,18 @@ export function validateSettingsPatches(
     validateEnginePair("/dispatch/defaults", (afterEffective as any).dispatch?.defaults ?? {}, afterEffective, issues);
     validateEnginePair("/activeEngine", (afterEffective as any).activeEngine ?? {}, afterEffective, issues);
     validateEnginePair("/assistant", (afterEffective as any).assistant ?? {}, afterEffective, issues);
+    for (const [key, provider] of [["claude-code", "claude"], ["codex", "codex"], ["agy", "agy"], ["pi", "pi"]] as const) {
+      const p = (afterEffective as any).providers?.[key] ?? {};
+      if (p.defaultModel || p.defaultEffort) {
+        validateEnginePair(
+          `/providers/${key}`,
+          { provider, model: p.defaultModel, effort: p.defaultEffort },
+          afterEffective,
+          issues,
+          { model: "defaultModel", effort: "defaultEffort" },
+        );
+      }
+    }
   }
   if (!issues.length && (afterEffective as any).dispatch?.defaults?.permission === "bypass" && (afterEffective as any).architecture?.allowFullAccess !== true) {
     issues.push({ path: "/dispatch/defaults/permission", code: "VALUE", message: "默认权限使用 bypass 前必须先开启 architecture.allowFullAccess" });

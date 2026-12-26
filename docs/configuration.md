@@ -44,6 +44,7 @@
 | `engine.compactAtTokens` | `180000` | 长会话自动压缩的默认绝对上限（`src/compact-policy.ts` + `src/session-compact.ts`）：生效阈值取 `min(模型实际窗口 × compactWindowPercent%, 引擎绝对上限)`，主会话 `org-main` 额外封顶 `100000`。Claude / Antigravity / CodeBuddy 后台会话在轮次之间空闲超阈值时自动发 `/compact`（agy 与 codebuddy 须在 `session-updated.commands` 里宣告了 `compact`），同一会话 15 分钟冷却、每轮巡检（120s）最多发 2 个且主会话优先，维护轮不改写 `endedAt` / `exitCode`；上下文只认 request 级**正值** usage（Magpie 等兼容网关会从 `message_delta` 补采）。Codex 走无状态 `codex exec`，由 Runner 启动时自动按同一套公式透传 `--config model_auto_compact_token_limit=<N>`（尊重 `~/.codex/config.toml` 里更严格的上限，支持配置热重载）。0 关闭未单独覆盖的引擎；`engine.autoCompact=false` 关闭全部引擎 |
 | `engine.compactWindowPercent` | `70` | 窗口比例上限（0–95 整数百分比，0 表示不按窗口百分比封顶，只看绝对上限）：自动适配 128k/200k 小窗口与 1M 大窗口（如 200k 窗口 70% = 140k，早于引擎原生线；1M 窗口受绝对上限封顶，不拖到 700k+）|
 | `engine.compactByProvider` | `{claude:0, agy:0, codex:220000, codebuddy:0}` | 按引擎覆盖绝对 token 上限（`0` 表示沿用 `engine.compactAtTokens`）。Codex 默认 `220000`，配合 70% 窗口比例可在 272k 模型下约 190k、在 500k/872k 扩展窗口下 220k 触发原生压缩，守住 >272k 长上下文计价阶梯 |
+| `providers.<id>.defaultModel` / `defaultEffort` | `""` | 各引擎（`claude-code` / `codex` / `agy` / `pi`）在 Ownward 内的默认真实模型与默认思考深度，可在「设置 → 模型 → 各引擎默认模型」直接下拉选择并热生效；切引擎、派发或未显式指定模型时优先采用（按实时目录软校验，退市时自动回退 CLI 自身配置或目录首项），选择器不再展示笼统的「默认模型」空项 |
 | `providers.agy.mcpServers` | `[]` | agy acp 在 `session/new` / `session/resume` 时**同步**预加载的额外 stdio MCP：`[{name, command, args, env}]`（`env` 可写对象或 `[{name,value}]`；保留名 `ownward` 不许占）。用途：agy 插件 MCP（如 agy-fast）在 ACP 冷启时异步加载、第一轮工具表里没有（2026-12-01 实测：首轮 NONE、第二轮才出现）。名字写成插件注册时的同名（agy-fast 是 `agy-fast_fast`，工具名才是 `mcp_agy-fast_fast_*`，插件随后加载也不会重复注册）；`command` 写绝对路径（launchd 的 PATH 不含 nvm）|
 | `providers.agy.idleTtlMs` | `1200000` | 空闲的 `agy acp` 常驻进程（连同它拉起的 MCP 子进程）多久没活动就回收，`nativeRef` 保留，下一句自动 `session/resume`（多 2–6 秒冷启）。0 = 不回收 |
 | `providers.pi.enabled` | `false` | 启用 pi（`@earendil-works/pi-coding-agent`）作为可派发引擎。opt-in 默认关闭；支持流式输出、续聊、中断、会话内 `set-options` 与 `--fork`，不支持沙箱/审批/额外目录/图片入参与主会话 MCP 编排 |
@@ -61,11 +62,11 @@
 | `gitHygiene` | 开 / 每周五 `17:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；支持 `frequency`（`weekly` / `weekdays` / `daily`，默认 `weekly`）、`weekday`（`mon`–`sun`，默认 `fri`）与 `schedule`（`HH:MM`，默认 `17:00`，按配置时区）；按状态指纹去重冷却（默认 3 天），含 P1 或每周汇总时自动生成 Share HTML 清单并经飞书卡片（`quietExempt`）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
 | `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉；普通后台任务若持续活跃但单轮连续运行超过 `maxTurnMinutes`（默认 120，0 关闭），也会开 Action 提示疑似陷入长循环（不自动强杀，点击「再等等」或提醒后 1 小时冷却）。主会话（Ownward 主会话、角色主会话）也看静默卡住：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡（不触发 `long-turn`）。|
 | `dispatch.worktreeRetentionDays` | `0` | 干净且已落地的 worktree 几天没动就自动回收（daemon 每天扫一次；有未提交改动或未落地提交的永不自动删）；0 关闭。手动：`own worktrees` / `own worktrees clean`，或工作台「系统」页 |
-| `activeEngine` | 跟随默认 | 全局默认引擎、模型及思考深度，可在 Web 侧栏底部选择器或「设置 → 模型」中双向同步修改。任务内切换绑定当前会话；新建派发框、主助手新卡与卡内追问的手选值随本次发送，发送成功后清空。 |
+| `activeEngine` | 跟随默认 | 全局默认引擎、模型及思考深度，可在 Web 侧栏底部选择器或「设置 → 模型」中双向同步修改。任务内切换绑定当前会话；新建派发框、助手会话与后续追问的手选值随本次发送，发送成功后清空。 |
 | `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「模型 → 派发默认」可编辑，描述留空=开「待命会话」进会话再说。思考深度不再提供笼统的「默认」档位，各入口直接展示与保存引擎/模型声明的真实档位标识（兼容旧配置中留空的 `effort`，未声明时不猜测） |
 | `engine.autoCompact` | `true` | 自动压缩上下文总开关（控制 Claude / Antigravity / CodeBuddy 轮间 `/compact` 与 Codex 启动透传原生阈值）|
-| `assistant.mode` | `session` | 主助手怎么处理你说的话。`session`：发进长期存在的「Ownward 主会话」（`src/org-main.ts`，默认共享一条，事卡指定引擎时按该卡及模型选项另建 Runner 会话，第一次发送时才建；cwd 是 vault 根、没有 shell，只用 Read / Grep / Glob 看角色与项目记忆，用 `list_roles / list_tasks / consult_role / dispatch_task / follow_task / ask_user / debate_plan` 问角色、派活、追加、派活前一次问清决策点或方案辩论），这一轮结束后把最后一句和派发卡投影回主对话；主会话起不来（Runner 不在、建不出来）就自动走老路径，那条回话标 `mode: "simple"`。`simple`：一律走老路径（一次性 llmJson 分派，规则在 `prompts/assistant-simple.md`）|
-| （主助手新对话，无开关） | — | 主助手标题栏「新对话」、⌘⇧O、或在主助手里打 `/new` `/clear`（飞书私聊同样）→ `POST /api/assistant/new`：主会话 new-session 丢上下文重开、`mainMemoryHash` 清空（下一句重新带指令信封），`thread.jsonl` 追加一条 `divider: true` 的分隔线。主助手还在处理某句、或主会话这一轮在跑时拒绝（409）。界面默认只画最后一条分隔线之后的；分隔线之后回来的旧任务结论连同它那一问一起带进来；「查看更早的对话」接上之前的。移动端不认识 `divider` 字段，照正文画「—— 新对话 ——」 |
+| `assistant.mode` | `session` | `session` 使用 `org-main` 编排角色。Web 新建会话首次发送时分配独立 Runner 上下文。每个话题可查询、咨询和派发，追加任务时核对原话题归属。默认工作目录为 vault 根，不开放 shell。Runner 无法启动时回退到 `simple` 一次性分派，规则见 `prompts/assistant-simple.md`。 |
+| 新建与续聊 | 无开关 | Web 侧栏「新建会话」直接打开输入框。首次发送用 `POST /api/assistant/send` 并携带 `newThread: true`，续聊用 `threadId`。在助手输入框发送纯文本 `/new` 或 `/clear` 只切到新建页。原共享客户端仍支持 `POST /api/assistant/new`，旧分隔线和历史记录保持可读。 |
 | `assistant.provider` | `""` | Ownward 主会话专用引擎（`claude` / `codex` / `agy` / `codebuddy`，不含无 MCP 编排协议的 `pi`）；留空则跟随当前活跃引擎与派发默认 |
 | `assistant.model` | `""` | Ownward 主会话专用模型（需搭配 `assistant.provider` 使用；未指定引擎时仅作 Claude 兜底回退，留空跟随引擎默认）|
 | `assistant.lark.enabled` | `false` | 飞书私聊 → 主助手（`src/lark-assistant.ts`）：你本人私聊机器人的文字消息交给主助手按 `prompts/assistant.md` 分派，它的每条回话引用你那条原话回到同一个私聊（引用失败只记日志，不改成直接发——超时时请求多半已到，再发就是两条）——直接回答 / 失败是一行文字，派了 / 追加了是带「打开任务」的卡，拿不准交给谁是带候选按钮的选角色卡（点了和网页同一个入口），任务的结论原样整段回来（markdown 渲染，最多 6000 字，末尾一行落款写谁办的、任务链接），可以直接转发。只认你本人（`notify.larkUserId`）的私聊，别人的、群里的照旧走 triage；图片 / 文件回一句「只收文字」。接管的消息不再进 triage、不计飞书 tab 未读。需要 `connectors.lark.enabled` + 机器人订阅了 `im.message.receive_v1` 与 `card.action.trigger`。预发布的安全覆盖会把它关掉 |
@@ -84,14 +85,52 @@ Ownward 启动 Codex Provider 时为项目指令预留 128 KiB。本机 Codex �
 Codex 的「Fast」（`service_tier = "priority"`，更快但额度消耗更高）目前跟随你的 `~/.codex/config.toml`，Ownward 不单独下发。
 Claude Code 的 Fast mode 在 headless 下要 `--settings '{"fastMode":true}'` 才允许开启，且订阅未开 extra usage 的账号
 会被服务端拒（init 帧 `fast_mode_disabled_reason=extra_usage_disabled`），Ownward 暂不暴露开关。
-订阅额度来自 `/api/usage`，两家均缓存 60 秒。Claude 优先读 OMC statusline 缓存，必要时用 Keychain 里的 OAuth token
+Claude 和 Codex 的订阅额度来自 `/api/usage`，均缓存 60 秒。Claude 优先读 OMC statusline 缓存，必要时用 Keychain 里的 OAuth token
 请求 `api.anthropic.com/api/oauth/usage`（5h 和可选的周窗口）。Codex 用 `$CODEX_HOME/auth.json` 的 ChatGPT token
 请求 `chatgpt.com/backend-api/wham/usage`，只取账号的主、次窗口，按模型单独计量的额度不计入这里。
-侧栏按派发默认引擎显示账号各窗口的已用比例，自动模式跟随角色，无读数时不展示百分比。任务抽屉按会话引擎取数，系统运行页列出两家。
+侧栏按派发默认引擎显示账号各窗口的已用比例，自动模式跟随角色，无读数时不展示百分比。任务抽屉按会话引擎取数，系统运行页列出各家。
+
+AGY 额度通过 `GET /api/usage?provider=agy` 单独按需查询，要求开启 `providers.agy.enabled` 并使用原版 agy 1.5.22+（单个可执行文件，默认 `agy`）。请在本机 CLI 登录。Ownward 只运行 `agy --version` 和 `agy usage --json` 查询额度，由 CLI 管理认证。按 Gemini、Claude/GPT 分组显示返回的 5h 和周窗口已用比例，仅在有实际重置时间时展示。侧栏悬停窗口可查看重置时间，「系统状态 → 运行状态 → 订阅额度」和任务抽屉可查看详情。仅报次数、使用 API key 或账号不返回比例时，不估算剩余额度。
+
+查看时每分钟请求一次，daemon 合并并发查询，通常缓存 5 分钟，刷新失败清空并等待 1 分钟，遇到限频等待 15 分钟。切换本机 CLI 账号后请留意更新时间，缓存过期后才会重新读取。详见[额度来源、政策核查与上游风险](agy-quota-2026-12-26.md)。
 
 ## 角色协作
 
 普通后台事项（有角色绑定，非外接任务）可用 `list_collaborators / delegate_task / read_delegations` 做同 scope 协作。派工使用稳定 request_key，父/root身份创建时冻结；工作页“协作进展”展示原文回报并可跳子事项，子任务仍在运行时主卡显示等待。回报随用户下一轮消息带回原事项，不在后台自动唤醒。细节、边界及验证见[角色协作流程](collaboration-workflow.md)。
+
+## 看板派发队列
+
+在 Web 的「今日 → 会话看板 → 派发队列」选择角色和目录，或只指定已授权的目录。默认每行一件，取消「按行拆分」可写一件多行任务。每批最多 20 件，每件最多 10000 字，队列最多保留 100 件。排队适用于彼此独立的工作，有先后依赖的任务应等前一件验收后再发。
+
+初始暂停，并发上限为 2，可调为 1 至 6。点「开始派发」后按加入顺序启动，直到手动暂停。自动派发开启时，新加入的任务也会自动启动。并发只计算本队列，等待答复、审批和结果待核对的任务占用名额。暂停和降低上限保留已启动的工作。待派发的任务可以撤回，已启动的任务请打开原会话处理。
+
+队列沿用引擎设置，按工作区权限派发，开工时复核目录、角色和范围。pi 无法限制工作区权限，需切换引擎后再加入。预发布环境和后台 AI 暂停期间不会自动开工。派发接口 `POST /api/today/dispatch-queue` 需要人工身份。队列保存在数据目录的 `dispatch-queue.json`，请勿手动修改。
+
+成功的任务移出队列，结果可从看板或会话找回。失败记录可移除。服务重启后会用任务标记找回已派发的工作，不会自动重发。遇到「待核对」先查看原会话和执行记录，确认状态后再释放名额，避免同时启动两份相同工作。
+
+## 跟踪 PR、批量退改和双方案
+
+### 看会话在等谁
+
+在执行卡、父会话的协作进展或「今日 → 会话看板 → 跟踪 PR」查看已订阅 PR 的检查时间和链接。明确有排队或运行中的检查才显示「等 CI」，有待评审证据时显示「等评审」。仍在执行的会话保留运行状态。需要你答复时，请求优先，原报告仍能打开。
+
+后台沿用约 3 分钟一次的巡检，最多跟踪 14 天。超过 10 分钟没有新证据，点 PR 或构建链接到 GitHub 核对。没有快照、退订、关闭和合并分别显示。其他人的评论和 CI 变动不会自行向引擎发消息或放行。本人新评论沿用原订阅的处理规则。
+
+### 把几处意见一次交回
+
+打开任务的「改动」，点一行，按住 Shift 点同一改动块的另一行。触屏可点「选多行」再点结束行。写完意见点「暂存批注」，切换文件继续添加。点「预览退改」核对收件会话、路径、补丁版本、行号和片段，再点「一次退改」。意见合为一条消息。网络响应不确定时用原批次重试，先核对会话再决定是否放弃重试。
+
+批注按标签页、事项和会话隔离。刷新改动后，原片段仍唯一时可跟随位移，重复或缺失时请重新选行。发送后可以逐条返回原处复验。旧轮次和 PR 的片段也要能在当前任务补丁中找到。只有文件名的未跟踪文件暂不可批注。批注草稿没有跨设备同步，清除网站数据或关掉标签页前请先处理。
+
+### 需要比较两个引擎时
+
+在「今日 → 会话看板 → 双方案对比」选已授权的 Git 仓库根目录，指定初选 A 和备选 B，选仓库已有的检查并填写共同需求。可选引擎来自已启用且检测到安装的 Claude Code、Codex 和 Antigravity。开始时冻结当前 HEAD，原目录未提交的更改不会进入试跑。两个任务分别从该提交新建工作树，以工作区权限执行，不绑定角色，不走派发队列。预发布和后台 AI 暂停时不能发起。
+
+两个引擎收到相同的要求和检查命令。服务端只采信首轮中这条命令的可信退出码，并对首轮树做 `git diff --check`。缺失回执、改写了命令或只收到文字说明都标为未确认。可以分别打开原会话、检查失败项和查看改动。对比只统计首轮，B 的用量是额外开销。令牌数与费用来自用量台账，可能稍后补齐，未上报的费用保留为未知。
+
+选中只记录保留 A 或改选 B。选择前系统重新核对工作树、分支、首轮版本和待答状态。已追问或被改动的方案不能按旧版本入选。检查失败或未确认时仍可明确选入人工评审，请先核对原因。未入选的任务不能通过工作台提交、推送、开 PR 或触发交付。入选后在原任务按正常流程复验和发布，系统不会替你合并或删除另一份结果。
+
+`POST /api/today/comparisons` 需要人工身份。数据目录的 `comparisons.json` 保存试跑、首轮结果和选择记录。重启会按派发身份核对已有任务，不能确认的启动不会重发。
 
 ## 开启事件源
 

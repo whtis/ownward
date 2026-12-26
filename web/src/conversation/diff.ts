@@ -5,10 +5,8 @@
 
 export type DiffLine = { t: "+" | "-" | " "; text: string; oldNo: number | null; newNo: number | null };
 export type DiffHunk = { header: string; oldStart: number; newStart: number; lines: DiffLine[] };
-export type DiffFile = { path: string; oldPath: string; add: number; del: number; hunks: DiffHunk[]; binary: boolean; untracked: boolean; status: "modified" | "added" | "deleted" | "renamed" | "untracked" };
+export type DiffFile = { path: string; oldPath: string; add: number; del: number; hunks: DiffHunk[]; binary: boolean; untracked: boolean; truncated?: boolean; status: "modified" | "added" | "deleted" | "renamed" | "untracked" };
 export type DiffStat = { files: number; add: number; del: number };
-
-const stripAB = (p: string) => p.replace(/^[ab]\//, "").replace(/^"(.*)"$/, "$1");
 
 export function parseUnifiedDiff(text: string): DiffFile[] {
   const out: DiffFile[] = [];
@@ -26,9 +24,10 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
     const dg = /^diff --git (?:"?a\/[^"]*"?|a\/\S+) (.*)$/.exec(line);
     if (dg) {
       const parts = line.slice("diff --git ".length);
-      // `a/x b/x`：路径里有空格时服务端会加引号；取最后一个 b/ 段
+      // Git 默认不为普通空格加引号。「src b/x」不能被最后一个 b/ 截成「x」。
+      const same = /^a\/(.+) b\/\1$/.exec(parts);
       const m = /(?:^|\s)(?:"b\/(.*)"|b\/(\S+))\s*$/.exec(parts);
-      const path = stripAB(m ? (m[1] ?? m[2] ?? "") : parts.split(" b/").pop() || parts);
+      const path = same?.[1] ?? (m ? (m[1] ?? m[2] ?? "") : parts.split(" b/").pop() || parts);
       f = { path, oldPath: path, add: 0, del: 0, hunks: [], binary: false, untracked: false, status: "modified" };
       out.push(f); h = null;
       continue;
@@ -39,7 +38,7 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
     if (/^rename from /.test(line)) { f.oldPath = line.slice("rename from ".length); f.status = "renamed"; continue; }
     if (/^rename to /.test(line)) { f.path = line.slice("rename to ".length); continue; }
     if (/^Binary files /.test(line)) { f.binary = true; continue; }
-    if (/^--- /.test(line) || /^\+\+\+ /.test(line) || /^index /.test(line) || /^(old|new) mode/.test(line) || /^similarity index/.test(line)) continue;
+    if ((!h && (/^--- /.test(line) || /^\+\+\+ /.test(line))) || /^index /.test(line) || /^(old|new) mode/.test(line) || /^similarity index/.test(line)) continue;
     const hh = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(line);
     if (hh) {
       oldNo = Number(hh[1]); newNo = Number(hh[3]);
@@ -47,7 +46,8 @@ export function parseUnifiedDiff(text: string): DiffFile[] {
       f.hunks.push(h);
       continue;
     }
-    if (!h) continue;
+    if (line.startsWith("…(")) { f.truncated = true; continue; }
+    if (!h || !line) continue; // 服务端尾注和分隔空行不能成为批注目标
     if (line.startsWith("\\")) continue;   // "\ No newline at end of file"
     const c = line[0];
     if (c === "+") { h.lines.push({ t: "+", text: line.slice(1), oldNo: null, newNo: newNo++ }); f.add++; }

@@ -34,6 +34,7 @@ let catalogFailure: "" | "network" | "shape" = "";
 let delayCatalog = false, releaseCatalog: (() => void) | null = null;
 let createFailure = false;
 let createdRole: { id: string; name: string; status: string } | null = null;
+let extraCcSessions: Array<Record<string, unknown>> = [];
 function decision() { return { id: "a3:r1", taskId: "a3", sessionId: "a3", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test", brief: "Bash" }, policy: { verdict: "ask", why: "运行测试" }, state: "pending", requestedAt: "2026-11-14T00:00:00Z", rememberLimit: "session" }; }
 async function response(path: string, init?: RequestInit) {
   const url = new URL(path, "http://localhost"); const body = init?.body ? JSON.parse(String(init.body)) : null;
@@ -104,7 +105,7 @@ async function response(path: string, init?: RequestInit) {
   if (url.pathname === "/api/decisions") data = approval && !approved ? [decision()] : [];
   if (url.pathname === "/api/decisions/a3%3Ar1") { approved = true; data = { ok: true, decision: { ...decision(), state: "decided", choice: "allow" } }; }
   if (url.pathname === "/api/assistant") data = { messages: [] };
-  if (url.pathname === "/api/cc/sessions") data = [{ id: "cdx:codex:observe-fixture", kind: "codex", project: "fixture", title: "外部终端会话", mtime: 10 }];
+  if (url.pathname === "/api/cc/sessions") data = [{ id: "cdx:codex:observe-fixture", kind: "codex", project: "fixture", title: "外部终端会话", mtime: 10 }, ...extraCcSessions];
   if (url.pathname === "/api/cc/session") data = { messages: [{ role: "user", text: "旁观消息原文" }], offset: 19, truncated: false };
   if (url.pathname === "/api/cc/adopt-capability") data = { ok: true, adoptToken: "fixture-capability" };
   if (url.pathname === "/api/cc/adopt") data = { ok: true, task: { id: "adopted-test" } };
@@ -157,7 +158,7 @@ beforeEach(async () => {
   localStorage.removeItem("ownward-role-sidebar-collapsed");
   state.mattersOpen.value = false; state.sidebarCollapsed.value = false; state.listOpen.value = false;
   sessionFailure = ""; pagedSessions = false;
-  catalogFailure = ""; delayCatalog = false; releaseCatalog = null; createFailure = false; createdRole = null;
+  catalogFailure = ""; delayCatalog = false; releaseCatalog = null; createFailure = false; createdRole = null; extraCcSessions = [];
   roleStore.rolesError.value = "";
   roleStore.setRoleCreationPrefill(null);
   idle = false; archiveFailure = false; narrowCandidates = false; indexFailure = false; omitListed = new Set<string>(); archivedTasks = new Set<string>();
@@ -1165,6 +1166,39 @@ test("the phone Work sidebar opens an external conversation, returns to Observe,
       { path: "/api/cc/adopt-capability", body: { id: "cdx:codex:observe-fixture" } },
       { path: "/api/cc/adopt", body: { id: "cdx:codex:observe-fixture", adoptToken: "fixture-capability" } },
     ]);
+  } finally { render(null, root); g.matchMedia = media; ccSessions.value = null; }
+});
+
+test("Antigravity App read-only observation renders transcript without takeover button", async () => {
+  const media = g.matchMedia;
+  g.matchMedia = dynamicMedia;
+  resizeTo(1440, 900);
+  extraCcSessions = [{
+    id: "agy:app:desktop-fixture",
+    kind: "agy",
+    source: "app",
+    readOnly: true,
+    readOnlyReason: "Antigravity App 会话目前仅支持只读旁观与收割，暂不支持接管续聊",
+    cwd: "",
+    project: "antigravity-app",
+    title: "复刻坦克大战",
+    mtime: 20,
+    active: false,
+  }];
+  const { ccSessions } = await import("../observe/store.ts");
+  const readOnlyPane = () => root.querySelector(".nx-observe");
+  const callsStart = calls.length;
+  try {
+    await mount("cc:agy:app:desktop-fixture");
+    await until(() => readOnlyPane()?.textContent?.includes("旁观消息原文"));
+    const status = readOnlyPane()!.querySelector(".nx-status");
+    expect(status?.getAttribute("data-readonly")).toBe("true");
+    expect(status?.textContent).toContain("Antigravity App 会话目前仅支持只读旁观与收割，暂不支持接管续聊");
+    const buttons = [...readOnlyPane()!.querySelectorAll(".nx-status-acts button")].map((el) => el.textContent?.trim() || "");
+    expect(buttons.some((label) => label.includes("接管"))).toBe(false);
+    expect(buttons.some((label) => label.includes("收割成日志"))).toBe(true);
+    expect(buttons.some((label) => label.includes("置顶"))).toBe(true);
+    expect(calls.slice(callsStart).filter(({ path }) => path.startsWith("/api/cc/adopt"))).toEqual([]);
   } finally { render(null, root); g.matchMedia = media; ccSessions.value = null; }
 });
 

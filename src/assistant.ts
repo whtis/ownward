@@ -83,6 +83,7 @@ export interface AssistantMsg {
   replyTo?: string;           // assistant 回应的是哪句 user
   /** 归属哪件事（根锚点 id：根 user.id 或系统/主助手主动发出的独立消息 id）。首问不带；续聊（点卡片「接着说」、答 ask_user、追加同 taskId、主会话识别续接）指向根锚点 id */
   threadId?: string;
+  isolated?: true;           // 用户显式新建的独立会话。每一轮持久化，恢复/重试时仍按根 id 找 Runner。
   dispatch?: AssistantDispatch;
   ask?: AssistantAsk;
   resolves?: string;          // 回应的是哪张选角色卡（点了某个角色之后派出去的那条）
@@ -212,7 +213,7 @@ export const isThreadAnchorMsg = (m: Pick<AssistantMsg, "role" | "divider" | "re
 export function resolveThreadRoot(all: readonly AssistantMsg[], targetId: string | undefined, excludeUserId?: string): string | undefined {
   const tid = typeof targetId === "string" ? targetId.trim() : "";
   if (!tid) return undefined;
-  const hit = all.find((m) => !m.divider && m.id === tid);
+  const hit = all.find((m) => !m.divider && m.id === tid) ?? all.find(m => m.askUser?.id === tid);
   if (!hit) return undefined;
   const turnKey = hit.role === "user" ? hit.id : (hit.replyTo || hit.id);
   if (!turnKey || !all.some((m) => isThreadAnchorMsg(m) && m.id === turnKey)) return undefined;
@@ -228,6 +229,12 @@ export function threadInheritedEngine(all: readonly AssistantMsg[], threadId: st
   const prev = all.findLast((m) => !m.divider && m.role === "user" && rootOf(m.id) === targetRoot);
   if (!prev?.engine || prev.engineScope?.startsWith("default:")) return null;
   return { engine: prev.engine, engineScope: prev.engineScope || prev.threadId || prev.id };
+}
+
+/** 老客户端的默认会话仍可复用历史，但不把独立会话当成背景或自动归并的候选。 */
+export function sharedConversationMessages(all: readonly AssistantMsg[]): AssistantMsg[] {
+  const isolated = new Set(all.filter(m => m.isolated).map(m => m.id));
+  return all.filter(m => !m.isolated && !isolated.has(m.replyTo || "") && !isolated.has(m.threadId || ""));
 }
 
 /** 当前这段对话（最后一条分隔线之后，加上分隔线后有新结论带进来的旧事项）里的消息子集 */
@@ -253,7 +260,10 @@ export function currentConversationSlice(all: readonly AssistantMsg[]): Assistan
 
 /** 只认当前对话段里的事项根（防主会话把 /new 之后的新话误并进更早对话的旧卡） */
 export function resolveCurrentThreadRoot(all: readonly AssistantMsg[], targetId: string | undefined, excludeUserId?: string): string | undefined {
-  return resolveThreadRoot(currentConversationSlice(all), targetId, excludeUserId);
+  // 模型给出的归并建议不能改变用户显式选定的会话。首问没有父级。
+  const turn = excludeUserId && all.find((m) => m.role === "user" && m.id === excludeUserId);
+  if (turn && turn.isolated) return turn.threadId;
+  return resolveThreadRoot(currentConversationSlice(sharedConversationMessages(all)), targetId, excludeUserId);
 }
 
 const THREAD_TAG_RE = /<!--\s*thread:([A-Za-z0-9-]+)\s*-->/g;
@@ -554,7 +564,15 @@ export function roleBriefs(): RoleBrief[] {
     description: String((r as any).description || "").replace(/\s+/g, " ").slice(0, 160),
   }));
 }
-function taskBriefs(): TaskBrief[] {
+/** 派发已落任务表、但回执尚未落会话的间隙，不能把别的会话的任务当作普通直派。 */
+export function simpleTaskFilter(user: AssistantMsg, all: readonly AssistantMsg[], visible: readonly AssistantMsg[]) {
+  const visibleTasks = new Set(visible.map(m => m.dispatch?.taskId || m.roleProposal?.taskId));
+  const { taskOwner } = threadParents(all);
+  return (task: Pick<WorkTask, "id" | "mainRequestId">) =>
+    visibleTasks.has(task.id) || (!user.isolated && !task.mainRequestId && !taskOwner.has(task.id));
+}
+
+function taskBriefs(allowed: (task: WorkTask) => boolean): TaskBrief[] {
   const repo = new SessionRepository(DATA);
   const cwdAlive = (t: WorkTask) => {
     const cwd = repo.getByTaskId(t.id)?.cwd || t.cwd;
@@ -562,7 +580,7 @@ function taskBriefs(): TaskBrief[] {
     try { return statSync(cwd).isDirectory(); } catch { return false; }
   };
   return loadTasks()
-    .filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "role-main" && t.kind !== "org-main" && !isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0) && (t.status === "running" || cwdAlive(t)))
+    .filter((t) => allowed(t) && t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "role-main" && t.kind !== "org-main" && !isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0) && (t.status === "running" || cwdAlive(t)))
     .slice(-25).reverse().map((t) => ({
       id: t.id, title: String(t.title || t.task || "").split("\n")[0].slice(0, 80), roleId: (t as any).roleId, roleName: (t as any).roleName,
       project: t.project, status: t.status, startedAt: t.startedAt,
@@ -575,7 +593,8 @@ function rules(): string {
 
 // ---- 处理一句话 ----
 const pending = new Set<string>();
-let chain: Promise<void> = Promise.resolve();   // 一句一句按顺序处理：后一句可能在说前一句派出去的那个任务
+// 同一会话的后一句可能依赖前一句的派发。独立会话互不等待，旧客户端继续共用一条队列。
+const chains = new Map<string, Promise<void>>();
 
 // 发给了 Ownward 主会话、还没有回话的那几句（按数据根分开，单测用临时根）。handle 发完就返回了，命令还在跑：
 // threadState 的 busy 靠它，不然这一轮跑多久，界面就把这句画成 orphan 多久。daemon 重启后由 recoverOrgPending 按 bridge 找回来
@@ -631,7 +650,7 @@ export function textForSend(text: string, resendOf?: string, root = DATA): strin
   return users.findLast((m) => m.text.length > PAYLOAD_TEXT && clipPayloadText(m.text) === t)?.text ?? t;
 }
 /** 保留末尾 limit 条消息，并补回窗口内消息通过 replyTo / threadId / reportFor / resolves / answers 引用的更早根锚点，防止老事卡续聊撕裂。 */
-export function sliceWindowWithAnchors(visible: readonly AssistantMsg[], limit: number): AssistantMsg[] {
+export function sliceWindowWithAnchors(visible: readonly AssistantMsg[], limit: number, extraIds?: ReadonlySet<string>): AssistantMsg[] {
   if (limit <= 0 || visible.length <= limit) return [...visible];
   const cut = visible.length - limit;
   const head = visible.slice(0, cut);
@@ -650,6 +669,7 @@ export function sliceWindowWithAnchors(visible: readonly AssistantMsg[], limit: 
     wantedRoots.add(rootOf(key));
     wantedRoots.add(ref);
   };
+  if (extraIds) for (const id of extraIds) addRef(id);
   for (const m of tail) {
     addRef(m.threadId);
     addRef(m.replyTo);
@@ -671,7 +691,7 @@ export function sliceWindowWithAnchors(visible: readonly AssistantMsg[], limit: 
 function focusedMessages(visible: AssistantMsg[], threadId: string): AssistantMsg[] {
   const { rootOf } = threadParents(visible);
   const turn = (m: AssistantMsg) => m.role === "user" ? m.id : (m.replyTo || m.id);
-  const target = visible.find((m) => !m.divider && m.id === threadId);
+  const target = visible.find((m) => !m.divider && m.id === threadId) ?? visible.find(m => m.askUser?.id === threadId);
   if (!target) return [];
   const key = rootOf(turn(target));
   return visible.filter((m) => !m.divider && rootOf(turn(m)) === key);
@@ -693,13 +713,16 @@ export function assistantSearchHistory(root = DATA) {
   };
 }
 
-export function assistantState(limit = 200, root = DATA, threadId?: string) {
+export function assistantState(limit = 200, root = DATA, threadId?: string,
+  retain?: (visible: readonly AssistantMsg[], busy: ReadonlySet<string>) => ReadonlySet<string>) {
   // daemon 刚起、10 秒巡检还没跑过：在途的主会话那几句先找回来，免得头几秒被画成 orphan（找回是异步的，下一次轮询就对了）
   if (root === DATA && !orgRecovered.has(DATA)) void realCommandDeps().then((d) => recoverOrgPending(d)).catch((e) => log(`assistant: 找回主会话在途失败 ${errText(e)}`));
   const all = readThread(root);
   const visible = filterRoutineShiftNotices(all);
   const pending = inFlight(root);
-  const s = threadState(threadId ? focusedMessages(visible, threadId) : sliceWindowWithAnchors(visible, limit), pending);
+  // 看板按需补早期在办事项，复用这一轮读取和根锚点索引。普通会话列表仍用原窗口。
+  const extraIds = !threadId && visible.length > limit ? retain?.(visible, pending) : undefined;
+  const s = threadState(threadId ? focusedMessages(visible, threadId) : sliceWindowWithAnchors(visible, limit, extraIds), pending);
   const undelivered = undeliveredMessages(all);
   const messages = withAskAnswers(s.messages, all, undelivered).map((rawMsg) => {
     const m = normalizeShiftNoticeMessage(rawMsg);
@@ -801,6 +824,7 @@ const realNewDeps: AssistantNewDeps = {
   orgBusy: async () => {
     const { createSessionService } = await import("./session-service.ts");
     for (const { task } of assistantSessionBindings()) {
+      if (task.orgCardKey?.startsWith("card:")) continue;
       const state = await createSessionService(task.id, [task.cwd]).state(task.id);
       if (state.turn === "running" || state.queued?.length) return true;
     }
@@ -816,7 +840,7 @@ const realNewDeps: AssistantNewDeps = {
       updateTask(task.id, { mainMemoryHash: "" });
     }
     // 新对话之后再打开旧事卡时，由卡片历史建立新上下文。
-    for (const { task } of bindings) if (task.orgCardKey) updateTask(task.id, { orgRetired: true });
+    for (const { task } of bindings) if (task.orgCardKey && !task.orgCardKey.startsWith("card:")) updateTask(task.id, { orgRetired: true });
   },
 };
 /** 主助手开新对话：主会话丢上下文重开 + 对话记录里插一条分隔线（旧记录不删，界面默认只画分隔线之后的）。
@@ -901,9 +925,10 @@ export async function mutateAssistantTurn(request: AssistantControlRequest) {
   return { ok: true as const, msg: response };
 }
 
-export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine, rawUploadScope?: string, reuseUploads?: { uploadScope?: string; uploads?: AssistantUpload[] }): { ok: boolean; id?: string; msg: string; errorCode?: string } {
+export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine, rawUploadScope?: string, reuseUploads?: { uploadScope?: string; uploads?: AssistantUpload[] }, newThread = false): { ok: boolean; id?: string; msg: string; errorCode?: string } {
   let t = String(text || "").trim();
   const explicitThread = typeof rawThreadId === "string" ? rawThreadId.trim() : "";
+  if (newThread && (explicitThread || resendOf || answers != null)) return { ok: false, msg: "新会话不能同时续聊、重发或回答旧问题" };
   const uploadScopeIn = typeof rawUploadScope === "string" ? rawUploadScope.trim() : "";
   const hasRawImages = (Array.isArray(images) && images.length > 0) || reuse.length > 0;
   const hasRawUploads = Boolean(uploadScopeIn) || Boolean(reuseUploads?.uploads?.length);
@@ -917,10 +942,19 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   }
   if (t.length > MAX_TEXT) return { ok: false, msg: `太长了（${t.length} 字）：一句话最多 ${MAX_TEXT} 字，拆开发` };
   const all = cid || resendOf || answers || explicitThread ? readThread() : [];
-  const dup = cid ? all.find((m) => m.role === "user" && m.cid === cid) : undefined;
-  if (dup) return { ok: true, id: dup.id, msg: "已收到" };
+  const explicitRoot = explicitThread ? resolveThreadRoot(all, explicitThread) : undefined;
+  if (explicitThread && !explicitRoot) return { ok: false, msg: "要续的那张卡片不存在，请刷新后再试" };
+  const wrongThread = { ok: false, msg: "这条消息属于另一个会话，请返回原会话操作" };
+  const mutationId = cid?.slice(0, 80);
+  const dup = mutationId ? all.find((m) => m.role === "user" && m.cid === mutationId) : undefined;
+  if (dup) {
+    if (newThread !== !!(dup.isolated && !dup.threadId)) return wrongThread;
+    if (explicitRoot && explicitRoot !== resolveThreadRoot(all, dup.id)) return wrongThread;
+    return { ok: true, id: dup.id, msg: "已收到" };
+  }
   if (resettingConversations.has(DATA)) return { ok: false, msg: "主助手正在开新对话，请稍后再发" };
   let sourceTurn = resendOf ? all.find((m) => m.id === resendOf && m.role === "user") : undefined;
+  if (sourceTurn && explicitRoot && explicitRoot !== resolveThreadRoot(all, sourceTurn.id)) return wrongThread;
   const replies = sourceTurn ? all.filter((m) => m.role === "assistant" && m.replyTo === sourceTurn.id) : [];
   const rejected = replies.some((m) => m.delivery === "breaker-rejected" || m.delivery === "engine-rejected");
   const retryOrphan = sourceTurn && explicitThread && !replies.length && !inFlight().has(sourceTurn.id)
@@ -935,18 +969,23 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   if (answers !== undefined && answers !== null) {
     const r = resolveAnswers(all, answers);
     if ("msg" in r) return { ok: false, msg: r.msg };
-    if ("dup" in r) return { ok: true, id: r.dup.id, msg: "这张卡已经答过了" };
+    if ("dup" in r) {
+      if (explicitRoot && explicitRoot !== resolveThreadRoot(all, r.dup.id)) return wrongThread;
+      return { ok: true, id: r.dup.id, msg: "这张卡已经答过了" };
+    }
+    if (explicitRoot && explicitRoot !== r.threadId) return wrongThread;
+    if (sourceTurn && resolveThreadRoot(all, sourceTurn.id) !== r.threadId) return wrongThread;
     const question = all.find((m) => m.askUser?.id === r.answers.askId);
     sourceTurn = all.find((m) => m.role === "user" && m.id === question?.replyTo);
     ans = r.answers;
     threadId = r.threadId;
     t = r.text;   // 正文以 picks 为准，客户端带来的正文不用（评审 L2）
-  } else if (explicitThread) {
-    threadId = resolveThreadRoot(all, explicitThread);
-    if (!threadId) return { ok: false, msg: "要续的那张卡片不存在，请刷新后再试" };
-  } else if (failedSource) {
-    threadId = resolveThreadRoot(all, failedSource.id);
+  } else if (explicitRoot) {
+    threadId = explicitRoot;
+  } else if (sourceTurn && (failedSource || sourceTurn.isolated)) {
+    threadId = resolveThreadRoot(all, sourceTurn.id);
   }
+  const isolated = newThread || !!(threadId && all.find((m) => m.id === threadId)?.isolated);
   if (!origin && sessionModeConfigured()) {
     const incident = getBreakerIncident();
     if (incident) return { ok: false, errorCode: "RUNNER_BREAKER_PAUSED", msg: `主会话暂时无法发送：${incident.reason}` };
@@ -956,8 +995,9 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   else if (!engine && !origin) {
     const inherited = threadId ? threadInheritedEngine(all, threadId) : null;
     if (inherited) ({ engine, engineScope } = inherited);
-    else if (sessionModeConfigured()) ({ engine, engineScope } = orgDraftDefault());
-    else if (cfg.activeEngine?.provider) engine = assistantEngine(cfg.activeEngine);
+    else if (sessionModeConfigured()) {
+      if (!isolated) ({ engine, engineScope } = orgDraftDefault());
+    } else if (cfg.activeEngine?.provider) engine = assistantEngine(cfg.activeEngine);
   }
   const id = newId(), saved = saveAssistantImages(id, images);
   if ("msg" in saved) return { ok: false, msg: saved.msg };
@@ -979,14 +1019,26 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
     finalUploads = reuseUploads.uploads;
   }
   if (!t && !answers && !pics.length && !finalUploads.length) return { ok: false, msg: "内容为空" };
-  const m = append({ id, role: "user", text: t, ts: now(), ...(engine && { engine }), ...(engineScope && engineScope !== threadId && { engineScope }), ...(cid ? { cid: String(cid).slice(0, 80) } : {}), ...(origin ? { origin } : {}), ...(threadId ? { threadId } : {}), ...(pics.length ? { images: pics } : {}), ...(finalUploadScope && finalUploads.length ? { uploadScope: finalUploadScope, uploads: finalUploads } : {}), ...(ans ? { answers: ans } : {}), ...(failedSource && { resendOf: failedSource.id }) });
+  const m = append({
+    id, role: "user", text: t, ts: now(), ...(mutationId && { cid: mutationId }), ...(origin && { origin }),
+    ...(isolated && { isolated: true }), ...(threadId && { threadId }),
+    ...(engine && { engine }), ...(engineScope && engineScope !== threadId && { engineScope }),
+    ...(pics.length ? { images: pics } : {}),
+    ...(finalUploadScope && finalUploads.length ? { uploadScope: finalUploadScope, uploads: finalUploads } : {}),
+    ...(ans && { answers: ans }), ...(failedSource && { resendOf: failedSource.id }),
+  });
   pending.add(m.id);
-  chain = chain.then(() => handle(m)).catch((e) => {
+  const key = isolated ? threadId || id : "";
+  const chain = (chains.get(key) ?? Promise.resolve()).then(() => handle(m)).catch((e) => {
     // 处理链自己炸了（角色清单读不出来这类）：也要给这句一个下文，不然工作台只见 orphan、手机上一片安静（规则 9）
     log(`assistant: 处理链异常 ${e}`);
     try { reply({ id: newId(), role: "assistant", ts: now(), replyTo: m.id, error: true, text: `这句没处理成：${errText(e)}，请重发一遍。` }, m.origin); }
     catch (e2) { log(`assistant: 连失败回话都没落盘 ${e2}`); }
-  }).finally(() => pending.delete(m.id));
+  }).finally(() => {
+    pending.delete(m.id);
+    if (chains.get(key) === chain) chains.delete(key);
+  });
+  chains.set(key, chain);
   return { ok: true, id: m.id, msg: "已收到" };
 }
 
@@ -1049,8 +1101,9 @@ async function sendToOrgMain(user: AssistantMsg): Promise<void> {
 
 /** 老路径：一次性 llmJson 分派（prompts/assistant-simple.md）。fallback = 主会话用不了才走到这，回话标 mode: "simple" */
 async function handleSimple(user: AssistantMsg, fallback = false): Promise<void> {
-  const roles = roleBriefs(), tasks = taskBriefs(), all = readThread();
-  const visible = filterRoutineShiftNotices(all);
+  const roles = roleBriefs(), all = readThread();
+  const visible = filterRoutineShiftNotices(user.isolated ? focusedMessages(all, user.id) : sharedConversationMessages(all));
+  const tasks = taskBriefs(simpleTaskFilter(user, all, visible));
   const curSlice = currentConversationSlice(visible).filter((m) => m.id !== user.id);
   const { rootOf } = threadParents(curSlice);
   const rootCards = new Map<string, AssistantMsg>();
@@ -1110,7 +1163,7 @@ ${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.ima
 
 async function execute(plan: Plan, replyTo: string, resolves?: string, fallback = false): Promise<void> {
   const all = readThread(), user = all.find((m) => m.role === "user" && m.id === replyTo);
-  const tid = user?.threadId || plan.threadId || (plan.kind === "follow" ? threadParents(all).taskOwner.get(plan.task.id) : undefined);
+  const tid = user?.isolated ? user.threadId : user?.threadId || plan.threadId || (plan.kind === "follow" ? threadParents(all).taskOwner.get(plan.task.id) : undefined);
   const normTid = tid && tid !== replyTo ? (resolveThreadRoot(all, tid, replyTo) ?? tid) : undefined;
   const base = { id: newId(), role: "assistant" as const, ts: now(), replyTo, ...(normTid ? { threadId: normTid } : {}), ...(resolves ? { resolves } : {}), ...(fallback ? { mode: "simple" as const } : {}) };
   // 回应的那句 user：原话用来判指令有没有被模型改写，origin 决定回话要不要再送回飞书
@@ -1257,7 +1310,7 @@ export function orgTurnReplies(userId: string, r: { outcome: CommandOutcome; rep
   const { taskOwner } = allMsgs.length ? threadParents(allMsgs) : { taskOwner: new Map<string, string>() };
   const myReqs = requests.filter((q) => q.userMsgId === userId && q.taskId);
   const myAsks = asks.filter((a) => a.userMsgId === userId);
-  const candThread = u?.threadId
+  const candThread = u?.isolated ? u.threadId : u?.threadId
     || (u?.answers ? resolveThreadRoot(allMsgs, userId) : undefined)
     || myReqs.find((q) => q.threadId)?.threadId
     || myReqs.map((q) => (q.kind === "continue" && q.taskId ? taskOwner.get(q.taskId) : undefined)).find(Boolean)

@@ -36,6 +36,11 @@ export function listReps(items: readonly WorkItemX[], pass: (it: WorkItemX) => b
 export type NeedsWork = { sid: string; item: WorkItemX | null; decision: DecisionView | null };
 const sessionKey = (it: Pick<WorkItem, "id" | "links">) => it.links?.sessionId || it.id;
 
+// 缺失字段来自旧 daemon，允许按 sessionId 兼容。显式 null 表示没有证据指向任何话题。
+export function unmappedQueue(d: DecisionView) {
+  return `unmapped:${d.sessionId || d.taskId || d.id}`;
+}
+
 export function needsYouWork(items: readonly WorkItemX[] | null | undefined, decisions: readonly DecisionView[] = []): NeedsWork[] {
   const bySession = new Map<string, WorkItemX>();
   const all = new Map((items || []).flatMap((it) => [[it.id, it], [sessionKey(it), it]] as [string, WorkItemX][]));
@@ -47,15 +52,20 @@ export function needsYouWork(items: readonly WorkItemX[] | null | undefined, dec
   const first = new Map<string, DecisionView>();
   for (const d of decisions) {
     if (d.state !== "pending") continue;
-    const sid = d.sessionId || d.taskId, cur = first.get(sid);
+    const sid = d.workItemId === null ? unmappedQueue(d) : d.workItemId || d.sessionId || d.taskId, cur = first.get(sid);
     if (!cur || d.requestedAt < cur.requestedAt) first.set(sid, d);
   }
   const out: NeedsWork[] = [], taken = new Set<string>();
   for (const d of [...first.values()].sort((x, y) => (x.requestedAt < y.requestedAt ? -1 : x.requestedAt > y.requestedAt ? 1 : 0))) {
-    const original = all.get(d.sessionId || d.taskId) || all.get(d.taskId);
+    if (d.workItemId === null) {
+      out.push({ sid: unmappedQueue(d), item: null, decision: d });
+      continue;
+    }
+    const original = d.workItemId ? all.get(d.workItemId) : all.get(d.sessionId || d.taskId) || all.get(d.taskId);
     const root = original?.collaboration ? all.get(original.collaboration.rootTaskId) : undefined;
-    const item = root && bySession.has(sessionKey(root)) ? root : bySession.get(d.sessionId || d.taskId) || bySession.get(d.taskId) || null;
-    const sid = item ? sessionKey(item) : d.sessionId || d.taskId;
+    const own = d.workItemId ? original : bySession.get(d.sessionId || d.taskId) || bySession.get(d.taskId);
+    const item = root && bySession.has(sessionKey(root)) ? root : own || null;
+    const sid = item ? sessionKey(item) : d.workItemId || d.sessionId || d.taskId;
     if (taken.has(sid)) continue;
     taken.add(sid);
     out.push({ sid, item, decision: d });

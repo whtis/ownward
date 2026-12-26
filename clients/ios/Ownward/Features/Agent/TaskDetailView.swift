@@ -662,6 +662,11 @@ struct TaskDetailView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        if let origin = store.detail?.assistantThread, !origin.threadId.isEmpty {
+                            NavigationLink(value: Route.assistant(focus: origin.threadId)) {
+                                Label(tr("查看原话题", "View original chat"), systemImage: "arrow.turn.up.left")
+                            }
+                        }
                         Button(tr("任务详情", "Task details"), systemImage: "info.circle") {
                             sheetTab = .task
                         }
@@ -1607,10 +1612,10 @@ func sessionIdentityLabel(_ state: AgentState) -> String {
 }
 
 func usageLabel(_ usage: ProviderUsage?, now: Date = Date()) -> String? {
-    guard let windows = usage?.windows, !windows.isEmpty else { return nil }
+    guard let windows = usage?.windows, !windows.isEmpty, windows.allSatisfy({ (0...100).contains($0.percent ?? -1) }) else { return nil }
     return tr("额度 ", "Quota ") + windows.map { w in
         let eta = usageEta(w.resetsAt, now: now)
-        return "\(w.label) \(Int(w.percent.rounded()))%" + (eta.isEmpty ? "" : "(\(eta))")
+        return "\(w.label) \(Int((w.percent ?? 0).rounded()))%" + (eta.isEmpty ? "" : "(\(eta))")
     }.joined(separator: " · ")
 }
 
@@ -1625,7 +1630,7 @@ func usageEta(_ iso: String?, now: Date = Date()) -> String {
 }
 
 func usageSeverity(_ usage: ProviderUsage?) -> Int {
-    let worst = usage?.windows.map(\.percent).max() ?? 0
+    let worst = usage?.windows.compactMap(\.percent).max() ?? 0
     return worst >= 90 ? 2 : worst >= 70 ? 1 : 0
 }
 

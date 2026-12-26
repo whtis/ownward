@@ -97,7 +97,7 @@ private func chatPreview(_ text: String) -> String {
         .replacingOccurrences(of: "**", with: "")
 }
 
-private func chatRoute(_ item: WorkItem) -> Route? {
+func chatRoute(_ item: WorkItem) -> Route? {
     switch workTarget(item) {
     case .assistant:
         let key = askKeyOf(item.id)
@@ -157,6 +157,7 @@ struct ChatIndex: Sendable {
                 let hasUnread = !isArchived && !unreadItems(thread, work: related, pending: pending).isEmpty
                 var signal = item.map { mobileRowSignal($0, pendingSet: pending) }
                     ?? threadSignal(status, unread: hasUnread)
+                if pending.contains(id) { signal = MobileRowSignal(kind: .action, actionTag: .reply) }
                 if signal.kind != .action, let action = related.lazy.map({ mobileRowSignal($0, pendingSet: pending) }).first(where: { $0.kind == .action }) {
                     signal = action
                 }
@@ -328,6 +329,7 @@ func resetsAssistantContext(_ text: String, hasAttachments: Bool) -> Bool {
 
 func canArchiveThread(_ thread: AssistantThread, status: ThreadState, work: [WorkItem], pending: Set<String>) -> Bool {
     [.done, .bad, .warn].contains(status.key)
+        && !pending.contains("as:" + thread.key)
         && !hasActiveLinkedWork(thread, work: work)
         && !threadTaskIds(thread).contains(where: pending.contains)
         && (work.first { $0.id == "as:" + thread.key }.map(canArchiveMobileItem) ?? true)

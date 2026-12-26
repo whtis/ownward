@@ -84,6 +84,8 @@ export interface WorkTask {
   lastCompactCtx?: number;
   modelInput?: boolean;   // 收到过模型写的话（不可撤销）：t.task 和收割条目不算人的决策证据（红线 4）
   automation?: { occurrenceId: string; ruleId: string; scope: import("./paths.ts").Scope; sessionId?: string; commandId?: string; runId?: string };
+  comparisonId?: string; // 同题双方案，只有选中的任务可交付
+  dispatchQueueId?: string; // 看板队列稳定身份，在 Runner 提交前写入，供重启对账
   shiftRunId?: string;    // 本次 Shift 派发的唯一标识，供进程退出后找回首轮任务
   shiftJobId?: string;    // V4 Shift 定时任务归属 id（侧栏归入自动例行，失败/待批时冒泡需要你）
   mainRequestId?: string; // 由主会话开的任务：台账里的请求 id，崩溃后靠它查回来
@@ -155,6 +157,7 @@ export function runnerTaskPatch(run:ReturnType<typeof reduceRuns>[number]):Parti
 export function commitTaskPatchesAt(dataRoot:string,patches:Map<string,Partial<WorkTask>>,guards:Map<string,{commandId:string;runId:string}>=new Map()):Set<string>{const applied=new Set<string>();if(!patches.size)return applied;mutateTasksAt(dataRoot,latest=>{for(const task of latest){const patch=patches.get(task.id);if(!patch)continue;const guard=guards.get(task.id);if(guard&&(task.commandId||task.runId)&&(task.commandId!==guard.commandId||task.runId!==guard.runId))continue;Object.assign(task,patch);applied.add(task.id);}return latest;});return applied;}
 
 export interface WorkOptions {
+  comparison?: { id: string; base: string }; // 只经服务端内部参数传入
   delegation?: WorkTask["delegation"];
   /** 内部协作任务：非 Git 来源也使用任务级 cwd，避免同角色并发互覆临时产物。 */
   isolateNonGit?: boolean;
@@ -191,6 +194,7 @@ export interface WorkOptions {
   /** 由 Shift 定时调度器触发的任务 ID：在落盘与首轮提交前即写入，彻底消除递归建 Shift 竞态窗口。 */
   shiftJobId?: string;
   shiftRunId?: string;
+  dispatchQueueId?: string;
 }
 
 export async function startWork(projectDir: string, task: string, opts: WorkOptions): Promise<WorkTask> {
@@ -206,8 +210,12 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
 
   // 角色在建 worktree 之前定：点名的角色不可用要直接失败，不能先白建一个 worktree 再报错
   const bound = await bindDispatchRole(opts.role, dir, (opts.extraDirs ?? []).map((d) => expandHome(d)), opts.roleText ?? task);
+  if (opts.dispatchQueueId && (dir !== requestedDir || (bound.role?.id ?? "none") !== opts.role
+    || bound.role?.scope !== opts.confirmedScope || (bound.scope !== undefined && bound.scope !== opts.confirmedScope))) {
+    throw new Error("工作范围已变更，请重新加入");
+  }
   // V4 动态引擎路由器：explicit > activeEngine > role.json（退市型号优雅降级）> dispatch.defaults > autoCli > fallback
-  const [{ resolveEngineSpec }, { probeInstalledClis }] = await Promise.all([
+  const [{ providerDefaultsFromConfig, resolveEngineSpec }, { probeInstalledClis }] = await Promise.all([
     import("./engine-router.ts"),
     import("./config/cli-probe.ts"),
   ]);
@@ -217,11 +225,19 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     activeEngine: cfg.activeEngine,
     role: bound.role,
     dispatchDefaults: cfg.dispatch?.defaults,
+    providerDefaults: providerDefaultsFromConfig(cfg),
     detectedClis,
     fillDefaultCodexModel: true,
     codexFallbackModel: cfg.llm?.codexModel,
   });
   const provider = resolved.providerId;
+  if (opts.dispatchQueueId && provider === "pi") {
+    throw new Error("pi 无法限制工作区权限，请更换引擎后重新加入");
+  }
+  if (opts.comparison && (provider !== opts.provider || provider === "pi" || !opts.bg || !opts.worktree || opts.checkoutRef
+    || opts.permission !== "safe" || bound.role || opts.extraDirs?.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(opts.comparison.base))) {
+    throw new Error("双方案需要指定引擎、安全权限和独立工作树");
+  }
   const model = resolved.model;
   const effort = resolved.effort;
   const mode: WorkTask["mode"] = opts.bg ? (`${provider}-bg` as WorkTask["mode"]) : "terminal";
@@ -248,7 +264,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
       // 从多领域仓库拆出来的角色从 origin 默认分支开（为什么只有它们见 worktree-base.ts）
       const base = bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir) ? await remoteWorktreeBase(dir) : null;
       baseNote = base?.note ?? "";
-      const r = await run(worktreeAddArgs(dir, cwd, branch, base?.ref ?? null), { timeoutMs: 60_000 });
+      const r = await run(worktreeAddArgs(dir, cwd, branch, opts.comparison?.base ?? base?.ref ?? null), { timeoutMs: 60_000 });
       if (r.code !== 0) throw new Error(`worktree 创建失败: ${r.stderr.slice(0, 300)}`);
     }
   } else if (bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir)) {
@@ -280,6 +296,9 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     }
   } catch { /* 非 git 仓库/空仓库：无基线，飞行记录按 git 状态标注 */ }
 
+  if (opts.comparison && (startHead !== opts.comparison.base || cwd === dir || !branch)) {
+    throw new Error("工作树基线不一致，未启动引擎");
+  }
   const prKeys = (await import("./pr-watch.ts")).prKeysInText(task);
   const t: WorkTask = {
     id, project, projectDir: dir, cwd, branch, task, mode, kind: opts.kind,
@@ -298,6 +317,8 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
     ...(opts.delegation ? { delegation: opts.delegation } : {}),
     ...(opts.roomId ? { roomId: opts.roomId, ...(opts.roomSeat ? { roomSeat: opts.roomSeat } : {}) } : {}),
+    ...(opts.comparison ? { comparisonId: opts.comparison.id } : {}),
+    ...(opts.dispatchQueueId ? { dispatchQueueId: opts.dispatchQueueId } : {}),
     ...(opts.shiftJobId ? { shiftJobId: opts.shiftJobId, ...(opts.shiftRunId ? { shiftRunId: opts.shiftRunId } : {}) } : {}),
   };
   if (baseNote) {
@@ -581,7 +602,7 @@ export function dispatchEngine(engine?: { provider: NonNullable<WorkOptions["pro
   return engine && { provider: engine.provider, model: engine.model ?? "", effort: engine.effort ?? "" };
 }
 
-export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; shiftJobId?: string; shiftRunId?: string }): Promise<WorkTask> {
+export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; dispatchQueueId?: string; shiftJobId?: string; shiftRunId?: string }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
@@ -590,7 +611,7 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy", "pi"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
-  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, shiftJobId: input.shiftJobId, shiftRunId: input.shiftRunId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
+  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, dispatchQueueId: input.dispatchQueueId, shiftJobId: input.shiftJobId, shiftRunId: input.shiftRunId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 function isCompactCommand(

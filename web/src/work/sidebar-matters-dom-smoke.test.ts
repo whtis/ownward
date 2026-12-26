@@ -216,7 +216,7 @@ const { win, h, render, act, until, sleep } = useDomHarness({
   },
 });
 
-test("V4 宽侧栏：顶栏四行 + 单行主对话入口、双行轻控视图/范围下拉、三分类统一分组头、原行稳态消未读与深链保底展开", async () => {
+test("V4 宽侧栏：顶栏四行 + 新建会话入口、双行轻控视图/范围下拉、三分类统一分组头、原行稳态消未读与深链保底展开", async () => {
   // 模拟老用户 localStorage 里遗留已移除的 "role" / "observe" 视角：首次加载 state/work.ts 自动平滑回退为 "status"
   localStorage.setItem("ownward-next-work-group", JSON.stringify("role"));
   const { App } = await import("../app.tsx");
@@ -243,7 +243,7 @@ test("V4 宽侧栏：顶栏四行 + 单行主对话入口、双行轻控视图/�
   try {
   await act(async () => { render(h(App, {}), root); await sleep(30); });
 
-  // 1. 顶栏竖排四行（今日/角色与记忆/资料库/插件）+ 单行主对话入口（弃用「案头」、无副标题）；旧 ?tab=work&item=work-library 规范化回 assistant
+  // 1. 顶栏竖排四行（今日/角色与记忆/资料库/插件）+ 新建会话入口（弃用「案头」、无副标题）；旧 ?tab=work&item=work-library 规范化回 assistant
   expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
   expect(location.search).toBe("?tab=work&item=assistant");
   const shell = root.querySelector(".nx-shell")!;
@@ -251,9 +251,9 @@ test("V4 宽侧栏：顶栏四行 + 单行主对话入口、双行轻控视图/�
   expect(root.querySelector('[data-act="work-library"]')).toBeNull();
   const topNavKeys = [...root.querySelectorAll<HTMLElement>(".nx-sidebar .nx-nav-top-vert > .nx-nav-item[data-nav-key]")].map((el) => el.dataset.navKey);
   expect(topNavKeys).toEqual(["today", "roles", "notes", "plugins"]);
-  const mainEntry = root.querySelector('.nx-sidebar .nx-desk-entry[data-nav-key="work"]')!;
+  const mainEntry = root.querySelector('.nx-sidebar .nx-start-chat[data-nav-key="work"]')!;
   expect(mainEntry).not.toBeNull();
-  expect(mainEntry.textContent).toContain("主对话");
+  expect(mainEntry.textContent).toContain("新建会话");
   expect(mainEntry.textContent).not.toContain("案头");
   expect(root.querySelector(".nx-sidebar .nx-desk-entry-sub")).toBeNull();
 
@@ -295,6 +295,25 @@ test("V4 宽侧栏：顶栏四行 + 单行主对话入口、双行轻控视图/�
   expect(sb.querySelector('.nx-sb-matter[data-id="act-7"] svg.nx-sb-achai')).toBeNull();
   expect(sb.querySelector('.nx-sb-matter[data-id="done-1"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("muted");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] [data-act="sb-seen"]')?.getAttribute("aria-label")).toBe("标为已读");
+
+  const pickRow = async (sel: string) => act(async () => { sb.querySelector<HTMLElement>(sel)!.click(); await sleep(20); });
+  await pickRow('[data-act="consult-select"]');
+  await pickRow('.nx-sb-matter[data-id="act-1"]');
+  expect(sb.querySelector<HTMLButtonElement>('[data-act="consult-ask"]')?.disabled).toBe(true);
+  await pickRow('.nx-sb-matter[data-id="act-6"]');
+  expect(router.route.value.item).toBe("assistant");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"]')?.getAttribute("data-unread")).toBe("true");
+  expect(sb.querySelector('[data-act="sb-seen"]')).toBeNull();
+  await pickRow('[data-act="consult-ask"]');
+  expect(router.route.value.item).toStartWith("new:consult:");
+  const { getDraft } = await import("./drafts.ts");
+  const prompt = getDraft(router.route.value.item!);
+  expect(prompt).toContain('"act-1"');
+  expect(prompt).toContain('"act-6"');
+  expect(prompt).not.toContain('"act-2"');
+  await until(() => root.querySelector<HTMLTextAreaElement>(".nx-draft textarea")?.value === prompt);
+  await act(async () => { (mainEntry as HTMLElement).click(); await sleep(30); });
+  expect(router.route.value.item).toBe("assistant");
 
   // 点击「工作中」组头可折叠释放侧栏高度，再点恢复展开
   await act(async () => { workingToggle.click(); await sleep(20); });
@@ -1647,7 +1666,7 @@ test("真实 App 跨过 640px 时只挂一套工作列表，移动端抽屉不�
   }
 });
 
-test("主对话多派发事卡（as:<key> + 4 并行子任务）：父行显示阿柴图标与 ↳ 4 折叠角标，子行圆点缩进无阿柴图标，顶栏事卡数按归并展示", async () => {
+test("主对话多派发事卡（as:<key> + 4 并行子任务）：父行显示阿柴图标与 ↳ 4 折叠角标，子行圆点缩进无阿柴图标，顶栏不重复计数", async () => {
   const { App } = await import("../app.tsx");
   const { navigate } = await import("../router.ts");
   const work = await import("../state/work.ts");
@@ -1699,8 +1718,8 @@ test("主对话多派发事卡（as:<key> + 4 并行子任务）：父行显示�
     await act(() => render(h(App, {}), root));
     await until(() => root.querySelector('.nx-sb-matter[data-id="as:mxkjlpvh-kze7h"]'));
 
-    // 顶栏「TIS.ME 主对话」显示归并后的 2 事卡（4 个子任务归并为 1 张父事卡 + 1 张单任务卡）
-    expect(root.querySelector(".nx-desk-entry-cnt")?.textContent).toBe("2 事卡");
+    // 新建入口不再重复列表计数。
+    expect(root.querySelector(".nx-desk-entry-cnt")).toBeNull();
 
     // 父行 as:mxkjlpvh-kze7h 带阿柴图标与 ↳ 4 折叠开关
     const parentRow = root.querySelector<HTMLElement>('.nx-sb-matter[data-id="as:mxkjlpvh-kze7h"]')!;
@@ -1720,5 +1739,71 @@ test("主对话多派发事卡（as:<key> + 4 并行子任务）：父行显示�
   } finally {
     render(null, root);
     root.remove();
+  }
+});
+
+test("编排和 QA 审批按工作项挂在桌面和窄屏侧栏；同一工作项按顺序展示，来源不明只跳今日", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const { SidebarGroups } = await import("./SidebarGroups.tsx");
+  const { Capsule } = await import("./Peek.tsx");
+  const { pendingDecisions } = await import("../state/decisions.ts");
+  const { daemonState } = await import("../state.ts");
+  const work = await import("../state/work.ts");
+  const router = await import("../router.ts");
+  const before = { board: work.workItems.value, decisions: pendingDecisions.value, daemon: daemonState.value, route: router.route.value };
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  const decision = (id: string, workItemId: string | null, taskId: string, seconds: number) => ({
+    id, workItemId, taskId, sessionId: "shared", requestId: id,
+    requestedAt: new Date(now - seconds * 1000).toISOString(), state: "pending" as const,
+    kind: "question" as const, subject: { toolName: "AskUserQuestion", brief: id, question: id }, policy: null,
+  });
+  const orphan = decision("无法归属", null, "org", 9);
+  const qa = decision("验收范围", "room:qa", "qa-seat", 8);
+  const later = decision("验收日期", "room:qa", "qa-seat", 1);
+  const ask = decision("需要什么资料", "as:one", "org", 4);
+  try {
+    work.setGroupMode("status");
+    work.setSidebarScope("all");
+    work.setSidebarKindFilter("all");
+    work.closePeek();
+    router.navigate({ tab: "work", item: "assistant" }, { replace: true });
+    daemonState.value = { now: new Date(now).toISOString(), pid: 1, queue: 0, labs: { rooms: true } };
+    work.workItems.value = {
+      generatedAt: new Date(now).toISOString(), columns: { "needs-you": 0, running: 2, done: 1 },
+      items: [
+        mkBoardItem("room:qa", "running", { links: { sessionId: "dev-seat" }, room: { id: "qa", stage: "verify", status: "running", activeSeat: "qa" } }),
+        mkBoardItem("as:one", "done", { kind: "ask", seen: true, links: { sessionId: "" } }),
+        mkBoardItem("as:two", "running", { kind: "ask", links: { sessionId: "shared" } }),
+      ] as any,
+    };
+    pendingDecisions.value = [later, orphan, ask, qa];
+    await act(async () => { render(h(SidebarMatters, {}), root); await sleep(20); });
+    const pending = () => root.querySelector('[data-kind-filter="pending"] .nx-sb-filter-count')?.textContent;
+    expect(pending()).toBe("2");
+    expect(root.querySelector('[data-id="as:one"] .nx-sb-peek-txt')?.textContent).toContain(ask.id);
+    expect(root.querySelector('[data-id="as:two"] .nx-sb-peek-txt')).toBeNull();
+    await act(async () => { root.querySelector<HTMLButtonElement>('[data-id="room:qa"] [data-act="sb-peek"]')!.click(); });
+    expect(root.querySelector(".nx-peek-cmd")?.textContent).toBe(qa.id);
+    await act(async () => { pendingDecisions.value = [later, orphan, ask]; });
+    expect(pending()).toBe("2");
+    expect(root.querySelector(".nx-peek-cmd")?.textContent).toBe(later.id);
+    work.closePeek();
+    await act(async () => { render(h(SidebarGroups, { item: null, selected: null, onItem: () => {} }), root); });
+    expect(root.querySelectorAll('.nx-row[data-bucket="needs-you"]').length).toBe(2);
+    expect(root.querySelector('[data-id="room:qa"] .nx-row-st')?.textContent).toContain(later.id);
+    await act(async () => { pendingDecisions.value = [orphan]; });
+    expect(root.querySelectorAll('.nx-row[data-bucket="needs-you"]').length).toBe(0);
+    await act(async () => { render(h(Capsule, {}), root); });
+    await act(async () => { root.querySelector<HTMLButtonElement>('.nx-capsule [data-act="open"]')!.click(); });
+    expect(router.route.value).toMatchObject({ tab: "today", todayView: "board", item: null });
+  } finally {
+    render(null, root);
+    root.remove();
+    work.closePeek();
+    pendingDecisions.value = before.decisions;
+    work.workItems.value = before.board;
+    daemonState.value = before.daemon;
+    router.navigate(before.route, { replace: true });
   }
 });

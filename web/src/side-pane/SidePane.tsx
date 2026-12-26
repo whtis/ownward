@@ -2,6 +2,7 @@
 // 按需懒加载 chunk：未打开任何标签时零 DOM、零首屏体积。宽屏停靠占位列 + 可拖拽分割条，窄屏/手机优雅降级为顶层浮层。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { topLayer } from "../a11y.ts";
+import { useShareNavigation } from "../share/use-share-navigation.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { isRemoteSession, modKey } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
@@ -66,6 +67,7 @@ function TabKindIcon({ tab }: { tab: SidePaneTab }) {
 }
 
 function ShareTabView({ tab }: { tab: SidePaneShareTab }) {
+  const shareFrame = useShareNavigation();
   const [reloadSeq, setReloadSeq] = useState(0);
   const extUrl = safeUrl(tab.url);
   return (
@@ -94,6 +96,7 @@ function ShareTabView({ tab }: { tab: SidePaneShareTab }) {
       </div>
       <div class="nx-sp-iframe-wrap">
         <iframe
+          ref={shareFrame}
           key={`${tab.id}:${reloadSeq}`}
           class="nx-sp-iframe"
           sandbox="allow-scripts allow-popups allow-downloads allow-modals"

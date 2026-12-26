@@ -1,0 +1,39 @@
+/* 对比与队列共用一行入口，展开后正文占整行。 */
+.nx-board-tools, .nx-cmp-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.nx-board-tools { padding: 8px; border-block: 1px solid var(--border-subtle); }
+.nx-board-tools > .nx-dq { flex: 1 1 24rem; min-width: 0; padding: 0; border: 0; }
+.nx-board-tools > .nx-dq:has(.nx-dq-form) { flex-basis: 100%; }
+.nx-compare:not([hidden]) {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; flex: 1 1 100%; min-width: 0;
+  padding-block: 4px; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+.nx-compare strong { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.nx-compare code { font: 12px/1.5 var(--font-mono); }
+.nx-compare :is(input, select, textarea) {
+  min-width: 0; max-width: 100%; padding: 5px 8px; color: var(--text-primary);
+  border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); font: inherit; font-size: 13px;
+}
+.nx-compare textarea { resize: vertical; }
+.nx-cmp-history, .nx-cmp-dir { flex: 1 1 160px; text-overflow: ellipsis; }
+.nx-compare > .nx-cmp-line > .primary { margin-left: auto; }
+.nx-cmp-fields, .nx-cmp-pair { display: grid; gap: 10px; }
+.nx-cmp-fields { grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); }
+.nx-cmp-fields label { display: grid; gap: 4px; min-width: 0; }
+.nx-cmp-pair { grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); }
+.nx-cmp-side {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px;
+  background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-row);
+}
+.nx-cmp-side .nx-cmp-line > strong { margin-right: auto; }
+.nx-cmp-detail, .nx-cmp-prompt { white-space: pre-wrap; max-height: 12em; overflow: auto; }
+.nx-compare summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); }
+.nx-compare details[open] > summary { margin-bottom: 6px; }
+.nx-cmp-stat { float: right; }
+.nx-cmp-actions { margin-top: auto; }
+.nx-cmp-error, .nx-cmp-side [data-check="failed"] { color: var(--danger); }
+.nx-cmp-wait { color: var(--attention-ink); }
+.nx-cmp-side [data-check="passed"] { color: var(--success); }
+@media (max-width: 760px) {
+  .nx-board-tools > .nx-btn.sm, .nx-compare :is(.nx-btn.sm, select, input, summary) { min-height: 44px; }
+}

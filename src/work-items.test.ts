@@ -2,12 +2,12 @@
 // 哪件事进哪一列、卡上画什么节点、「看过」与 3 天窗口、PR 卡。列名从 wait / run / done 换成 needs-you / running / done，
 // summary 换成 conclusion，其余预期一字不改。后面是 V3 新加的：线程切分、标题规则、老会话不切、看过的清理、SSE 节流。
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
   askText, assistantGroups, assistantGroupState, assistantIndex, assistantThreadOrigin, buildAssistantOriginContext, classifyTaskAssistantOrigin, clearManualUnread, computeDeskActiveCount, countUnreadConvoTurns, countUnreadRoomEvents, createThrottle, loadSeenStore, markSeen, markSeenAll, markUnread, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
-  type ConvoMsg, type WorkSourceRow,
+  selectWorkRows, workAssistantAnchors, type ConvoMsg, type WorkSourceRow,
 } from "./work-items.ts";
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
@@ -33,6 +33,136 @@ const ASSISTANT = { busy: ["u3"], orphans: [], resolvedAsks: [], messages: [
   { id: "a4", role: "assistant", replyTo: "u4", text: "派给谁？", ts: iso(NOW - 0.5 * H + 1000), ask: { instruction: "改日报编号", options: [{ roleId: "erp", name: "ERP" }] } },
 ] };
 const fmtNodes = (x: any) => x.nodes.map((n: any) => n.label + ":" + n.state).join(",");
+
+describe("跨日在办与待处理", () => {
+  const old = NOW - 100 * H;
+  const waiting = { pending: [{ toolName: "AskUserQuestion" }], turn: "idle" };
+  const running = { pending: [], turn: "running" };
+  const signoffs = ["先发哪个", "是否保留旧版"].map((brief, i) => ({ id: "sign" + i, taskId: "sign", requestedAt: iso(old + i), brief }));
+
+  test("PR 等待跨日保留，不改时间和待答计数，新问题优先且无证据时退出跟进", () => {
+    const ci = { repo: "o/r", number: "7", state: "ci" as const, checkedAt: NOW, staleAt: NOW + 600_000 };
+    const c = row({ id: "c", lastAt: old, prTracking: [ci], last: "已提交" });
+    const store = { since: 0, seen: { c: old } };
+    const list = Array.from({ length: 100 }, (_, i) => row({ id: String(i), lastAt: old }));
+    expect(selectWorkRows([...list, c], store, NOW, [])).toContain(c);
+    const project = (patch: Partial<WorkSourceRow>, now = NOW) => projectWorkItems([{ ...c, ...patch }], null, [], store, now)[0];
+    expect(project({})).toMatchObject({ column: "done", seen: true, pending: 0, conclusion: "已提交", lastAt: old });
+    expect(project({}).reason).toMatch(/^等 CI · o\/r#7 · \d\d-\d\d \d\d:\d\d 已检查$/);
+    expect(project({}, NOW + 601_000).reason).toContain("刷新");
+    expect(project({ prTracking: [{ ...ci, state: "review" }] }).reason).toContain("等评审");
+    expect(project({ runnerState: running })).toMatchObject({ column: "running", reason: "" });
+    expect(project({ runnerState: waiting })).toMatchObject({ column: "needs-you", pending: 1 });
+    expect(project({ runnerState: waiting }).reason).not.toContain("等 CI");
+    expect(project({ prTracking: [{ ...ci, state: "untracked" }] })).toBeUndefined();
+    expect(project({ kind: "role-main", runnerState: waiting }).prTracking).toBeUndefined();
+  });
+
+  test("多派发子任务失败只记在子行，父行保留聚合提醒；独立失败或缺子行时不漏报", () => {
+    for (const hours of [2, 30]) {
+      const lastAt = NOW - hours * H, ts = iso(lastAt);
+      const messages = [
+        { id: "p", role: "user", text: "并行检查", ts },
+        { id: "d1", role: "assistant", replyTo: "p", dispatch: { taskId: "a" }, text: "派给甲", ts },
+        { id: "d2", role: "assistant", replyTo: "p", dispatch: { taskId: "b" }, text: "派给乙", ts },
+        { id: "report", role: "assistant", replyTo: "p", reportFor: "d1", report: { taskId: "a", outcome: "failed" }, text: "甲检查失败", ts },
+      ];
+      const rows = [row({ id: "a", lastAt, status: "exited", exitCode: 1 }), row({ id: "b", lastAt, status: "done" })];
+      const store = { since: 0, seen: {} };
+      const cards = projectWorkItems(rows, { messages }, [], store, NOW);
+      const parent = cards.find(c => c.id === "as:p")!;
+      expect(parent.collaboration).toMatchObject({ ownFailed: false, ownColumn: "done", needsAttention: hours < 24 ? 1 : 0 });
+      expect(parent.nodes[0]?.state).toBe("done");
+      expect(parent.conclusion).not.toBe("甲检查失败");
+      expect(cards.find(c => c.id === "a")?.failed).toBe(true);
+      const lost = projectWorkItems(rows.slice(1), { messages }, [], store, NOW);
+      expect(lost.find(c => c.id === "as:p")?.collaboration?.ownFailed).toBe(true);
+      const ownError = { id: "e", role: "assistant", text: "编排出错", replyTo: "p", error: true, ts };
+      const both = projectWorkItems(rows, { messages: [...messages, ownError] }, [], store, NOW);
+      expect(both.find(c => c.id === "as:p")?.collaboration?.ownFailed).toBe(true);
+    }
+  });
+
+  test("单任务和同轮独立问题各有入口，提交答案后只保留任务", () => {
+    const messages = [
+      { id: "one", role: "user", isolated: true as const, text: "先查甲，再定乙", ts: iso(old) },
+      { id: "d", role: "assistant", replyTo: "one", dispatch: { taskId: "a" }, text: "甲", ts: iso(old) },
+      { id: "q", role: "assistant", replyTo: "one", askUser: { id: "b" }, text: "选乙", ts: iso(old) },
+      { id: "two", role: "user", isolated: true as const, text: "聊点别的", ts: iso(old + 1) },
+    ];
+    const rows = [row({ id: "a", lastAt: old, runnerState: running })];
+    const store = { since: 0, seen: { "as:one": old } };
+    const cards = projectWorkItems(rows, { messages }, [], store, NOW);
+    expect(cards.map(c => [c.id, c.column])).toEqual([["a", "running"], ["as:one", "needs-you"]]);
+    const answered = [...messages, { id: "reply", role: "user", threadId: "one", text: "乙", ts: iso(old + 2) }];
+    expect(projectWorkItems(rows, { messages: answered }, [], store, NOW).map(c => c.id)).toEqual(["a"]);
+  });
+
+  test("第 100 条以后只补有状态的任务，拍板与审批看过仍在，旧的 idle 和普通结果不扩窗", () => {
+    const recent = Array.from({ length: 100 }, (_, i) => row({ id: "recent" + i, title: "近况" + i, lastAt: NOW - i }));
+    const all = [...recent,
+      row({ id: "idle", lastAt: NOW - H, status: "running" }),
+      row({ id: "failed", lastAt: NOW - 26 * H, status: "exited", exitCode: 1 }),
+      row({ id: "unknown", lastAt: NOW - 28 * H, uncertain: true }),
+      row({ id: "ancient", lastAt: old, status: "exited", exitCode: 1 }),
+      row({ id: "run", lastAt: old, runnerState: running }),
+      row({ id: "question", lastAt: old, runnerState: waiting }),
+      row({ id: "approve", lastAt: old, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } }),
+      row({ id: "sign", lastAt: old, status: "done" }),
+      row({ id: "manual", lastAt: old, status: "done" }),
+    ];
+    const store = { since: 0, seen: {}, unread: { manual: NOW, recent1: NOW } };
+    const selected = selectWorkRows(all, store, NOW, signoffs);
+    expect(selected.slice(0, 100)).toEqual(recent);
+    expect(selected.slice(100).map(r => r.id)).toEqual(["failed", "unknown", "run", "question", "approve", "sign", "manual"]);
+    const cards = projectWorkItems(selected, null, [], store, NOW, signoffs);
+    expect(cards.find(c => c.id === "failed")).toMatchObject({ failed: true, aged: "failure" });
+    expect(cards.find(c => c.id === "manual")).toMatchObject({ manualUnread: true });
+    const read = markSeen(store, cards, ["run", "approve", "sign", "question", "failed"], NOW).store;
+    const next = projectWorkItems(selectWorkRows(all, read, NOW, signoffs), null, [], read, NOW, signoffs);
+    expect(next.find(c => c.id === "run")).toMatchObject({ column: "running" });
+    expect(next.find(c => c.id === "approve")).toMatchObject({ column: "needs-you", reason: "待批准", pending: 1 });
+    expect(next.find(c => c.id === "question")).toMatchObject({ column: "needs-you", reason: "待答复" });
+    expect(next.find(c => c.id === "sign")).toMatchObject({ column: "needs-you", pending: 2, decisionIds: ["sign0", "sign1"], seen: false });
+    expect(next.find(c => c.id === "failed")?.nodes[1]?.state).toBe("failed");
+    expect(projectWorkItems(selected, null, [], read, NOW).some(c => c.id === "sign")).toBe(false);
+  });
+
+  test("早于 200 条的旧事项可独立打开，单派发扁平，多派发保留父行；另开会话不会结束待答", async () => {
+    const { assistantState } = await import("./assistant.ts");
+    const root = mkdtempSync(join(tmpdir(), "work-cross-day-"));
+    try {
+      mkdirSync(join(root, "assistant"));
+      const messages = [
+        { id: "multi", role: "user", text: "并行排查", ts: iso(old) },
+        { id: "d1", role: "assistant", replyTo: "multi", dispatch: { taskId: "run" }, text: "甲", ts: iso(old) },
+        { id: "d2", role: "assistant", replyTo: "multi", dispatch: { taskId: "sign" }, text: "乙", ts: iso(old) },
+        { id: "single", role: "user", text: "单独排查", ts: iso(old) },
+        { id: "d3", role: "assistant", replyTo: "single", dispatch: { taskId: "question" }, text: "丙", ts: iso(old) },
+        { id: "ask", role: "user", isolated: true, text: "需要确认", ts: iso(old) },
+        { id: "q", role: "assistant", replyTo: "ask", askUser: { id: "wait" }, text: "选哪个", ts: iso(old) },
+        ...Array.from({ length: 106 }, (_, i) => [
+          { id: "u" + i, role: "user", isolated: true, text: "其他事", ts: iso(old + i + 1) },
+          { id: "a" + i, role: "assistant", replyTo: "u" + i, text: "结束", ts: iso(old + i + 1) },
+        ]).flat(),
+      ];
+      writeFileSync(join(root, "assistant", "thread.jsonl"), messages.map(m => JSON.stringify(m)).join("\n"));
+      const rows = [row({ id: "run", runnerState: running, lastAt: old }), row({ id: "sign", lastAt: old }), row({ id: "question", runnerState: waiting, lastAt: old })];
+      const store = { since: 0, seen: { "as:multi": old, "as:ask": old } };
+      expect(assistantState(200, root).messages).toHaveLength(200);
+      expect(assistantState(200, root, "multi").messages.map(m => m.id)).toEqual(["multi", "d1", "d2"]);
+      const st = assistantState(200, root, undefined, (all, busy) => workAssistantAnchors(all, busy, rows, store, NOW));
+      expect(st.messages).toHaveLength(207);
+      const cards = projectWorkItems(rows, st, [], store, NOW, signoffs);
+      expect(cards.map(c => c.id).sort()).toEqual(["as:ask", "as:multi", "question", "run", "sign"]);
+      expect(cards.find(c => c.id === "as:ask")).toMatchObject({ column: "needs-you", reason: "等你回答" });
+      expect(cards.find(c => c.id === "as:multi")?.collaboration).toMatchObject({ total: 3, running: 1, needsAttention: 1 });
+      expect(cards.find(c => c.id === "run")?.collaboration?.rootTaskId).toBe("as:multi");
+      expect(cards.find(c => c.id === "sign")?.family).toBeUndefined();
+      expect(workColumns(cards)).toEqual({ "needs-you": 3, running: 0, done: 0 });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
 
 describe("搬自 旧 web/board.test.ts 的用例表", () => {
   test("每件事进对的列；角色主会话和 3 天前的结论不上看板；原话替换英文标题", () => {

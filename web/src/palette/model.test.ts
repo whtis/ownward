@@ -6,6 +6,8 @@ const W = (id: string, title: string): WorkItem => ({ id, kind: "task", title, w
 const items = localItems({ sections: [{ id: "ui", label: "界面", desc: "皮肤与语言" }], work: [W("t1", "导出按钮挪到右上角"), W("t2", "修复登录")] });
 
 test("本地项：页面 + 设置分节 + 动作 + 一件事，各自跳到现有路由", () => {
+  expect(items.find((x) => x.key === "page:chat")?.target).toEqual({ route: { tab: "work", item: "assistant" } });
+  expect(items.find((x) => x.key === "page:board")?.target).toEqual({ route: { tab: "today", todayView: "board", item: null } });
   expect(items.find((x) => x.key === "page:today")?.target).toEqual({ route: { tab: "today", item: null, todayView: null } });
   expect(items.find((x) => x.key === "page:roles")?.target).toEqual({ route: { tab: "roles", item: null } });
   expect(items.find((x) => x.key === "page:calendar")?.target).toEqual({ route: { tab: "today", item: null, todayView: "calendar" } });

@@ -1,6 +1,6 @@
-// 「今日」页 = 个人每日总览 + 角色定时排期（DESIGN.md §7）。
-// 默认「总览」只留非工作类的个人行动项（记忆候选 / 消息回复 / 论证拍板）、待审草稿、助理观察，以及右栏 日程 / 今天已收口；
-// 工作台待处理件数与角色定时任务状态收成顶部单行直达条，不再和「工作」页或「定时排期」页签重复铺两遍。
+// 「今日」页 = 个人每日总览 + 会话看板 + 角色定时排期（DESIGN.md §7）。
+// 默认「总览」只留非工作类的个人行动项（记忆候选 / 消息回复 / 论证拍板）、待审草稿、助理观察，以及右栏 日程 / 今天的结果；
+// 工作台待处理件数与角色定时任务状态收成顶部单行直达条，不再和「会话看板」或「定时排期」页签重复铺两遍。
 // 由 app.tsx import() 懒加载（单独一个 chunk）；Projects 等导出仍供大管家今日简报复用。
 import { useEffect, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
@@ -9,7 +9,7 @@ import { useCalendar, useNow } from "../calendar/store.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { lang, locale, t } from "../i18n.ts";
 import { noteRoute } from "../notes/path.ts";
-import { navigate, route, TODAY_CALENDAR } from "../router.ts";
+import { navigate, route, TODAY_BOARD, TODAY_CALENDAR } from "../router.ts";
 import { lazyPage } from "../lazy.tsx";
 import { daemonState, inboxRev } from "../state.ts";
 import { pendingDecisions } from "../state/decisions.ts";
@@ -26,6 +26,7 @@ import {
 } from "./model.ts";
 import { alertDelayed, NeedsYou } from "./NeedsYou.tsx";
 import { openReportDraft, ReportDraftDialog } from "./ReportDraftDialog.tsx";
+import { currentBoard, SessionBoard } from "./SessionBoard.tsx";
 import { loadToday, meetings, setActionState, today } from "./store.ts";
 
 const hm = (iso: string) => formatTime(iso, "time");
@@ -44,7 +45,8 @@ export function headDate(): string {
 const Calendar = lazyPage(() => import("../calendar/CalendarPage.tsx").then((m) => m.CalendarPage));
 
 function Head({ calendar }: { calendar: boolean }) {
-  const m = meetings.value, next = calendar || m.loading ? null : nextMeetingIn(m.items, Date.now());
+  const board = route.value.todayView === "board", overview = !calendar && !board;
+  const m = meetings.value, next = !overview || m.loading ? null : nextMeetingIn(m.items, Date.now());
   const city = tzCity(daemonState.value?.timezone, lang === "zh");
   const bits = [city, next ? (next.ms < 60_000 ? t("下一场会马上开始") : t("距下一场会 {0}", durationText(next.ms, t))) : ""].filter(Boolean);
   return (
@@ -55,10 +57,11 @@ function Head({ calendar }: { calendar: boolean }) {
       </div>
       <div class="nx-td-head-acts">
         <div class="nx-segctl nx-td-view" role="group" aria-label={t("今日")}>
-          <button type="button" data-view="todos" data-on={!calendar ? "true" : undefined} aria-pressed={!calendar} onClick={() => navigate({ todayView: null })}>{t("总览")}</button>
+          <button type="button" data-view="todos" data-on={overview ? "true" : undefined} aria-pressed={overview} onClick={() => navigate({ todayView: null })}>{t("总览")}</button>
+          <button type="button" data-view="board" data-on={board ? "true" : undefined} aria-pressed={board} onClick={() => navigate(TODAY_BOARD)}>{t("会话看板")}</button>
           <button type="button" data-view="calendar" data-on={calendar ? "true" : undefined} aria-pressed={calendar} onClick={() => navigate(TODAY_CALENDAR)}>{t("定时排期")}</button>
         </div>
-        {!calendar && <><QuickNote />
+        {overview && <><QuickNote />
           <button type="button" class="nx-btn sm ghost" onClick={() => loadToday()}>{t("刷新")}</button></>}
       </div>
     </header>
@@ -277,8 +280,8 @@ export function Schedule() {
   );
 }
 
-/** 项目跨角色：切侧栏到「项目」视角并展开该项目二级组，右侧稳定保留主对话。 */
-function openProject(r: ProjectRow) { setGroupMode("project"); setSidebarGroupOpen(`project:${r.name}`, true); navigate({ tab: "work", item: "assistant" }); }
+/** 项目跨角色：切侧栏到「项目」视角并展开该项目二级组。 */
+function openProject(r: ProjectRow) { setGroupMode("project"); setSidebarGroupOpen(`project:${r.name}`, true); navigate({ tab: "work", item: null }); }
 
 export function Projects() {
   const [open, setOpen] = useState(false);
@@ -381,7 +384,7 @@ export function DoneToday() {
   const shown = open ? rows : rows.slice(0, DONE_SHOW), rest = rows.length - DONE_SHOW;
   return (
     <section class="nx-td-sec" id="nx-td-done" aria-labelledby="nx-td-done-t">
-      <SectionHead id="nx-td-done-t" label={t("今天已收口")} count={rows.length || ""}><span class="nx-td-h2-note">{t("来自工作看板")}</span></SectionHead>
+      <SectionHead id="nx-td-done-t" label={t("今天的结果")} count={rows.length || ""}><span class="nx-td-h2-note">{t("会话看板")}</span></SectionHead>
       <div class="nx-td-evs">
         {shown.map((r) => (
           <button type="button" class="nx-td-ev nx-td-ev-btn" data-ended="true" key={r.id} onClick={() => navigate({ tab: "work", item: r.id })}>
@@ -393,7 +396,7 @@ export function DoneToday() {
           </button>
         ))}
         {rest > 0 && <button type="button" class="nx-link nx-td-more" onClick={() => setOpen(!open)}>{open ? t("收起") : t("还有 {0} 个 ›", rest)}</button>}
-        {!rows.length && <div class="nx-td-ev-note">{workItems.value ? t("今天还没有收口的事") : workError.value || t("正在载入…")}</div>}
+        {!rows.length && <div class="nx-td-ev-note">{workItems.value ? t("今天还没有结果") : workError.value || t("正在载入…")}</div>}
       </div>
     </section>
   );
@@ -414,7 +417,7 @@ export function useTodayData() {
 }
 
 /** 顶部单行跨区直达条：汇总「工作」待处理 / 在跑，以及「定时排期」今日计划 / 异常，有内容才渲染，不重复铺卡片 */
-function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: { workNeeds: number; workRunning: number; inlineOpen: boolean; onToggleInline: () => void }) {
+function OverviewStrip({ workNeeds, inlineOpen, onToggleInline }: { workNeeds: number; inlineOpen: boolean; onToggleInline: () => void }) {
   const now = useNow(), tz = currentTimeZone() || Intl.DateTimeFormat().resolvedOptions().timeZone, day = dayKey(now, tz);
   const { data, error, reload } = useCalendar(day, 1);
   const formal = data?.entries.filter((e) => e.kind === "scheduled") || [];
@@ -422,10 +425,16 @@ function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: {
   const issues = data?.issues.length || 0;
   const totalRules = data?.rules.length || 0;
   const enabledRules = data?.rules.filter((r) => r.enabled).length || 0;
-  const showWork = workNeeds > 0 || workRunning > 0;
+  const { counts, waiting } = currentBoard();
+  const showWork = workNeeds > 0 || counts.active > 0;
   const showCal = !!error || (!!data && (formal.length > 0 || issues > 0 || totalRules > 0));
   if (!showWork && !showCal) return null;
-  const workParts = [workNeeds > 0 ? t("{0} 件需要你", workNeeds) : "", workRunning > 0 ? t("{0} 件在跑", workRunning) : ""].filter(Boolean);
+  const workParts = [
+    workNeeds && t("{0} 件需要你", workNeeds), waiting > workNeeds && t("{0} 项等你处理", waiting),
+    counts.review && t("{0} 个新结果", counts.review), counts.running && t("{0} 件在跑", counts.running),
+    counts.failed && t("{0} 项异常", counts.failed),
+  ].filter(Boolean);
+  if (!workParts.length && counts.pinned) workParts.push(t("置顶 {0}", counts.pinned));
   const calParts = data ? (
     formal.length > 0 || issues > 0
       ? [formal.length > 0 ? t("今日 {0} 项", formal.length) : "", ended > 0 ? t("已结束 {0} 项", ended) : "", issues > 0 ? t("{0} 项需关注", issues) : ""].filter(Boolean)
@@ -434,9 +443,9 @@ function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: {
   return (
     <nav class="nx-td-strip" aria-label={t("快捷入口")}>
       {showWork && (
-        <button type="button" class="nx-td-pill" data-link="work" data-tone={workNeeds > 0 ? "attention" : "running"} onClick={() => { setGroupMode("status"); navigate({ tab: "work", item: "assistant" }); }}>
+        <button type="button" class="nx-td-pill" data-link="work" data-tone={waiting ? "attention" : counts.failed ? "bad" : "running"} onClick={() => navigate(TODAY_BOARD)}>
           <span class="nx-td-pill-dot" aria-hidden="true" />
-          <span class="nx-td-pill-k">{t("工作")}</span>
+          <span class="nx-td-pill-k">{t("会话看板")}</span>
           <span class="nx-td-pill-v">{workParts.join(dot)}</span>
           <span class="nx-td-pill-go" aria-hidden="true">→</span>
         </button>
@@ -470,10 +479,9 @@ function Todos() {
   const [inlineWork, setInlineWork] = useState(false);
   const personal = personalNeeds(summary);
   const shownSummary = inlineWork ? summary : personal;
-  const runningCount = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => it.column === "running" && (!it.family || it.family.latest === true)).length;
   return (
     <>
-      <OverviewStrip workNeeds={summary.work - personal.work} workRunning={runningCount} inlineOpen={inlineWork} onToggleInline={() => setInlineWork((v) => !v)} />
+      <OverviewStrip workNeeds={summary.work - personal.work} inlineOpen={inlineWork} onToggleInline={() => setInlineWork((v) => !v)} />
       <div class="nx-td-layout">
         <div class="nx-td-col" aria-label={t("需要你处理")}>
           <NeedsYou summary={shownSummary} loading={d.loading} error={!!d.errors.actions} boardError={workError.value} />
@@ -491,10 +499,10 @@ function Todos() {
 
 export function TodayPage() {
   const calendar = route.value.todayView === "calendar";
-  return <main class="nx-main nx-today" data-today-view={calendar ? "calendar" : "todos"} aria-labelledby="nx-td-title">
+  return <main class="nx-main nx-today" data-today-view={route.value.todayView || "todos"} aria-labelledby="nx-td-title">
     <div class="nx-td-wrap">
       <Head calendar={calendar} />
-      {calendar ? <Calendar /> : <Todos />}
+      {calendar ? <Calendar /> : route.value.todayView === "board" ? <SessionBoard /> : <Todos />}
     </div>
   </main>;
 }

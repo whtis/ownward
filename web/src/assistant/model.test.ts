@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, canContinueThread, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, dispatchCardStatus, elapsedText, isRealErrorMsg, isShiftAlertMsg, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, shiftMessageBody, splitBentoThreads, stabilizeBentoOrder, threadBriefTitle, threadDispatches, threadFollowUpPrompt, threadPrimaryRole, threadRoles, threadShiftTaskId, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asThreads, asThreadState, askKeyOf, canContinueThread, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, dispatchCardStatus, elapsedText, isRealErrorMsg, isShiftAlertMsg, isThreadArchived, questionHead, runningRoles, askWaiting, shiftMessageBody, threadBriefTitle, threadFollowUpPrompt, threadPrimaryRole, threadRoles, threadShiftTaskId, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -54,20 +54,7 @@ describe("asThreads（旧 web/tasks.js）", () => {
     expect(asThreadState(threads.find(t => t.key === "u2")!, st).label).toBe("本轮等待你决定");
   });
 
-  test("新结论、状态条计数与筛选", () => {
-    const th = asThreads(ST), seen = iso(NOW - H);
-    expect(th.filter((g) => asIsNew(g, seen)).map((g) => g.key)).toEqual(["gone"]);
-    expect(th.some((g) => asIsNew(g, ""))).toBe(false);   // 从没打开过：不标新
-    expect(asCounts(th, ST, seen)).toEqual({ all: 6, run: 2, ask: 1, new: 1 });
-    expect(asFiltered(th, ST, "run", seen).map((g) => g.key)).toEqual(["u1", "u3"]);
-    expect(asFiltered(th, ST, "new", seen).map((g) => g.key)).toEqual(["gone"]);
-    expect(asFiltered(th, ST, "all", seen)).toHaveLength(6);
-  });
-
-  test("结论折叠：只露第一段；ask 卡 id → 块 key", () => {
-    expect(reportFold("第一段\n\n第二段")).toEqual({ short: "第一段", folded: true });
-    expect(reportFold("只有一段")).toEqual({ short: "只有一段", folded: false });
-    expect(reportFold("x".repeat(500)).short).toHaveLength(401);
+  test("从会话路由提取助手话题 ID", () => {
     expect(askKeyOf("as:u4")).toBe("u4");
     expect(askKeyOf("20261104-abcd")).toBe("");
   });
@@ -81,7 +68,6 @@ test("role proposal states remain actionable until confirmed; preparing and unkn
     } })] };
     const groups = asThreads(st), got = asThreadState(groups[0], st);
     expect(`${got.key}:${got.label}`).toBe(expected);
-    expect(asFiltered(groups, st, "ask", "").length).toBe(status === "pending" || status === "retry" ? 1 : 0);
   }
 });
 
@@ -182,6 +168,13 @@ describe("了解情况（activity）", () => {
 describe("ask_user 卡还在不在等你（src/work-items.ts askWaiting 同口径）", () => {
   const card = { id: "ask-1", modelInput: true as const, questions: [{ id: "q1", question: "范围？", options: [{ label: "a", description: "x" }, { label: "b", description: "y" }] }] };
   const st = (extra: AssistantMsg[] = []): AssistantState => ({ messages: [m("u7", "user", NOW - H), m("a7", "assistant", NOW - H + 5000, { replyTo: "u7", askUser: card }), ...extra] });
+  test("另起话题不消除待回答问题，旧共享会话的后续消息也不会清掉新话题的问题", () => {
+    const [user, question] = st().messages;
+    const other = m("another", "user", NOW);
+    expect(askWaiting(question, [user, question, { ...other, isolated: true }])).toBe(true);
+    expect(askWaiting(question, [{ ...user, isolated: true }, question, other])).toBe(true);
+    expect(askWaiting(question, [{ ...user, isolated: true }, question, { ...other, threadId: user.id, isolated: true }])).toBe(false);
+  });
   test("没答、之后也没再说话 = 等你回答；卡上提交过、或之后直接打字回了 = 不再等", () => {
     const g = () => asThreads(st()).find((x) => x.key === "u7")!;
     expect(askWaiting(st().messages[1], st().messages)).toBe(true);
@@ -279,7 +272,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(turnAutoFoldable(gr.turns[0], recovered, true)).toBe(false);
   });
 
-  test("currentConversation：分隔线后回来的结论若挂在多轮卡片的第 2 轮上，整张旧卡（含初问）一起带入", () => {
+  test("旧会话分隔线后回来的结论若挂在多轮卡片的第 2 轮上，整张旧卡（含初问）一起带入", () => {
     const msgs: AssistantMsg[] = [
       m("o-other", "user", NOW - 5 * H),
       m("o-other-a", "assistant", NOW - 4.9 * H, { replyTo: "o-other" }),
@@ -290,42 +283,28 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
       m("dv", "assistant", NOW - 2 * H, { divider: true, text: "—— 新对话 ——" }),
       m("or2", "assistant", NOW - H, { replyTo: "o2", reportFor: "oa2", report: { taskId: "t-pre", outcome: "done" } }),
     ];
-    const conv = currentConversation(msgs);
-    const th = asThreads({ messages: conv.messages });
-    expect(th.map((x) => x.key)).toEqual(["o1"]);
+    const th = asThreads({ messages: msgs }).filter((g) => g.key === "o1");
+    expect(th).toHaveLength(1);
     expect(th[0].user?.text).toBe("初问方案");
     expect(th[0].turns.map((t) => t.key)).toEqual(["o1", "o2"]);
-    expect(conv.earlier).toBe(2);
+    expect(th[0].turns[1].items.map((m) => m.id)).toEqual(["oa2", "or2"]);
   });
 
-  test("方案 B Bento 排序与摘要提取：待拍板 > 异常 > 进行中 > 新结论 > 未收口，手动收口进已收口且有新回复自动复活", () => {
+  test("手动归档的会话收到新消息后恢复", () => {
     const th = asThreads(ST);
-    const seen = iso(NOW - H);
-    // 未手动收口时，已回复（u2）仍在案头活跃区末尾；手动收口后进入 settled，且不再计入未读新结论
-    const unarchived = splitBentoThreads(th, ST, seen, (id) => (id === "run1" ? "running" : ""));
-    expect(unarchived.active.map((g) => g.key)).toEqual(["u4", "u5", "u3", "u1", "gone", "u2"]);
-    expect(unarchived.settled).toEqual([]);
-
     const stArch: AssistantState = { ...ST, archivedThreads: { u2: iso(NOW), gone: iso(NOW) } };
-    const { active, settled } = splitBentoThreads(th, stArch, seen, (id) => (id === "run1" ? "running" : ""));
-    expect(active.map((g) => g.key)).toEqual(["u4", "u5", "u3", "u1"]);
-    expect(settled.map((g) => g.key)).toEqual(["gone", "u2"]);
     expect(isThreadArchived(th.find((g) => g.key === "u2")!, stArch)).toBe(true);
-    expect(asIsUnreadNew(th.find((g) => g.key === "gone")!, seen, undefined, stArch)).toBe(false);
 
     // 归档时间早于最新消息（之后有新回复/新结论）→ 自动复活回案头
     const stRevived: AssistantState = { ...ST, archivedThreads: { gone: iso(NOW - H) } };
     expect(isThreadArchived(th.find((g) => g.key === "gone")!, stRevived)).toBe(false);
-    expect(splitBentoThreads(th, stRevived, seen, (id) => (id === "run1" ? "running" : "")).active.some((g) => g.key === "gone")).toBe(true);
 
     const g1 = th.find((g) => g.key === "u1")!;
     expect(threadPrimaryRole(g1)).toEqual({ name: "ERP", project: "" });
     expect(threadTaskIds(g1)).toEqual(["run1"]);
-    const g4 = th.find((g) => g.key === "u4")!;
-    expect(threadSummaryText(g4)).toBe("改日报编号");
   });
 
-  test("Shift 定时异常卡（bad/定时任务执行出错）与业务告警卡（warn/定时任务报告异常）区分状态、去重标题正文且置顶可收口", () => {
+  test("Shift 定时异常卡（bad/定时任务执行出错）与业务告警卡（warn/定时任务报告异常）区分状态、去重标题正文且可归档", () => {
     const shiftErr = m("sh-err-1", "assistant", NOW - 0.1 * H, {
       error: true,
       text: "⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时",
@@ -352,7 +331,6 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(asThreadState(errCard, st)).toEqual({ key: "bad", label: "定时任务执行出错" });
     expect(threadBriefTitle(errCard)).toBe("记忆整理员（工作）");
     expect(shiftMessageBody(shiftErr)).toBe("CLI 连接超时");
-    expect(threadSummaryText(errCard)).toBe("CLI 连接超时");
     expect(threadShiftTaskId(errCard)).toBe("20261205-sh9");
     expect(threadTaskIds(errCard)).toEqual([]);
 
@@ -361,64 +339,15 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(asThreadState(alertLegacyCard, st)).toEqual({ key: "warn", label: "定时任务报告异常" });
     expect(threadBriefTitle(alertLegacyCard)).toBe("记忆整理员（工作）｜每日归档与日会周表草稿");
     expect(shiftMessageBody(shiftAlertLegacy)).toBe("飞书授权已过期，无法拉取昨日会议纪要。");
-    expect(threadSummaryText(alertLegacyCard)).toBe("飞书授权已过期，无法拉取昨日会议纪要。");
     expect(threadShiftTaskId(alertLegacyCard)).toBe("20261208-jaew");
 
     expect(isShiftAlertMsg(shiftAlertNew)).toBe(true);
     expect(isRealErrorMsg(shiftAlertNew)).toBe(false);
     expect(asThreadState(alertNewCard, st)).toEqual({ key: "warn", label: "定时任务报告异常" });
     expect(threadBriefTitle(alertNewCard)).toBe("Ownup 尾盘扫描");
-    expect(threadSummaryText(alertNewCard)).toBe("盘后监控发现持仓触发阈值。");
-
-    // 待拍板(u4) > 异常/告警按最新活跃倒序(sh-alert-2, sh-alert-1, sh-err-1) > 进行中
-    const split = splitBentoThreads(th, st, iso(NOW - H), (id) => (id === "run1" ? "running" : ""), new Set(["20261205-sh9", "20261208-jaew"]));
-    expect(split.active.slice(0, 4).map((g) => g.key)).toEqual(["u4", "sh-alert-2", "sh-alert-1", "sh-err-1"]);
-    expect(asIsUnreadNew(errCard, iso(NOW - H), new Set(["20261205-sh9"]), st)).toBe(false);
-    expect(asIsUnreadNew(alertLegacyCard, iso(NOW - H), new Set(["20261208-jaew"]), st)).toBe(false);
-    // 手动收口告警卡后落入 settled
+    expect(shiftMessageBody(shiftAlertNew)).toBe("盘后监控发现持仓触发阈值。");
     const stArch: AssistantState = { ...st, archivedThreads: { "sh-alert-1": iso(NOW) } };
-    const splitArch = splitBentoThreads(th, stArch, iso(NOW - H), (id) => (id === "run1" ? "running" : ""));
-    expect(splitArch.settled.some((g) => g.key === "sh-alert-1")).toBe(true);
-  });
-
-  // 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
-  // 停留期间卡片顺序锁定（stabilizeBentoOrder）——避免标已读、状态变更、后台轮询把正在阅读/点击的卡片原地踢走
-  test("stabilizeBentoOrder：首次按最新排；标已读或状态漂移原地不动并标 orderDrifted；新卡置顶；归档/复活正常迁移", () => {
-    const t = (key: string, min: number) => ({
-      key,
-      user: m(key, "user", NOW + min * 60_000),
-      items: [],
-      turns: [{ key, user: m(key, "user", NOW + min * 60_000), items: [], lastTs: iso(NOW + min * 60_000) }],
-      lastTs: iso(NOW + min * 60_000),
-    });
-    const a = t("a", 1), b = t("b", 2), c = t("c", 3), d = t("d", 4), s1 = t("s1", -10);
-
-    // 1. 首次进入（prev 为空）：完全采用 fresh 顺序，不算漂移
-    const r0 = stabilizeBentoOrder({ active: [a, b, c], settled: [s1] }, [], []);
-    expect(r0.activeOrder).toEqual(["a", "b", "c"]);
-    expect(r0.settledOrder).toEqual(["s1"]);
-    expect(r0.orderDrifted).toBe(false);
-
-    // 2. 仍在活跃区的卡片因「标已读」或后台状态变化在 fresh 中重排（a 降到末尾、c 升到首位）→ 原地保持 [a, b, c] 并提示 orderDrifted
-    const r1 = stabilizeBentoOrder({ active: [c, b, a], settled: [s1] }, r0.activeOrder, r0.settledOrder);
-    expect(r1.active.map((x) => x.key)).toEqual(["a", "b", "c"]);
-    expect(r1.orderDrifted).toBe(true);
-
-    // 3. 真正的新卡 d 出现 → 排在既有卡片之前（[d, a, b, c]），既有顺序不被打散
-    const r2 = stabilizeBentoOrder({ active: [d, c, b, a], settled: [s1] }, r1.activeOrder, r1.settledOrder);
-    expect(r2.active.map((x) => x.key)).toEqual(["d", "a", "b", "c"]);
-    expect(r2.orderDrifted).toBe(true);
-
-    // 4. 用户显式把 b 归档（从 active 迁入 settled）→ b 离开活跃区进入 settled 头部，剩余活跃卡仍保持 [d, a, c]
-    const r3 = stabilizeBentoOrder({ active: [d, c, a], settled: [b, s1] }, r2.activeOrder, r2.settledOrder);
-    expect(r3.active.map((x) => x.key)).toEqual(["d", "a", "c"]);
-    expect(r3.settled.map((x) => x.key)).toEqual(["b", "s1"]);
-
-    // 5. 已收口的 s1 收到新回复复活回 active → 按新进入活跃区放到头部，原活跃卡 [d, a, c] 相对顺序不变
-    const r4 = stabilizeBentoOrder({ active: [s1, d, a, c], settled: [b] }, r3.activeOrder, r3.settledOrder);
-    expect(r4.active.map((x) => x.key)).toEqual(["s1", "d", "a", "c"]);
-    expect(r4.settled.map((x) => x.key)).toEqual(["b"]);
-    expect(r4.orderDrifted).toBe(false);
+    expect(isThreadArchived(alertLegacyCard, stArch)).toBe(true);
   });
 
   test("dispatchCardStatus：返回简短状态标签，绝不把长 conclusion 正文塞进状态位导致竖排折行", () => {
@@ -430,6 +359,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "等你拍板", kind: "ask" })).toEqual({ tone: "wait", text: "待拍板" });
     expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "待批准", kind: "task" })).toEqual({ tone: "wait", text: "待确认" });
     expect(dispatchCardStatus({ column: "done", pending: 0, failed: true, seen: false, reason: "执行出错", kind: "task" })).toEqual({ tone: "bad", text: "出错" });
+    expect(dispatchCardStatus({ column: "done", pending: 0, failed: true, seen: true, reason: "执行出错", kind: "task" })).toEqual({ tone: "bad", text: "出错" });
   });
 
   // 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
@@ -473,7 +403,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
       status: "已回复",
     });
 
-    // 同一轮并行派发 4 个任务：threadRoles 与 threadDispatches 完整保序返回全部 4 个角色与派发卡
+    // 同一轮并行派发 4 个任务：threadRoles 与 threadTaskIds 完整保序返回全部 4 个角色与派发卡
     const multiSt: AssistantState = {
       messages: [
         gitMsg,
@@ -486,6 +416,6 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     };
     const multiCard = asThreads(multiSt)[0]!;
     expect(threadRoles(multiCard).map((r) => r.project)).toEqual(["erp", "internal", "billing", "portal"]);
-    expect(threadDispatches(multiCard).map((d) => d.taskId)).toEqual(["t-1", "t-2", "t-3", "t-4"]);
+    expect(threadTaskIds(multiCard)).toEqual(["t-1", "t-2", "t-3", "t-4"]);
   });
 });

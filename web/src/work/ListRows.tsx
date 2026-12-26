@@ -55,7 +55,7 @@ type RowProps = {
 function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openItem, peek, compact, subtasksCount = 0, subExpanded = false, onToggleSub }: RowProps & { peek: boolean; compact: boolean }) {
   const b = bucketOf(it);
   // 需要你那一行按第一条 pending Decision 的类别说（「需要你批准 Bash: git push …」「等你回答：…」）
-  const d = b === "needs-you" && it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id) : null;
+  const d = b === "needs-you" && it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id, it.id) : null;
   const st = rowStatus(it, d ? pendingSentence(d, t) : "");
   const pinRef = pinRefOfItem(it);
   const pinnedRow = !!pinRef && isPinned(pinRef.kind, pinRef.ref);
@@ -84,7 +84,7 @@ function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openIt
     <div class="nx-row" role="button" tabIndex={0} data-id={it.id} data-on={on ? "true" : undefined} aria-current={on ? "true" : undefined} data-bucket={b} data-col={it.column} data-kind={it.kind} data-room={isRoom ? "true" : undefined} data-sub={sub ? "true" : undefined}
       onClick={() => onOpen(it)} onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) { e.preventDefault(); onOpen(it); } }}>
       {canSee
-        ? <button type="button" class="nx-glyph-btn" data-act="seen" title={t("看过了：挪到已完成，有新动静会重新冒出来")} aria-label={t("看过了：挪到已完成，有新动静会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>
+        ? <button type="button" class="nx-glyph-btn" data-act="seen" title={t("标为已读，有新进展时再提醒")} aria-label={t("看过了：挪到已完成，有新动静会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>
             <StatusGlyph it={it} />
             <span class="nx-glyph nx-glyph-check" data-glyph="check" data-tone="accent" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5" /><path d="m7.2 10.2 2 2 3.8-4.4" /></svg></span>
           </button>
@@ -108,7 +108,7 @@ function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openIt
       {ds && <span class="nx-ds" aria-label={t("改动 +{0} −{1}", ds.add, ds.del)}><span class="p">+{ds.add}</span> <span class="m">−{ds.del}</span></span>}
       {/* PR 行（「不再提醒」）与失败行（「忽略」）：同一 seen 机制，不进「全部标为看过」 */}
       {it.kind === "pr" && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("不再提醒")}</button>}
-      {it.failed && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" title={t("不用再管：挪到已完成，再出错会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("忽略")}</button>}
+      {!d && it.failed && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" title={t("不用再管：挪到已完成，再出错会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("忽略")}</button>}
       {pinRef && <MoreMenu entries={[pinEntry(pinRef)]} />}
     </div>
   );

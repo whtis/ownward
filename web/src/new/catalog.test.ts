@@ -1,6 +1,6 @@
 // 搬自 web/provider-catalog.test.ts 的两张用例表（旧的在真 Chrome 里求值 app.js，这里直接调纯函数）——两边期望值逐字一致
 import { describe, expect, test } from "bun:test";
-import { applyCatalog, BUILTIN, capOf, defaultEffort, defaultProvider, dialogChoice, knownDefaultEffort, modelDisplayName, providerEfforts, providerForModel, resolveDraftEngineDefault } from "./catalog.ts";
+import { applyCatalog, BUILTIN, capOf, defaultEffort, defaultProvider, dialogChoice, knownDefaultEffort, modelDisplayName, preferredDefaultModel, providerEfforts, providerForModel, resolveDraftEngineDefault } from "./catalog.ts";
 
 describe("provider catalog（web/provider-catalog.test.ts）", () => {
   test("BUILTIN 不写死模型列表；model→provider 反查与服务端目录整体替换（含 pi 与空列表容错）", () => {
@@ -58,7 +58,7 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
     });
   });
 
-  test("派发框：移除笼统「默认」档位，直接解析已声明的真实档位，未声明时不猜测", () => {
+  test("派发框：移除笼统「默认模型」与「默认」档位，直接解析引擎默认真实型号与档位（Ownward 配置 > CLI 默认 > 目录首项）", () => {
     const c = applyCatalog({
       claude: { label: "Claude Code", models: ["fable", "opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"], cliDefault: { model: "opus[1m]", effort: "xhigh" } },
       codebuddy: { label: "CodeBuddy", models: ["hy3"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
@@ -93,7 +93,7 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
         { slug: "gpt-5.5", displayName: "GPT-5.5", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium", fast: null },
       ] },
     })!;
-    const pick = (x: ReturnType<typeof dialogChoice>) => ({ model: x.model, effort: x.effort, modelLabel: x.modelLabel });
+    const pick = (x: ReturnType<typeof dialogChoice>) => ({ model: x.model, effort: x.effort, customModel: x.customModel });
     expect({
       claudeOpen: pick(dialogChoice(c, "claude", { model: "", effort: "" })),
       codexSwitchFromOpus: pick(dialogChoice(c, "codex", {}, { model: "opus", effort: "" })),
@@ -109,24 +109,39 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
       piNoThinkSingleEffort: pick(dialogChoice(c, "pi", { model: "demo/no-think" }, {})),
       piThinkUndeclared: pick(dialogChoice(c, "pi", { model: "demo/think" }, {})),
     }).toEqual({
-      claudeOpen: { model: "", effort: "xhigh", modelLabel: "默认（opus[1m]）" },
-      codexSwitchFromOpus: { model: "", effort: "ultra", modelLabel: "默认（gpt-6-astra）" },
-      codexExplicitAstra: { model: "gpt-6-astra", effort: "ultra", modelLabel: "默认（gpt-6-astra）" },
-      codexExplicit55: { model: "gpt-5.5", effort: "medium", modelLabel: "默认（gpt-6-astra）" },
-      codexKeepsValidEffort: { model: "gpt-5.6-sol", effort: "max", modelLabel: "默认（gpt-6-astra）" },
-      claudeDropsCodexOnlyEffort: { model: "", effort: "xhigh", modelLabel: "默认（opus[1m]）" },
-      explicitDefaults: { model: "gpt-5.6-sol", effort: "high", modelLabel: "默认（gpt-6-astra）" },
-      codebuddyUndeclared: { model: "", effort: "", modelLabel: "默认" },
-      agyNeonUsesCliDefault: { model: "gemini-4-neon", effort: "xhigh", modelLabel: "默认（gemini-4-neon）" },
-      agyCarbonUsesModelDefault: { model: "gemini-4-carbon", effort: "medium", modelLabel: "默认（gemini-4-neon）" },
-      agyOrchestratorNoEffort: { model: "gemini-pro-orchestrator", effort: "", modelLabel: "默认（gemini-4-neon）" },
-      piNoThinkSingleEffort: { model: "demo/no-think", effort: "off", modelLabel: "默认" },
-      piThinkUndeclared: { model: "demo/think", effort: "", modelLabel: "默认" },
+      claudeOpen: { model: "opus[1m]", effort: "xhigh", customModel: ["opus[1m]"] },
+      codexSwitchFromOpus: { model: "gpt-6-astra", effort: "ultra", customModel: [] },
+      codexExplicitAstra: { model: "gpt-6-astra", effort: "ultra", customModel: [] },
+      codexExplicit55: { model: "gpt-5.5", effort: "medium", customModel: [] },
+      codexKeepsValidEffort: { model: "gpt-5.6-sol", effort: "max", customModel: [] },
+      claudeDropsCodexOnlyEffort: { model: "opus[1m]", effort: "xhigh", customModel: ["opus[1m]"] },
+      explicitDefaults: { model: "gpt-5.6-sol", effort: "high", customModel: [] },
+      codebuddyUndeclared: { model: "hy3", effort: "", customModel: [] },
+      agyNeonUsesCliDefault: { model: "gemini-4-neon", effort: "xhigh", customModel: [] },
+      agyCarbonUsesModelDefault: { model: "gemini-4-carbon", effort: "medium", customModel: [] },
+      agyOrchestratorNoEffort: { model: "gemini-pro-orchestrator", effort: "", customModel: [] },
+      piNoThinkSingleEffort: { model: "demo/no-think", effort: "off", customModel: [] },
+      piThinkUndeclared: { model: "demo/think", effort: "", customModel: [] },
     });
+    // Ownward defaultModel / defaultEffort 优先于 cliDefault
+    const cOwn = applyCatalog({
+      claude: { label: "Claude Code", models: ["opus", "sonnet"], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "opus", defaultEffort: "xhigh", cliDefault: { model: "sonnet", effort: "low" } },
+      codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-6.3-astra", defaultEffort: "xhigh", cliDefault: { model: "gpt-5.6-sol", effort: "low" }, models: [
+        { slug: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "medium", fast: null },
+        { slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high"], defaultEffort: "low", fast: null },
+      ] },
+    })!;
+    expect(preferredDefaultModel(cOwn, "claude")).toBe("opus");
+    expect(knownDefaultEffort(cOwn, "claude", "opus")).toBe("xhigh");
+    expect(preferredDefaultModel(cOwn, "codex")).toBe("gpt-6.3-astra");
+    expect(knownDefaultEffort(cOwn, "codex", "gpt-6.3-astra")).toBe("xhigh");
+    expect(pick(dialogChoice(cOwn, "claude", {}, {}))).toEqual({ model: "opus", effort: "xhigh", customModel: [] });
+    expect(pick(dialogChoice(cOwn, "codex", {}, {}))).toEqual({ model: "gpt-6.3-astra", effort: "xhigh", customModel: [] });
+
     const c2 = applyCatalog({ codex: { label: "Codex", source: "official-cache", defaultModel: "gpt-5.6-sol", models: [
       { slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high"], defaultEffort: "low", fast: null }] } })!;
-    expect(pick(dialogChoice(c2, "codex", {}, { model: "", effort: "" }))).toEqual({ model: "", effort: "low", modelLabel: "默认（gpt-5.6-sol）" });
-    expect(pick(dialogChoice(c2, "claude", {}, { model: "", effort: "" }))).toEqual({ model: "", effort: "", modelLabel: "默认" });
+    expect(pick(dialogChoice(c2, "codex", {}, { model: "", effort: "" }))).toEqual({ model: "gpt-5.6-sol", effort: "low", customModel: [] });
+    expect(pick(dialogChoice(c2, "claude", {}, { model: "", effort: "" }))).toEqual({ model: "", effort: "", customModel: [] });
     expect(knownDefaultEffort(c2, "claude", "opus")).toBe("");
   });
 

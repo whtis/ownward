@@ -1,12 +1,10 @@
-// 主助手对话的纯逻辑：一件事一块（旧 web/tasks.js asThreads）、每块的状态（asThreadState）、「新结论」、顶上状态条的计数与筛选。
-// 服务端 src/work-items.ts 有同口径的 assistantGroups / assistantGroupState（看板投影 ask 卡用）；这里是界面那份，两边语义一致。
+// 会话归组、编排轮次和关联任务。服务端 src/work-items.ts 用同一口径投影看板状态。
 import type { AssistantActivity, AssistantMsg, AssistantState, WorkItem } from "../types.ts";
 
 export type ThreadTurn = { key: string; user: AssistantMsg | null; items: AssistantMsg[]; lastTs: string };
 export type Thread = { key: string; user: AssistantMsg | null; items: AssistantMsg[]; lastTs: string; turns: ThreadTurn[] };
 export type ThreadInput = Omit<Thread, "turns"> & { turns?: ThreadTurn[] };
 export type ThreadKey = "run" | "ask" | "warn" | "done" | "bad";
-export type AsFilter = "all" | "run" | "ask" | "new";
 /** 派出去的那个任务现在怎样：pending = 等人批准 / 回答；其余照列表的口径 */
 export type TaskLookup = (taskId: string) => "pending" | "running" | "done" | "failed" | "";
 
@@ -52,33 +50,13 @@ export function threadParents(msgs: readonly AssistantMsg[]) {
   return { rootOf };
 }
 
-/** 「新对话」：最后一条分隔线之后才是这一段对话。默认只画这一段——
- *  分隔线之后回来的旧结论（派出去的任务办完了）要连同它回应的整张旧卡片一起带进来，不然只剩一张没头的结论卡。
- *  earlier = 分隔线之前、没被带进来的条数（「查看更早」上写）；没有分隔线就整份照旧 */
-export function currentConversation(msgs: readonly AssistantMsg[]): { messages: AssistantMsg[]; divider: AssistantMsg | null; earlier: number } {
-  let at = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].divider) { at = i; break; }
-  if (at < 0) return { messages: [...msgs], divider: null, earlier: 0 };
-  const pre = msgs.slice(0, at), after = msgs.slice(at + 1);
-  const { rootOf } = threadParents(pre);
-  const wantedRoots = new Set<string>();
-  for (const m of after) {
-    const ref = m.replyTo || m.threadId;
-    if (ref && pre.some((p) => p.id === ref || p.replyTo === ref)) wantedRoots.add(rootOf(ref));
-  }
-  const pulled = wantedRoots.size
-    ? pre.filter((m) => !m.divider && !m.report && wantedRoots.has(rootOf(m.role === "user" ? m.id : m.replyTo || m.id)))
-    : [];
-  return { messages: [...pulled, ...after], divider: msgs[at], earlier: at - pulled.length };
-}
-
 /** 一件事一张卡：同一件事的多轮提问、回复、派发与结论归入同一个根 key；按最近动静排，有新动静的沉到最下面 */
 export function asThreads(st: Pick<AssistantState, "messages"> | null | undefined): Thread[] {
   const msgs = st?.messages || [];
   const { rootOf } = threadParents(msgs);
   const rawTurns = new Map<string, ThreadTurn>();
   for (const m of msgs) {
-    if (m.divider) continue;   // 分隔线不成块：界面在它的位置单独画一条线（AssistantView）
+    if (m.divider) continue;   // 历史分隔线不属于任何话题
     const k = m.role === "user" ? m.id : m.replyTo || m.id;
     let t = rawTurns.get(k);
     if (!t) rawTurns.set(k, (t = { key: k, user: null, items: [], lastTs: m.ts || "" }));
@@ -226,84 +204,10 @@ export function threadBriefTitle(g: Pick<ThreadInput, "user" | "items">): string
   return line.length > 44 ? `${line.slice(0, 44)}…` : line;
 }
 
-/** 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回主对话） */
+/** 会话归档后收到新消息即恢复，已读与归档分开判断 */
 export function isThreadArchived(g: Pick<ThreadInput, "key" | "lastTs">, st?: Pick<AssistantState, "archivedThreads"> | null): boolean {
   const at = st?.archivedThreads?.[g.key];
   return !!at && (!g.lastTs || g.lastTs <= at);
-}
-
-/** 这次打开之前看到哪了（seenAt）：之后回来的结论标「新结论」 */
-export const asIsNew = (g: Thread, seenAt: string) => !!seenAt && g.items.some((m) => m.report && (m.ts || "") > seenAt);
-
-/** 是否属于「未读新结论」：上次离开后回来的结论，或关联看板「有结果」卡片尚未标为已读（已收口或本次已看过的不再标新） */
-export function asIsUnreadNew(
-  g: Thread,
-  seenAt: string,
-  unreadTaskIds?: ReadonlySet<string>,
-  st?: Pick<AssistantState, "archivedThreads"> | null,
-  localSeenKeys?: ReadonlySet<string>,
-): boolean {
-  if (localSeenKeys?.has(g.key)) return false;
-  if (isThreadArchived(g, st)) return false;
-  if (asIsNew(g, seenAt)) return true;
-  if (!unreadTaskIds?.size) return false;
-  return threadTaskIds(g).some((id) => unreadTaskIds.has(id));
-}
-
-export function asCounts(
-  threads: Thread[],
-  st: AssistantState,
-  seenAt: string,
-  task?: TaskLookup,
-  unreadTaskIds?: ReadonlySet<string>,
-  localSeenKeys?: ReadonlySet<string>,
-) {
-  const n = { all: threads.length, run: 0, ask: 0, new: 0 };
-  for (const g of threads) {
-    const k = asThreadState(g, st, task).key;
-    if (k === "run") n.run++;
-    if (k === "ask") n.ask++;
-    if (asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys)) n.new++;
-  }
-  return n;
-}
-export function asFiltered(
-  threads: Thread[],
-  st: AssistantState,
-  f: AsFilter,
-  seenAt: string,
-  task?: TaskLookup,
-  unreadTaskIds?: ReadonlySet<string>,
-  localSeenKeys?: ReadonlySet<string>,
-): Thread[] {
-  return f === "all"
-    ? threads
-    : threads.filter((g) => (f === "new" ? asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys) : asThreadState(g, st, task).key === f));
-}
-
-/** 卡片摘要（方案 B 双栏 Bento 瓷砖 2–3 行预览）：优先最近结论 / 助手实质答复（跳过并行派发的「交给 … 了」回执占位）/ 派发说明 / 原话 */
-export function threadSummaryText(g: Pick<ThreadInput, "user" | "items">): string {
-  for (let i = g.items.length - 1; i >= 0; i--) {
-    const m = g.items[i]!;
-    if (m.report && m.text?.trim()) return m.text.replace(/\s+/g, " ").trim();
-  }
-  let stubFallback = "";
-  for (let i = g.items.length - 1; i >= 0; i--) {
-    const m = g.items[i]!;
-    if (m.ask?.instruction?.trim()) return m.ask.instruction.replace(/\s+/g, " ").trim();
-    if (m.askUser?.questions?.length) return m.askUser.questions.map((q) => q.question).join(" · ");
-    if (m.roleProposal?.description?.trim()) return m.roleProposal.description.replace(/\s+/g, " ").trim();
-    const raw = m.shift || !g.user ? shiftMessageBody(m) : String(m.text || "");
-    const cleaned = raw.replace(/\s+/g, " ").trim();
-    if (!cleaned) continue;
-    if (m.dispatch && /^交给\s+.+\s*了[。！!]?$/.test(cleaned)) {
-      if (!stubFallback) stubFallback = cleaned;
-      continue;
-    }
-    return cleaned;
-  }
-  if (stubFallback) return stubFallback;
-  return String(g.user?.text || "").replace(/\s+/g, " ").trim();
 }
 
 /** 主动提醒/Shift 事卡（无首问 g.user）被用户续聊后的最新一轮追问原话，用于在保留原提醒标题的同时透出当前追问主题 */
@@ -363,25 +267,7 @@ export function threadRoles(g: Pick<ThreadInput, "items" | "turns">): { name: st
   return out;
 }
 
-/** 卡片最新派发轮次的全部派发项（按 taskId 去重保序，折叠态完整呈现并行派发的多个任务） */
-export function threadDispatches(g: Pick<ThreadInput, "items" | "turns">): NonNullable<AssistantMsg["dispatch"]>[] {
-  const turns = g.turns?.length ? g.turns : [{ key: "", user: null, items: g.items, lastTs: "" }];
-  let sourceItems: AssistantMsg[] = [];
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const items = turns[i]!.items;
-    if (items.some((m) => !!m.dispatch)) {
-      sourceItems = items;
-      break;
-    }
-  }
-  const byTask = new Map<string, NonNullable<AssistantMsg["dispatch"]>>();
-  for (const m of sourceItems) {
-    if (m.dispatch?.taskId) byTask.set(m.dispatch.taskId, m.dispatch);
-  }
-  return [...byTask.values()];
-}
-
-/** 卡片关联的任务 ID（去重，用于从主页直接跳转或同步标为已读） */
+/** 卡片关联的任务 ID（去重，用于进入关联会话和判定单派发） */
 export function threadTaskIds(g: Pick<ThreadInput, "items">): string[] {
   const ids = new Set<string>();
   for (const m of g.items) {
@@ -401,101 +287,12 @@ export function threadShiftTaskId(g: Pick<ThreadInput, "items">): string {
   return "";
 }
 
-/** 方案 B 双栏 Bento 分组与排序：待拍板/异常/进行中/未读新结论/未收口置顶，已手动收口（archived）归入已收口分组 */
-export function splitBentoThreads(
-  threads: readonly Thread[],
-  st: AssistantState,
-  seenAt: string,
-  task: TaskLookup = () => "",
-  unreadTaskIds?: ReadonlySet<string>,
-  localSeenKeys?: ReadonlySet<string>,
-): { active: Thread[]; settled: Thread[] } {
-  const rank = (g: Thread): number => {
-    const k = asThreadState(g, st, task).key;
-    if (k === "ask") return 0;
-    if (k === "run") return 2;
-    if (isThreadArchived(g, st)) return 5;
-    if (k === "bad" || k === "warn") return 1;
-    return asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys) ? 3 : 4;
-  };
-  const byOrder = (a: Thread, b: Thread) => {
-    const ra = rank(a), rb = rank(b);
-    if (ra !== rb) return ra - rb;
-    return a.lastTs > b.lastTs ? -1 : a.lastTs < b.lastTs ? 1 : 0;
-  };
-  const active: Thread[] = [];
-  const settled: Thread[] = [];
-  for (const g of threads) {
-    if (rank(g) <= 4) active.push(g);
-    else settled.push(g);
-  }
-  active.sort(byOrder);
-  settled.sort(byOrder);
-  return { active, settled };
-}
-
-export type StableBentoResult = {
-  active: Thread[];
-  settled: Thread[];
-  activeOrder: string[];
-  settledOrder: string[];
-  orderDrifted: boolean;
-};
-
-/** 停留浏览与交互期间稳定主助手卡片墙顺序：
- *  - 首次进入（或切筛选 / 手动重排 / 回到首页）沿用 splitBentoThreads 的 canonical 顺序；
- *  - 后续后台刷新、状态流转或点击展开标已读时，已有卡片留在原位原地更新，不把正在读/点的卡片踢飞；
- *  - 手动归档 / 恢复到主对话 / 归档卡收到新回复复活，正常在 active 与 settled 间迁移；
- *  - 真正新出现的卡片按最新优先级插在活跃区最前。 */
-export function stabilizeBentoOrder(
-  fresh: { active: readonly Thread[]; settled: readonly Thread[] },
-  prevActiveOrder: readonly string[],
-  prevSettledOrder: readonly string[],
-): StableBentoResult {
-  if (!prevActiveOrder.length && !prevSettledOrder.length) {
-    const active = [...fresh.active];
-    const settled = [...fresh.settled];
-    return {
-      active,
-      settled,
-      activeOrder: active.map((g) => g.key),
-      settledOrder: settled.map((g) => g.key),
-      orderDrifted: false,
-    };
-  }
-  const activeByKey = new Map(fresh.active.map((g) => [g.key, g]));
-  const settledByKey = new Map(fresh.settled.map((g) => [g.key, g]));
-  const prevActiveSet = new Set(prevActiveOrder);
-  const prevSettledSet = new Set(prevSettledOrder);
-
-  const keptActive: Thread[] = [];
-  for (const k of prevActiveOrder) {
-    const g = activeByKey.get(k);
-    if (g) keptActive.push(g);
-  }
-  const enteredActive = fresh.active.filter((g) => !prevActiveSet.has(g.key));
-  const active = [...enteredActive, ...keptActive];
-
-  const keptSettled: Thread[] = [];
-  for (const k of prevSettledOrder) {
-    const g = settledByKey.get(k);
-    if (g) keptSettled.push(g);
-  }
-  const enteredSettled = fresh.settled.filter((g) => !prevSettledSet.has(g.key));
-  const settled = [...enteredSettled, ...keptSettled];
-
-  const activeOrder = active.map((g) => g.key);
-  const settledOrder = settled.map((g) => g.key);
-  const orderDrifted = active.length > 1 && activeOrder.some((k, i) => k !== fresh.active[i]?.key);
-  return { active, settled, activeOrder, settledOrder, orderDrifted };
-}
-
-/** 主对话 Bento 卡内联派发条与直派角色卡头用的短状态标签：严禁把整段 conclusion 塞进状态位，避免窄列折成竖排 */
+/** 话题内派发入口的短状态标签：严禁把整段 conclusion 塞进状态位，避免窄列折成竖排 */
 export function dispatchCardStatus(
   it: Pick<WorkItem, "column" | "pending" | "failed" | "seen" | "unjudged" | "reason" | "kind" | "room">,
 ): { tone: "wait" | "run" | "done" | "bad"; text: string } {
   if (it.unjudged && !it.pending && it.column !== "running") return { tone: "done", text: "—" };
-  const isFailed = it.failed === true && !it.seen;
+  const isFailed = it.failed === true;
   if (it.column === "needs-you" || isFailed || it.pending > 0) {
     if (isFailed || it.room?.status === "halted") return { tone: "bad", text: "出错" };
     if (/待答复|等你回答|待回复/.test(it.reason || "")) return { tone: "wait", text: "待回复" };
@@ -505,12 +302,6 @@ export function dispatchCardStatus(
   }
   if (it.column === "running") return { tone: "run", text: "进行中" };
   return { tone: "done", text: "有结论" };
-}
-
-/** 结论默认只露第一段（≤400 字），点开看全文 */
-export function reportFold(text: string): { short: string; folded: boolean } {
-  const full = String(text || ""), first = full.split(/\n\s*\n/)[0], short = first.length > 400 ? `${first.slice(0, 400)}…` : first;
-  return { short, folded: short.length < full.trim().length };
 }
 
 /** 看板上 ask 卡的 id 是 `as:<那一问的 id>`，点开就定位到那一块 */
@@ -616,9 +407,11 @@ export const runningRoles = (st: Pick<AssistantState, "activity"> | null | undef
 
 // ---- ask_user 卡：主会话派活前一次问清的几道题（服务端 src/ask-ledger.ts；看板口径 src/work-items.ts askWaiting） ----
 
-/** 卡还在等你：没在卡上提交、卡之后同一件事（或未显式归属别卡的新话）也没再说过话 */
-export function askWaiting(m: Pick<AssistantMsg, "askUser" | "ts" | "replyTo" | "threadId">, msgs: readonly Pick<AssistantMsg, "role" | "ts" | "delivery" | "threadId">[]): boolean {
+/** 新开的话题不影响任何旧问题。旧版共享对话仍允许无 threadId 的下一句作答。 */
+export function askWaiting(m: Pick<AssistantMsg, "askUser" | "ts" | "replyTo" | "threadId">, msgs: readonly Pick<AssistantMsg, "id" | "role" | "ts" | "delivery" | "threadId" | "isolated">[]): boolean {
   if (!m.askUser || m.askUser.answer) return false;
   const owner = m.threadId || m.replyTo || "";
-  return !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || "") && (!u.threadId || !owner || u.threadId === owner));
+  const isolated = owner && msgs.some((u) => u.id === owner && u.isolated);
+  return !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || "")
+    && (u.threadId === owner || (!isolated && !u.isolated && (!u.threadId || !owner))));
 }

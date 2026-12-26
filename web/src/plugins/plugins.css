@@ -77,15 +77,6 @@ html[data-wp] .nx-plg-nav {
   gap: 8px;
   min-width: 0;
 }
-.nx-plg-nav-toggle {
-  width: 26px;
-  height: 26px;
-  color: var(--text-tertiary);
-  flex: none;
-}
-.nx-plg-nav-toggle:hover {
-  color: var(--text-primary);
-}
 .nx-plg-page-title-row {
   display: flex;
   align-items: center;
@@ -1844,9 +1835,6 @@ html[data-wp] .nx-plg-view-head {
   }
   .nx-plg[data-nav-collapsed="true"] > .nx-plg-nav {
     display: flex;
-  }
-  .nx-plg-nav-toggle {
-    display: none;
   }
   .nx-plg-nav {
     flex-direction: row;

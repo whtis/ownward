@@ -148,7 +148,7 @@ describe("listen=all remote authentication", () => {
       "/api/roles/owner-x/project-candidates/accept-batch", "/api/roles/owner-x/project-candidates/dismiss-batch",
       "/api/roles/owner-x/auto-decisions/a1/undo",
       "/api/roles/owner-x/project-status/refresh", "/api/roles/owner-x/project-status/toggle",
-      "/api/vault/save", "/api/vault/new", "/api/today/memory-review", "/api/memory/goals/confirm", "/api/today/runner-recheck",
+      "/api/vault/save", "/api/vault/new", "/api/today/dispatch-queue", "/api/today/comparisons", "/api/today/memory-review", "/api/today/memory-triage/undo", "/api/today/memory-triage/run", "/api/memory/goals/confirm", "/api/today/runner-recheck",
     ]) expect(isHumanOnlyRoute("POST", p)).toBe(true);
     // 候选创建口与全局候选追加口留给 Shift/自动化写入待审池（不涉及合并正式记忆）
     expect(isHumanOnlyRoute("POST", "/api/roles/owner-x/project-candidates")).toBe(false);
@@ -283,7 +283,7 @@ describe("listen=all remote authentication", () => {
         "/api/roles/owner-x/project-candidates/x/promote", "/api/roles/owner-x/project-candidates/x/dismiss",
         "/api/roles/owner-x/project-candidates/accept-batch", "/api/roles/owner-x/project-candidates/dismiss-batch",
         "/api/roles/owner-x/auto-decisions/test/undo", "/api/roles/owner-x/project-status/refresh",
-        "/api/roles/owner-x/project-status/toggle", "/api/vault/save", "/api/vault/new", "/api/today/memory-review", "/api/memory/goals/confirm", "/api/today/runner-recheck",
+        "/api/roles/owner-x/project-status/toggle", "/api/vault/save", "/api/vault/new", "/api/today/dispatch-queue", "/api/today/comparisons", "/api/today/memory-review", "/api/today/memory-triage/undo", "/api/today/memory-triage/run", "/api/memory/goals/confirm", "/api/today/runner-recheck",
         "/api/report-drafts/example/2026-12-17", "/api/report-drafts/example/2026-12-17/approve",
         "/api/report-drafts/example/2026-12-17/skip", "/api/shifts", "/api/shifts/example/run",
       ]) {

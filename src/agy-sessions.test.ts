@@ -5,8 +5,8 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
 import {
-  agySessionPath, clearAgyListCache, findAgySessionFresh, inspectAgySessionFile,
-  isAgyPresenceLocked, isAgySessionExternallyActive, isAgyTurnRunning, listAgySessions, readAgyMessages, releaseIdleAgyPresence, scanAgyHead,
+  AGY_APP_READONLY_REASON, agySessionPath, clearAgyListCache, findAgySessionFresh, inspectAgySessionFile,
+  isAgyPresenceLocked, isAgySessionExternallyActive, isAgyTurnRunning, listAgySessions, parseAgyStableId, readAgyMessages, releaseIdleAgyPresence, scanAgyHead,
 } from "./agy-sessions.ts";
 import { wrapRoleContext } from "./role-context.ts";
 
@@ -205,10 +205,81 @@ describe("agy-sessions 外部会话发现与增量读取", () => {
 
   test("路径穿越与非法 ID 均被拒绝", () => {
     const root = fresh();
-    for (const bad of ["agy:../etc/passwd", "agy:a/b", "agy:", "other:123", "agy:a..b"]) {
+    for (const bad of ["agy:../etc/passwd", "agy:a/b", "agy:", "other:123", "agy:a..b", "agy:cli:conv-1", "agy:app:", "agy:app:../etc/passwd", "agy:app:a/b"]) {
+      expect(parseAgyStableId(bad)).toBeNull();
       expect(findAgySessionFresh(bad, root)).toBeNull();
       expect(() => agySessionPath(bad, root)).toThrow();
     }
+  });
+
+  test("双根扫描覆盖 Antigravity App（只读标识、空 cwd、分根配额防挤占、过滤聚合 DB 中的 CLI 摘要与子代理）", () => {
+    const base = fresh();
+    const cliRoot = join(base, "antigravity-cli");
+    const appRoot = join(base, "antigravity");
+    const repo = join(base, "repo");
+    mkdirSync(repo, { recursive: true });
+
+    // CLI 写入 3 个比 App 更新的会话，用于验证 limit=2 时 CLI 不会把较旧的 App 会话挤出列表
+    writeTranscript(cliRoot, "cli-1", [{ type: "USER_INPUT", content: "<USER_REQUEST>\nCLI 会话 1\n</USER_REQUEST>" }], 10_000);
+    writeTranscript(cliRoot, "cli-2", [{ type: "USER_INPUT", content: "<USER_REQUEST>\nCLI 会话 2\n</USER_REQUEST>" }], 20_000);
+    writeTranscript(cliRoot, "cli-3", [{ type: "USER_INPUT", content: "<USER_REQUEST>\nCLI 会话 3\n</USER_REQUEST>" }], 30_000);
+    seedSummaryDb(cliRoot, [
+      { id: "cli-1", cwd: repo, status: "CASCADE_RUN_STATUS_IDLE" },
+      { id: "cli-2", cwd: repo, status: "CASCADE_RUN_STATUS_IDLE" },
+      { id: "cli-3", cwd: repo, status: "CASCADE_RUN_STATUS_IDLE" },
+    ]);
+
+    // App 写入 1 个无 workspace 的顶层会话（带 transcript_full 回退）+ 1 个子代理；
+    // 且 App 的 conversation_summaries.db 同时包含 CLI 的摘要行（复刻真实本机行为）
+    const appMainFile = writeTranscript(appRoot, "app-main", [
+      { step_index: 1, type: "USER_INPUT", created_at: "2026-12-20T08:00:00Z", content: "<USER_REQUEST>\n复刻坦克大战\n</USER_REQUEST>" },
+      { step_index: 2, type: "PLANNER_RESPONSE", created_at: "2026-12-20T08:00:05Z", content: "截断片段", truncated_fields: ["content"] },
+    ], 180_000);
+    writeFileSync(
+      join(appRoot, "brain", "app-main", ".system_generated", "logs", "transcript_full.jsonl"),
+      JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: "来自 transcript_full 的完整回复正文" }) + "\n",
+    );
+    writeTranscript(appRoot, "app-sub", [
+      { type: "USER_INPUT", created_at: "2026-12-20T08:01:00Z", content: "<USER_REQUEST>\n子代理工作\n</USER_REQUEST>" },
+    ], 170_000);
+    seedSummaryDb(appRoot, [
+      { id: "cli-1", title: "CLI 1 in App DB", cwd: repo, status: "CASCADE_RUN_STATUS_IDLE" },
+      { id: "app-main", title: "坦克大战重制", cwd: "", status: "CASCADE_RUN_STATUS_IDLE" },
+      { id: "app-sub", title: "App 子代理", cwd: "", parent: "app-main", depth: 1 },
+    ], true);
+
+    const dualRoots: ReadonlyArray<readonly ["cli" | "app", string]> = [["cli", cliRoot], ["app", appRoot]];
+    const items = listAgySessions(2, dualRoots);
+    expect(items.map((x) => x.id)).toEqual(["agy:cli-1", "agy:cli-2", "agy:app:app-main"]);
+    expect(items[0]).toMatchObject({ source: "cli", cwd: repo });
+    expect(items[0]?.readOnly).toBeUndefined();
+    expect(items[2]).toMatchObject({
+      kind: "agy",
+      id: "agy:app:app-main",
+      conversationId: "app-main",
+      source: "app",
+      readOnly: true,
+      readOnlyReason: AGY_APP_READONLY_REASON,
+      cwd: "",
+      project: "antigravity-app",
+      firstUser: "复刻坦克大战",
+      active: false,
+    });
+
+    // 精确解析与增量读取（含 transcript_full 回退）
+    const found = findAgySessionFresh("agy:app:app-main", dualRoots);
+    expect(found?.path).toBe(appMainFile);
+    expect(found?.meta.source).toBe("app");
+    expect(found?.meta.readOnly).toBe(true);
+    expect(findAgySessionFresh("agy:app:app-sub", dualRoots)).toBeNull();
+    // 单根 CLI 查不到 App ID，防串根
+    expect(findAgySessionFresh("agy:app:app-main", cliRoot)).toBeNull();
+
+    const read = readAgyMessages(agySessionPath("agy:app:app-main", dualRoots), 0);
+    expect(read.messages).toEqual([
+      { role: "user", text: "复刻坦克大战", ts: "2026-12-20T08:00:00Z" },
+      { role: "assistant", text: "来自 transcript_full 的完整回复正文", ts: "2026-12-20T08:00:05Z" },
+    ]);
   });
 
   test("readAgyMessages 按字节增量读、归一化工具调用并透出 GENERIC 错误", () => {

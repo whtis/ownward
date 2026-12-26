@@ -1,17 +1,17 @@
 // 资料库 → 分享管理 Tab（纸墨 / 石墨规范）：
-// 桌面左列表 + 右详情管理 + 下方沙箱 iframe（无 allow-same-origin，本人三档免输码预览）；窄屏自适应列表 ↔ 详情。
+// 桌面左列表 + 右侧阅读，管理按需展开。沙箱 iframe（无 allow-same-origin，本人三档免输码预览）；窄屏自适应列表 ↔ 详情。
 import type { JSX } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useShareNavigation } from "../share/use-share-navigation.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { closeModalDialog, DialogCloseButton, openModalDialog, useBackdropClose } from "../dialog.tsx";
 import { t } from "../i18n.ts";
-import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { navigate, route } from "../router.ts";
 import { ListSkeleton } from "../skeleton.tsx";
-import { effectivePaneWidth } from "../state/panes.ts";
 import { toast } from "../state/toast.ts";
 import { currentTimeZone, formatTime } from "../time.ts";
 import { relAge } from "../work/list-model.ts";
+import { LibrarySearch } from "./LibrarySearch.tsx";
 import {
   calcCleanupBytes,
   defaultCleanupTokenIds,
@@ -314,8 +314,8 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
   onOpenCleanup: (group: ShareDuplicateGroup) => void;
   onDeleted: () => void;
 }) {
+  const shareFrame = useShareNavigation();
   const [busy, setBusy] = useState(false);
-  const [showCode, setShowCode] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(item.title);
   const [editingCode, setEditingCode] = useState(false);
@@ -324,31 +324,41 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
   const [expiryDateDraft, setExpiryDateDraft] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
+  const [details, setDetails] = useState<{ showCode: boolean } | null>(null);
+  const detailsOpen = details !== null;
+  const showCode = details?.showCode ?? false;
+  const detailsButton = useRef<HTMLButtonElement>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [rollbackTarget, setRollbackTarget] = useState<ShareRevisionItem | null>(null);
 
-  useEffect(() => {
-    setShowCode(false);
-    setEditingTitle(false);
-    setTitleDraft(item.title);
+  // 只给发起操作的这次展开显示访问码，收起后迟到的响应不能再次亮码。
+  const revealCode = () => setDetails((current) => current && current === details ? { showCode: true } : current);
+
+  const closeDetails = () => {
+    setDetails(null);
     setEditingCode(false);
     setCodeDraft("");
+    setEditingTitle(false);
     setEditingExpiry(false);
-    setExpiryDateDraft("");
-    setFullscreen(false);
-    setConfirmDelete(false);
-    setRollbackTarget(null);
-  }, [item.token]);
+  };
 
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!fullscreen && !detailsOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); setFullscreen(false); }
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (e.isComposing || e.target instanceof HTMLInputElement) return;
+      if (!fullscreen && e.target instanceof Element && !e.target.closest(".lib-sh-detail") && e.target !== document.body) return;
+      e.preventDefault();
+      if (detailsOpen) {
+        closeDetails();
+        detailsButton.current?.focus();
+      } else setFullscreen(false);
     };
-    addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
-  }, [fullscreen]);
+    // 在工作台的全局返回键之前处理，避免 Esc 同时关掉背后的停靠栏。
+    addEventListener("keydown", onKey, true);
+    return () => removeEventListener("keydown", onKey, true);
+  }, [fullscreen, detailsOpen]);
 
   const tz = currentTimeZone();
   const rev = shareRevisionOf(item);
@@ -380,12 +390,8 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     setBusy(false);
     if (!r.ok) { toast(r.msg, "bad"); return; }
     if (nextVis === "passcode") {
-      setShowCode(true);
-      if (r.generatedPasscode && r.share.passcode) {
-        toast(t("已切换为凭码访问，自动生成访问码：{0}", r.share.passcode));
-      } else {
-        toast(t("已切换为凭码访问"));
-      }
+      revealCode();
+      toast(t("已切换为凭码访问"));
     } else if (nextVis === "private") {
       toast(t("已切回私密（仅工作台本人可看），旧访客会话已失效"));
     } else {
@@ -405,7 +411,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     if (!r.ok) { toast(r.msg, "bad"); return; }
     setEditingCode(false);
     setCodeDraft("");
-    setShowCode(true);
+    revealCode();
     toast(t("访问码已更新，所有旧访客会话已立即失效"));
   };
 
@@ -415,8 +421,8 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     const r = await updateShareItem(item.token, { resetPasscode: true });
     setBusy(false);
     if (!r.ok) { toast(r.msg, "bad"); return; }
-    setShowCode(true);
-    toast(r.share.passcode ? t("访问码已重置为 {0}，所有旧访客会话已立即失效", r.share.passcode) : t("访问码已重置"));
+    revealCode();
+    toast(t("访问码已重置，所有旧访客会话已立即失效"));
   };
 
   const setExpiryPreset = async (days: number) => {
@@ -478,11 +484,74 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     toast(t("已回滚至 v{0}（当前 v{1}）", r.rolledBackTo, r.revision));
   };
 
+  const fullscreenLabel = fullscreen ? t("退出全屏") : t("全屏");
+
   return (
-    <div class="lib-sh-detail">
-      <div class="lib-sh-head">
+    <div class={`lib-sh-detail${fullscreen ? " is-fullscreen" : ""}`}>
+      <div class="lib-sh-preview-bar">
+        <button
+          type="button"
+          class="nx-icon-btn lib-sh-back"
+          aria-label={t("返回分享列表")}
+          onClick={() => { closeDetails(); mobileShareView.value = "list"; }}
+        >
+          <Ic d={IC_CHEVRON} size={18} />
+        </button>
+        <h2 class="lib-sh-title" title={item.title}>{detailsOpen ? t("分享详情与管理") : item.title}</h2>
+        <button
+          ref={detailsButton}
+          type="button"
+          class="nx-btn ghost lib-sh-toggle"
+          aria-label={`${visShortText(item.visibility)} · ${detailsOpen ? t("收起详情") : t("详情")}`}
+          aria-controls="lib-sh-settings"
+          aria-expanded={detailsOpen}
+          title={t("分享详情与管理")}
+          onClick={() => detailsOpen ? closeDetails() : setDetails({ showCode: false })}
+        >
+          <span class="lib-vis-badge" data-vis={item.visibility}>
+            <Ic d={visIcon(item.visibility)} size={12} />
+            {visShortText(item.visibility)}
+          </span>
+          <span class="lib-sh-toggle-label">{detailsOpen ? t("收起") : t("详情")}</span>
+          <Ic d={IC_CHEVRON} size={14} cls="lib-ic lib-chev" />
+        </button>
+        <div class="lib-sh-preview-acts">
+          <button
+            type="button"
+            class="nx-icon-btn"
+            title={t("刷新")}
+            aria-label={t("刷新")}
+            onClick={() => { void loadShares(); setReloadKey((k) => k + 1); }}
+          >
+            <Ic d={IC_REFRESH} size={16} />
+          </button>
+          <button
+            type="button"
+            class="nx-btn ghost"
+            title={fullscreenLabel}
+            aria-label={fullscreenLabel}
+            onClick={() => { closeDetails(); setFullscreen((v) => !v); }}
+          >
+            <Ic d={fullscreen ? IC_SHRINK : IC_EXPAND} size={18} />
+            <span>{fullscreenLabel}</span>
+          </button>
+          <a
+            class="nx-btn ghost"
+            data-open-ext="true"
+            title={t("新标签打开")}
+            aria-label={t("新标签打开")}
+            href={safeUrl(directUrl)}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Ic d={IC_EXT} size={18} />
+            <span>{t("新标签打开")}</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="lib-sh-head" id="lib-sh-settings" hidden={!detailsOpen}>
         <div class="lib-sh-head-top">
-          <button type="button" class="nx-btn sm ghost lib-sh-back" onClick={() => { mobileShareView.value = "list"; }}>‹ {t("分享")}</button>
           <div class="lib-sh-title-wrap">
             {editingTitle ? (
               <form class="lib-sh-title-form" onSubmit={(e) => { e.preventDefault(); void saveTitle(); }}>
@@ -502,7 +571,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
               </form>
             ) : (
               <div class="lib-sh-title-row">
-                <h2 class="lib-sh-title" title={item.title}>{item.title}</h2>
+                <strong class="lib-sh-full-title">{item.title}</strong>
                 <span
                   class="nx-chip mono lib-ver-chip"
                   data-revision={rev}
@@ -578,17 +647,6 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
                 <span>{t("复制链接")}</span>
               </button>
             )}
-            {item.visibility === "private" && (
-              <>
-                <a class="nx-btn sm primary" href={safeUrl(plainUrl)} target="_blank" rel="noopener noreferrer">
-                  <Ic d={IC_EXT} size={13} />
-                  <span>{t("新标签打开")}</span>
-                </a>
-                <button type="button" class="nx-btn sm" onClick={() => setReloadKey((k) => k + 1)}>
-                  {t("站内查看")}
-                </button>
-              </>
-            )}
           </div>
         </div>
 
@@ -610,6 +668,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
               <span class="nx-chip lib-src-chip is-static">{t("来源")} · {srcName}</span>
             )
           )}
+          <span>{t("沙箱隔离 · 本人免码")}</span>
           {item.isDir && <span class="nx-chip">{t("目录站点")}</span>}
           {dupGroup && (
             <button
@@ -643,7 +702,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
           <button
             type="button"
             class="lib-sh-url mono"
-            title={directUrl}
+            title={showCode ? directUrl : plainUrl}
             onClick={() => void copyText(directUrl, item.visibility === "passcode" && item.passcode ? t("已复制带码直达链接") : t("已复制分享链接"))}
           >
             {item.visibility === "passcode" && item.passcode
@@ -703,7 +762,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
                       type="button"
                       class="nx-btn sm ghost"
                       aria-label={showCode ? t("隐藏访问码") : t("显示访问码")}
-                      onClick={() => setShowCode((v) => !v)}
+                      onClick={() => setDetails({ showCode: !showCode })}
                     >
                       <Ic d={showCode ? IC_EYE_OFF : IC_EYE} size={13} />
                       <span>{showCode ? t("隐藏") : t("显示")}</span>
@@ -842,54 +901,33 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
         )}
       </div>
 
-      <div class={`lib-sh-preview${fullscreen ? " is-fullscreen" : ""}`}>
-        <div class="lib-sh-preview-bar">
-          <div class="lib-sh-preview-l">
-            <span class="lib-sh-preview-lbl">{t("站内预览")}</span>
-            <span class="lib-sh-sandbox-tag">{t("沙箱隔离 · 本人免码")}</span>
-          </div>
-          <div class="lib-sh-preview-acts">
-            <button type="button" class="nx-btn sm ghost" onClick={() => { void loadShares(); setReloadKey((k) => k + 1); }}>
-              <Ic d={IC_REFRESH} size={13} />
-              <span>{t("刷新")}</span>
-            </button>
-            <button type="button" class="nx-btn sm ghost" onClick={() => setFullscreen((v) => !v)}>
-              <Ic d={fullscreen ? IC_SHRINK : IC_EXPAND} size={13} />
-              <span>{fullscreen ? t("退出全屏") : t("全屏")}</span>
-            </button>
-            <a class="nx-btn sm ghost" data-open-ext="true" href={safeUrl(directUrl)} target="_blank" rel="noopener noreferrer">
-              <Ic d={IC_EXT} size={13} />
-              <span>{t("新标签打开")}</span>
-            </a>
-          </div>
-        </div>
-        <div class="lib-sh-frame-wrap">
-          {item.expired ? (
-            <div class="nx-state lib-sh-expired-box">
-              <p>{t("该分享已过期，外链访问已拦截。可在上方修改有效期或设为永久以重新生效。")}</p>
-              <div class="lib-exp-recover-acts">
-                <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void setExpiryPreset(7)}>
-                  {t("设为 7 天")}
-                </button>
-                <button type="button" class="nx-btn sm" disabled={busy} onClick={() => void setExpiryPreset(30)}>
-                  {t("设为 30 天")}
-                </button>
-                <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void setExpiryPermanent()}>
-                  {t("设为永久")}
-                </button>
-              </div>
+      <div class="lib-sh-frame-wrap">
+        {item.expired ? (
+          <div class="nx-state lib-sh-expired-box">
+            <p>{t("该分享已过期，外链访问已拦截。可在「详情」中修改有效期，或在下方直接续期。")}</p>
+            <div class="lib-exp-recover-acts">
+              <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void setExpiryPreset(7)}>
+                {t("设为 7 天")}
+              </button>
+              <button type="button" class="nx-btn sm" disabled={busy} onClick={() => void setExpiryPreset(30)}>
+                {t("设为 30 天")}
+              </button>
+              <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void setExpiryPermanent()}>
+                {t("设为永久")}
+              </button>
             </div>
-          ) : (
-            <iframe
-              key={`${item.token}:${item.visibility}:${rev}:${reloadKey}`}
-              class="lib-sh-iframe"
-              sandbox="allow-scripts allow-popups allow-downloads allow-modals"
-              referrerpolicy="no-referrer"
-              src={previewSrc}
-              title={item.title}
-            />
-          )}
-        </div>
+          </div>
+        ) : (
+          <iframe
+            ref={shareFrame}
+            key={`${item.token}:${item.visibility}:${rev}:${reloadKey}`}
+            class="lib-sh-iframe"
+            sandbox="allow-scripts allow-popups allow-downloads allow-modals"
+            referrerpolicy="no-referrer"
+            src={previewSrc}
+            title={item.title}
+          />
+        )}
       </div>
 
       <DeleteShareDialog
@@ -910,7 +948,7 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
   );
 }
 
-export function SharesTab({ searchQuery, onClearSearch }: { searchQuery: string; onClearSearch: () => void }) {
+export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string; onQueryChange: (value: string) => void }) {
   const r = route.value;
   const all = shares.value;
   const vis = shareVisFilter.value;
@@ -950,6 +988,7 @@ export function SharesTab({ searchQuery, onClearSearch }: { searchQuery: string;
         return;
       }
     }
+    if (!r.shareId && window.innerWidth <= 760) mobileShareView.value = "list";
     if (!selectedShareId.value || !all.some((x) => x.token === selectedShareId.value)) {
       const first = filtered[0]?.token ?? all[0]?.token ?? null;
       selectedShareId.value = first;
@@ -1034,12 +1073,11 @@ export function SharesTab({ searchQuery, onClearSearch }: { searchQuery: string;
     );
   };
 
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const sharesW = effectivePaneWidth("shares");
   return (
-    <div ref={wrapRef} class="lib-shares" style={`--nx-shares-side-w:${sharesW}px`} data-mobile-view={current ? mobileShareView.value : "list"}>
-      <aside class="lib-sh-side" data-nav-list>
+    <div class="lib-split lib-shares" data-mobile-view={current ? mobileShareView.value : "list"}>
+      <aside id="lib-sidebar" class="lib-sh-side" data-nav-list>
         <div class="lib-sh-filters">
+          <LibrarySearch label={t("搜索分享")} value={searchQuery} onChange={onQueryChange} />
           <div class="lib-sh-pills" role="tablist" aria-label={t("按权限筛选")}>
             {filterTabs.map((f) => (
               <button
@@ -1119,7 +1157,7 @@ export function SharesTab({ searchQuery, onClearSearch }: { searchQuery: string;
                       onClick={() => {
                         shareVisFilter.value = "all";
                         hideExpiredShares.value = false;
-                        onClearSearch();
+                        onQueryChange("");
                       }}
                     >
                       {t("清空筛选")}
@@ -1175,16 +1213,6 @@ export function SharesTab({ searchQuery, onClearSearch }: { searchQuery: string;
           )}
         </div>
       </aside>
-
-      <SplitHandle
-        pane="shares"
-        side="left"
-        label={t("调整分享列表宽度")}
-        value={sharesW}
-        cssVar="--nx-shares-side-w"
-        targetRef={wrapRef}
-        className="nx-split-hide-760"
-      />
 
       <section class="lib-sh-main">
         {current ? (

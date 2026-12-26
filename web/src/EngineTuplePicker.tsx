@@ -4,7 +4,7 @@ import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "./api.ts";
 import { t } from "./i18n.ts";
-import { caps, capOf, knownDefaultEffort, modelDisplayName, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
+import { caps, capOf, knownDefaultEffort, modelDisplayName, preferredDefaultModel, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
 
 export interface EngineTuple {
   provider: string;
@@ -186,8 +186,9 @@ export function EngineTuplePicker({
                 disabled={saving}
                 title={ready ? opt.short : `${opt.short} · ${t("未检出")}`}
                 onClick={() => {
-                  const nextCap = capOf(c, opt.id);
-                  const nextModel = opt.id === value.provider ? (value.model || "") : (nextCap.cliDefault?.model || nextCap.defaultModel || "");
+                  const nextModel = (opt.id === value.provider && value.model)
+                    ? value.model
+                    : preferredDefaultModel(c, opt.id);
                   const nextEffs = providerEfforts(c, opt.id, nextModel);
                   const nextEff = opt.id === value.provider && value.effort && nextEffs.includes(value.effort)
                     ? value.effort
@@ -205,26 +206,6 @@ export function EngineTuplePicker({
 
       {activeProvider && (
         <div class="nx-etp-models" role="listbox" aria-label={t("模型")}>
-          {mode !== "session" && (
-            <button
-              type="button"
-              role="option"
-              aria-selected={model === ""}
-              class="nx-etp-model"
-              data-on={model === "" ? "true" : undefined}
-              disabled={saving}
-              onClick={() => {
-                const allowed = providerEfforts(c, activeProvider, "");
-                const nextEff = effort && allowed.includes(effort) ? effort : knownDefaultEffort(c, activeProvider, "");
-                setModel("");
-                setEffort(nextEff);
-                void onApply({ provider: activeProvider, model: "", effort: nextEff }, { keepOpen: false });
-              }}
-            >
-              <span class="nx-etp-model-t">{t("默认模型")}</span>
-              {model === "" && <span class="nx-etp-check" aria-hidden="true">✓</span>}
-            </button>
-          )}
           {models.length === 0 && (
             <div class="nx-dim" style={{ padding: "6px 10px", fontSize: "12px" }}>{t("未从 CLI 检测到可用模型")}</div>
           )}
@@ -270,8 +251,10 @@ export function EngineTuplePicker({
                 disabled={saving}
                 title={ef}
                 onClick={() => {
+                  const nextModel = mode === "session" ? model : (model || preferredDefaultModel(c, activeProvider));
+                  setModel(nextModel);
                   setEffort(ef);
-                  void onApply({ provider: activeProvider, model, effort: ef }, { keepOpen: true });
+                  void onApply({ provider: activeProvider, model: nextModel, effort: ef }, { keepOpen: true });
                 }}
               >
                 {ef}

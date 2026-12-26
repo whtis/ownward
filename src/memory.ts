@@ -85,6 +85,7 @@ export function memoryPack(
       add("用户偏好", "preferences.md", 1200);
       add("本周目标", goals, 1000);
       add("进行中的承诺", "commitments.md", 1000);
+      add("已归档事实", "facts.md", 1200);
       break;
     case "agent": {
       if (project) {
@@ -114,7 +115,7 @@ export function routeCandidates(
     const roleId = String(c?.role ?? "").trim().toLowerCase();
     if ((type === "role_principle" || type === "principle") && roleId && roleIds.has(roleId)) {
       toRole.push({ roleId, c });
-    } else if (type === "decision" && owned.has(slug)) {
+    } else if ((type === "decision" || type === "operations" || type === "pitfall" || type === "fact") && owned.has(slug)) {
       toProject.push({ slug, c });
     } else if (type === "decision" && roleId && roleIds.has(roleId)) {
       toRole.push({ roleId, c });
@@ -732,19 +733,25 @@ export function appendGlobalMemoryCandidates(
   scope: Scope,
   date: string,
   items: readonly GlobalCandidateItem[],
+  vaultOverride?: { root: string; scopes: readonly Scope[] },
 ): { ok: true; file: string; added: number; skipped: number } | { ok: false; code: "invalid"; msg: string } {
-  if (!validScope(scope)) return { ok: false, code: "invalid", msg: `scope 不合法：${String(scope).slice(0, 20)}` };
+  const vaultRoot = vaultOverride?.root ?? VAULT_ROOT;
+  const allowedScopes = vaultOverride?.scopes ?? ALL_SCOPES;
+  if (typeof scope !== "string" || !(allowedScopes as readonly string[]).includes(scope)) {
+    return { ok: false, code: "invalid", msg: `scope 不合法：${String(scope).slice(0, 20)}` };
+  }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { ok: false, code: "invalid", msg: `日期格式必须是 YYYY-MM-DD：${date}` };
   if (!Array.isArray(items) || !items.length) return { ok: false, code: "invalid", msg: "候选列表为空" };
   if (items.length > MAX_GLOBAL_CAND_ITEMS) {
     return { ok: false, code: "invalid", msg: `单次最多提交 ${MAX_GLOBAL_CAND_ITEMS} 条候选（收到 ${items.length} 条）` };
   }
 
-  const dir = join(memoryDir(scope), "_candidates");
-  const safeDir = resolveSafeVaultPath(VAULT_ROOT, dir, { rejectSymlink: true });
+  const memDir = scope ? join(vaultRoot, scope, "memory") : join(vaultRoot, "memory");
+  const dir = join(memDir, "_candidates");
+  const safeDir = resolveSafeVaultPath(vaultRoot, dir, { rejectSymlink: true });
   if (!safeDir.ok) return { ok: false, code: "invalid", msg: safeDir.msg };
   const file = join(safeDir.physical, `${date}.md`);
-  const safeFile = resolveSafeVaultPath(VAULT_ROOT, file, { rejectSymlink: true, mustBeMarkdown: true });
+  const safeFile = resolveSafeVaultPath(vaultRoot, file, { rejectSymlink: true, mustBeMarkdown: true });
   if (!safeFile.ok) return { ok: false, code: "invalid", msg: safeFile.msg };
 
   const cleanedItems: Array<{ type: string; text: string; evidence: string; suggest: string; sourceId: string }> = [];
@@ -769,7 +776,7 @@ export function appendGlobalMemoryCandidates(
   const lockPath = join(safeDir.physical, `.${date}.lock`);
   try {
     return withFileLock(lockPath, () => {
-      const recheck = resolveSafeVaultPath(VAULT_ROOT, safeFile.physical, { rejectSymlink: true, mustBeMarkdown: true });
+      const recheck = resolveSafeVaultPath(vaultRoot, safeFile.physical, { rejectSymlink: true, mustBeMarkdown: true });
       if (!recheck.ok) return { ok: false, code: "invalid", msg: recheck.msg } as const;
       const existingRaw = existsSync(recheck.physical) ? readFileSync(recheck.physical, "utf8") : "";
       const { norms: existingNorms, idToNorm: existingIdToNorm } = parseExistingGlobalCandidates(existingRaw);
@@ -929,7 +936,14 @@ async function extractCandidatesCore(
   ownWork = "",
   dateOverride?: string,
   opts: ExtractCandidatesOptions = {},
-): Promise<{ status: "extracted" | "llm_failed" | "write_failed" | "already_ran"; file: string | null; routed: number; recorded: number; roleRouted: number }> {
+): Promise<{
+  status: "extracted" | "llm_failed" | "write_failed" | "already_ran";
+  file: string | null;
+  routed: number;
+  recorded: number;
+  roleRouted: number;
+  triage?: { archived: number; committed: number; merged: number; discarded: number; needsConfirm: number };
+}> {
   const scope = validScope(opts.scope) ? opts.scope : WORK_SCOPE;
   ensureSeed(scope);
   const today = dateOverride || fmt(new Date(), "date");
@@ -944,26 +958,33 @@ async function extractCandidatesCore(
   const ownedRoles = activeScopeRoles.filter((r) => r.type === "project" && r.primaryProject);
   const owned = new Set(ownedRoles.map((r) => r.primaryProject));
   const roleIds = new Set(activeScopeRoles.map((r) => r.id));
+  const roleNameByProject = new Map(ownedRoles.map((r) => [r.primaryProject, r.name]));
+  const roleNameById = new Map(activeScopeRoles.map((r) => [r.id, r.name]));
   const aliasesBySlug = buildStrictAliasesBySlug(ownedRoles, scope);
 
   const res = await llmJson([
-    "从下面的当日工作记录中提取值得长期记住的候选记忆。宁缺毋滥，只要会影响未来判断的稳定事实：",
-    "- 新的承诺（谁答应了谁什么、什么时候要）",
-    "- 新的本周/项目目标或目标变化",
-    "- 新认识的关键人物/角色关系",
-    "- 重要决策及理由（项目级写 project，跨项目角色拍板写 role；纯阶段进展/代码改动流水不要提成决策）",
-    "- 角色判断原则/用户纠偏/跨角色协作约定与禁区（type 写 role_principle 并填 role，只提可跨次复用的稳定工作准则，不放单个项目的代码事实）",
-    "严格要求：每条必须带原文证据（记录里明确说了的），禁止推断和脑补；没有值得记的就输出空数组。",
-    `输出严格 JSON：{"candidates": [{"type": "commitment|goal|person|decision|role_principle", "text": "<一句话>", "evidence": "<原文引用>", "suggest": "<建议写进哪个文件>", "project": "<项目级决策属于下面哪个项目就填它的 slug；否则空串>", "role": "<角色原则/协作约定或跨项目角色决策属于下面哪个角色就填它的 id；否则空串>"}]}`,
+    "从下面的当日工作记录中提取值得记住的记忆条目，并给出准确分类，配合系统「默认自动处理 + 仅不确定/重大项交人确认」分级流程：",
+    "- fact：有明确原文证据的客观事实、系统现状、接口契约或已上线变更（不夹杂推测）",
+    "- person：关键人物职责、协作关系、团队归属或对接分工",
+    "- commitment：明确答应别人要做的事情或项目推进中明确的约定（未确定的时间安排保留原貌，严禁脑补截止日期）",
+    "- operations / pitfall：已验证的运维/排障规范或已知陷阱（项目级填 project）",
+    "- decision：重要决策及理由（项目级写 project，跨项目角色拍板写 role；涉及战略/主线/长期取舍/权限红线时将 major 设为 true）",
+    "- goal / preference：阶段或长期目标变化、个人长期偏好（将留待用户确认）",
+    "- role_principle：角色判断原则、用户纠偏、跨角色协作约定与禁区（填 role，只提可跨次复用的稳定准则）",
+    "- 临时沟通、纯过程流水、一次性寒暄不要提取（如无法避免请标 type=\"low_value\"）。",
+    "严格要求：每条必须带原文证据（记录里明确说了的），禁止推断和脑补；如果内容属于推测、待确认或意图不明确，设 uncertain=true；如果是对已有记忆的进展更新，设 progress_update=true；没有值得记的就输出空数组。",
+    `输出严格 JSON：{"candidates": [{"type": "fact|person|commitment|operations|pitfall|decision|goal|preference|role_principle|low_value", "text": "<一句话>", "evidence": "<原文引用>", "suggest": "<建议写进哪个文件>", "project": "<项目级条目属于下面哪个项目就填它的 slug；否则空串>", "role": "<角色原则或跨项目角色决策属于下面哪个角色就填它的 id；否则空串>", "confidence": "high|medium|low", "uncertain": false, "major": false, "progress_update": false}]}`,
     ...(ownedRoles.length ? ["", "=== 有负责角色的项目（slug：角色）===", ...ownedRoles.map((r) => `- ${r.primaryProject}：${r.name}`)] : []),
     ...(activeScopeRoles.length ? ["", "=== 在岗角色（id：名称 · 职责）===", ...activeScopeRoles.map((r) => `- ${r.id}：${r.name}${r.description ? ` · ${r.description.replace(/\s+/g, " ").slice(0, 60)}` : ""}`)] : []),
     "",
     "=== 当日记录 ===",
     material.slice(0, 30_000),
     "",
-    "=== 已有记忆（避免重复提取）===",
+    "=== 已有记忆（避免重复提取；若属已有事项的新进展请标 progress_update=true）===",
     readCap("commitments.md", 1500, scope),
     readCap("goals.md", 1000, scope),
+    readCap("people.md", 1000, scope),
+    readCap("facts.md", 1000, scope),
   ].join("\n"));
 
   const all = res?.candidates;
@@ -978,46 +999,216 @@ async function extractCandidatesCore(
   }
 
   const records = opts.ownRecords ?? parseOwnWorkString(ownWork);
-  const { toProject, toRole, rest } = routeCandidates(all.slice(0, 8), owned, roleIds);
+  const { toProject, toRole, rest } = routeCandidates(all.slice(0, 12), owned, roleIds);
   let routed = 0, recorded = 0, roleRouted = 0;
+  const triage = { archived: 0, committed: 0, merged: 0, discarded: 0, needsConfirm: 0 };
   const { createProjectCandidate, appendProjectDecision } = await import("./project-memory.ts");
+  const MT = await import("./memory-triage.ts");
+  const useAutoTriage = MT.autoTriageEnabled();
+
+  const parseHint = (c: any) => ({
+    confidence: c?.confidence === "low" || c?.confidence === "medium" || c?.confidence === "high" ? c.confidence : undefined,
+    uncertain: c?.uncertain === true,
+    major: c?.major === true,
+    lowValue: String(c?.type ?? "").trim().toLowerCase() === "low_value",
+    progressUpdate: c?.progress_update === true,
+  });
+
+  const bumpTriage = (action: import("./memory-triage.ts").TriageAction) => {
+    if (action === "auto_archived") triage.archived++;
+    else if (action === "auto_committed") triage.committed++;
+    else if (action === "auto_merged") triage.merged++;
+    else if (action === "auto_discarded") triage.discarded++;
+    else triage.needsConfirm++;
+  };
 
   for (const { slug, c } of toProject) {
+    const type = String(c?.type ?? "decision").trim().toLowerCase() || "decision";
     const text = stripReservedMarkers(String(c.text ?? "")).slice(0, 1000);
     const evidence = stripReservedMarkers(String(c.evidence ?? "")).slice(0, 2000);
-    // 稳定内容摘要 sourceId（禁止数组下标，P0-04）
     const sourceId = `daily:${today}:${contentHash([scope || "default", today, slug, normExactText(text)])}`;
-    // 严格单条 + 同项目 + 全段顺序证据 + 决策忠实核验通过才走自动记入
-    if (evidenceMatchesProjectOwnWork(evidence, text, slug, records, aliasesBySlug.get(slug.toLowerCase()))) {
-      const a = appendProjectDecision(slug, scope, { text, evidence, sourceDate: today, sourceId });
-      if (a.ok) {
-        if (a.appended) { recorded++; continue; }
-        if (a.duplicate) { log(`memory[${scope || "default"}]: ${slug} ${a.msg}`); continue; }
-        if (a.conflict) {
-          log(`memory[${scope || "default"}]: ${slug} ${a.msg}，退回候选`);
+    const ownerName = roleNameByProject.get(slug) || slug;
+
+    if (type === "decision") {
+      if (evidenceMatchesProjectOwnWork(evidence, text, slug, records, aliasesBySlug.get(slug.toLowerCase())) && !c?.uncertain && !c?.major) {
+        const a = appendProjectDecision(slug, scope, { text, evidence, sourceDate: today, sourceId });
+        if (a.ok) {
+          if (a.appended) {
+            recorded++;
+            bumpTriage("auto_archived");
+            MT.appendTriageLedger(scope, {
+              op: "record",
+              entry: {
+                id: a.id || `${today.replaceAll("-", "")}-${contentHash([slug, text], 6)}`,
+                scope,
+                date: today,
+                at: new Date().toISOString(),
+                source: "daily_extract",
+                action: "auto_archived",
+                reasonCode: "objective_fact",
+                reason: "本人开发记录实证决策，自动归档",
+                kind: "project",
+                entity: slug,
+                owner: ownerName,
+                type: "decision",
+                text,
+                evidence,
+                sourceDate: today,
+                sourceId,
+                targetKey: "decisions",
+                targetPath: `${scope ? `${scope}/` : ""}projects/${slug}/decisions.md`,
+                autoId: a.id,
+                restoreSnapshot: {
+                  kind: "project",
+                  scope,
+                  entity: slug,
+                  date: today,
+                  type: "decision",
+                  text,
+                  evidence,
+                  sourceChat: `digest:${today}`,
+                  sourceType: "daily_extract",
+                  sourceDate: today,
+                  sourceId,
+                },
+              },
+            }, today);
+            continue;
+          }
+          if (a.duplicate) {
+            bumpTriage("auto_merged");
+            MT.appendTriageLedger(scope, {
+              op: "record",
+              entry: {
+                id: `${today.replaceAll("-", "")}-${contentHash([slug, "dup", text], 6)}`,
+                scope,
+                date: today,
+                at: new Date().toISOString(),
+                source: "daily_extract",
+                action: "auto_merged",
+                reasonCode: "duplicate_recorded",
+                reason: "已有相同项目决策，自动合并去重",
+                kind: "project",
+                entity: slug,
+                owner: ownerName,
+                type: "decision",
+                text,
+                evidence,
+                sourceDate: today,
+                sourceId,
+                targetKey: "decisions",
+                targetPath: `${scope ? `${scope}/` : ""}projects/${slug}/decisions.md`,
+                mergedInto: a.duplicate,
+                mergeMode: "dedup",
+              },
+            }, today);
+            log(`memory[${scope || "default"}]: ${slug} ${a.msg}`);
+            continue;
+          }
+          if (a.conflict) {
+            log(`memory[${scope || "default"}]: ${slug} ${a.msg}，退回候选`);
+          }
+        } else {
+          log(`memory[${scope || "default"}]: 决策自动记入 ${slug} 没成功，退回候选：${(a as { msg: string }).msg}`);
+        }
+      }
+      const r = createProjectCandidate(slug, scope, {
+        text, evidence, sourceChatId: `digest:${today}`,
+        kind: "decision", sourceType: "daily_extract", sourceDate: today, sourceId,
+      });
+      if (r.ok) {
+        if (!r.deduplicated) {
+          routed++;
+          bumpTriage("needs_confirm");
+          MT.appendTriageLedger(scope, {
+            op: "record",
+            entry: {
+              id: `${today.replaceAll("-", "")}-${contentHash([slug, "nc", text], 6)}`,
+              scope,
+              date: today,
+              at: new Date().toISOString(),
+              source: "daily_extract",
+              action: "needs_confirm",
+              reasonCode: c?.major ? "major_decision" : "uncertain_or_ambiguous",
+              reason: c?.major ? "重大项目决策，留待人工确认" : "非本人第一人称实证或存在冲突，留待人工确认",
+              kind: "project",
+              entity: slug,
+              owner: ownerName,
+              type: "decision",
+              text,
+              evidence,
+              sourceDate: today,
+              sourceId,
+              targetKey: "decisions",
+              targetPath: `${scope ? `${scope}/` : ""}projects/${slug}/decisions.md`,
+            },
+          }, today);
         }
       } else {
-        log(`memory[${scope || "default"}]: 决策自动记入 ${slug} 没成功，退回候选：${(a as { msg: string }).msg}`);
+        log(`memory[${scope || "default"}]: 决策候选分给 ${slug} 没成功，留在当日候选里：${(r as { msg: string }).msg}`);
+        rest.push(c);
+      }
+      continue;
+    }
+
+    if (useAutoTriage) {
+      const tr = MT.executeTriageForItem({
+        scope,
+        kind: "project",
+        entity: slug,
+        owner: ownerName,
+        type,
+        text,
+        evidence,
+        sourceDate: today,
+        sourceChat: `digest:${today}`,
+        sourceType: "daily_extract",
+        sourceId,
+        hint: parseHint(c),
+      }, { source: "daily_extract", date: today, createCandidateOnConfirm: true });
+      if (tr.ok) {
+        bumpTriage(tr.entry.action);
+        if (tr.entry.action === "auto_archived") recorded++;
+        else if (tr.entry.action === "needs_confirm" && tr.candidateCreated) routed++;
+        continue;
       }
     }
     const r = createProjectCandidate(slug, scope, {
       text, evidence, sourceChatId: `digest:${today}`,
-      kind: "decision", sourceType: "daily_extract", sourceDate: today, sourceId,
+      kind: type, sourceType: "daily_extract", sourceDate: today, sourceId,
     });
-    if (r.ok) { if (!r.deduplicated) routed++; }
-    else { log(`memory[${scope || "default"}]: 决策候选分给 ${slug} 没成功，留在当日候选里：${(r as { msg: string }).msg}`); rest.push(c); }
+    if (r.ok) { if (!r.deduplicated) { routed++; bumpTriage("needs_confirm"); } }
+    else { rest.push(c); }
   }
 
   for (const { roleId, c } of toRole) {
-    // 角色原则/决策严格走候选人工审批门（红线 4），稳定内容哈希 ID 保证崩溃重试幂等（P1-05）
     const text = stripReservedMarkers(String(c.text ?? "")).slice(0, 1000);
     const evidence = stripReservedMarkers(String(c.evidence ?? "")).slice(0, 2000);
     const dayCompact = today.replaceAll("-", "");
     const stableCid = `${dayCompact}-d${contentHash([scope || "default", today, roleId, normExactText(text)], 8)}`;
+    if (useAutoTriage) {
+      const tr = MT.executeTriageForItem({
+        scope,
+        kind: "role",
+        entity: roleId,
+        owner: roleNameById.get(roleId) || roleId,
+        type: String(c?.type ?? "role_principle"),
+        text,
+        evidence,
+        sourceDate: today,
+        sourceChat: `digest:${today}`,
+        hint: parseHint(c),
+      }, { source: "daily_extract", date: today, createCandidateOnConfirm: true });
+      if (tr.ok) {
+        bumpTriage(tr.entry.action);
+        if (tr.entry.action === "needs_confirm" && tr.candidateCreated) roleRouted++;
+        continue;
+      }
+    }
     const r = createRoleCandidate(roleId, {
       text, evidence, sourceChatId: `digest:${today}`,
     }, { candidateId: stableCid, expectedScope: scope });
-    if (r.ok) roleRouted++;
+    if (r.ok) { roleRouted++; bumpTriage("needs_confirm"); }
     else if ((r as { code?: string; msg?: string }).code === "conflict" && String((r as { msg?: string }).msg || "").includes("已发行")) {
       log(`memory[${scope || "default"}]: 角色候选 ${roleId}/${stableCid} 已存在，幂等跳过`);
     } else {
@@ -1026,41 +1217,69 @@ async function extractCandidatesCore(
     }
   }
 
-  if (recorded) log(`memory[${scope || "default"}]: ${recorded} 条自己开发记录里的决策自动记入了项目 decisions.md（角色页可撤销）`);
-  if (routed) log(`memory[${scope || "default"}]: ${routed} 条决策候选分进了项目候选（角色页审）`);
-  if (roleRouted) log(`memory[${scope || "default"}]: ${roleRouted} 条角色原则/决策候选分进了角色候选（角色页审）`);
-
   let file: string | null = null;
   let hadWriteFailure = false;
   if (rest.length) {
-    const items: GlobalCandidateItem[] = rest.slice(0, 8).map((c: any) => {
-      const type = String(c?.type ?? "note");
-      const text = stripReservedMarkers(String(c?.text ?? "")).replace(/\s+/g, " ").trim().slice(0, MAX_GLOBAL_CAND_TEXT_CHARS);
-      return {
-        type,
-        text,
-        evidence: String(c?.evidence ?? ""),
-        suggest: String(c?.suggest ?? "?"),
-        sourceId: `daily:${today}:g-${contentHash([scope || "default", today, type.toLowerCase(), normExactText(text)])}`,
-      };
-    });
-    const appended = appendGlobalMemoryCandidates(scope, today, items);
-    if (appended.ok) {
-      if (appended.added > 0) file = appended.file;
+    if (useAutoTriage) {
+      for (const c of rest.slice(0, 10)) {
+        const type = String(c?.type ?? "note").trim().toLowerCase() || "note";
+        const text = stripReservedMarkers(String(c?.text ?? "")).replace(/\s+/g, " ").trim().slice(0, MAX_GLOBAL_CAND_TEXT_CHARS);
+        if (!text) continue;
+        const sourceId = `daily:${today}:g-${contentHash([scope || "default", today, type, normExactText(text)])}`;
+        const tr = MT.executeTriageForItem({
+          scope,
+          kind: "global",
+          owner: scope === "private" ? "个人" : "工作",
+          type,
+          text,
+          evidence: String(c?.evidence ?? ""),
+          suggest: String(c?.suggest ?? "?"),
+          sourceDate: today,
+          sourceChat: `digest:${today}`,
+          sourceId,
+          hint: parseHint(c),
+        }, { source: "daily_extract", date: today, createCandidateOnConfirm: true });
+        if (!tr.ok) {
+          hadWriteFailure = true;
+          log(`memory[${scope || "default"}]: 全局条目分级落盘失败：${(tr as { msg: string }).msg}`);
+          continue;
+        }
+        bumpTriage(tr.entry.action);
+        if (tr.entry.action === "auto_archived" || tr.entry.action === "auto_committed") recorded++;
+        if (tr.candidateFile && !file) file = tr.candidateFile;
+      }
     } else {
-      hadWriteFailure = true;
-      log(`memory[${scope || "default"}]: 全局候选落盘失败，保留重试状态：${(appended as { msg?: string }).msg || "unknown"}`);
+      const items: GlobalCandidateItem[] = rest.slice(0, 8).map((c: any) => {
+        const type = String(c?.type ?? "note");
+        const text = stripReservedMarkers(String(c?.text ?? "")).replace(/\s+/g, " ").trim().slice(0, MAX_GLOBAL_CAND_TEXT_CHARS);
+        return {
+          type,
+          text,
+          evidence: String(c?.evidence ?? ""),
+          suggest: String(c?.suggest ?? "?"),
+          sourceId: `daily:${today}:g-${contentHash([scope || "default", today, type.toLowerCase(), normExactText(text)])}`,
+        };
+      });
+      const appended = appendGlobalMemoryCandidates(scope, today, items);
+      if (appended.ok) {
+        if (appended.added > 0) { file = appended.file; triage.needsConfirm += appended.added; }
+      } else {
+        hadWriteFailure = true;
+        log(`memory[${scope || "default"}]: 全局候选落盘失败，保留重试状态：${(appended as { msg?: string }).msg || "unknown"}`);
+      }
     }
   }
 
-  // P1-E：有任何落盘失败时绝不推进 candidatesDay（确保后续自动重试而不是静默丢候选）
+  if (recorded) log(`memory[${scope || "default"}]: 自动归档/入承诺 ${recorded} 条（可撤销）`);
+  if (routed) log(`memory[${scope || "default"}]: ${routed} 条项目候选留待确认`);
+  if (roleRouted) log(`memory[${scope || "default"}]: ${roleRouted} 条角色原则候选留待确认`);
+
   if (hadWriteFailure) {
-    return { status: "write_failed", file, routed, recorded, roleRouted };
+    return { status: "write_failed", file, routed, recorded, roleRouted, triage };
   }
 
-  // 所有落盘完成后再落状态标记（崩溃安全）
   setScopeExtractState(scope, (e) => { e.candidatesDay = today; });
-  return { status: "extracted", file, routed, recorded, roleRouted };
+  return { status: "extracted", file, routed, recorded, roleRouted, triage };
 }
 
 /** 保持兼容返回形状 { file, routed, recorded, roleRouted } 的公开提取入口 */
@@ -1082,6 +1301,7 @@ export interface DailyMemoryExtractScopeResult {
   routed: number;
   recorded: number;
   roleRouted: number;
+  triage?: { archived: number; committed: number; merged: number; discarded: number; needsConfirm: number };
 }
 export interface DailyMemoryExtractResult {
   status: "extracted" | "no_evidence" | "already_ran" | "retry_later" | "busy";
@@ -1090,6 +1310,7 @@ export interface DailyMemoryExtractResult {
   routed: number;
   recorded: number;
   roleRouted: number;
+  triage?: { archived: number; committed: number; merged: number; discarded: number; needsConfirm: number };
   byScope?: Record<string, DailyMemoryExtractScopeResult>;
 }
 
@@ -1215,7 +1436,15 @@ async function runDailyExtractForScope(
 
   if (!force) markDone();
   return {
-    res: { scope, status: extracted.status === "already_ran" ? "already_ran" : "extracted", file: extracted.file, routed: extracted.routed, recorded: extracted.recorded, roleRouted: extracted.roleRouted },
+    res: {
+      scope,
+      status: extracted.status === "already_ran" ? "already_ran" : "extracted",
+      file: extracted.file,
+      routed: extracted.routed,
+      recorded: extracted.recorded,
+      roleRouted: extracted.roleRouted,
+      ...(extracted.triage ? { triage: extracted.triage } : {}),
+    },
     touchedSlugs,
   };
 }
@@ -1243,6 +1472,7 @@ export async function runDailyMemoryExtract(opts: { date?: string; now?: Date; f
     const byScope: Record<string, DailyMemoryExtractScopeResult> = {};
     let file: string | null = null;
     let routed = 0, recorded = 0, roleRouted = 0;
+    const aggTriage = { archived: 0, committed: 0, merged: 0, discarded: 0, needsConfirm: 0 };
     const touchedByScope: Array<{ scope: Scope; slug: string }> = [];
 
     for (const scope of scopes) {
@@ -1253,6 +1483,13 @@ export async function runDailyMemoryExtract(opts: { date?: string; now?: Date; f
         routed += res.routed;
         recorded += res.recorded;
         roleRouted += res.roleRouted;
+        if (res.triage) {
+          aggTriage.archived += res.triage.archived;
+          aggTriage.committed += res.triage.committed;
+          aggTriage.merged += res.triage.merged;
+          aggTriage.discarded += res.triage.discarded;
+          aggTriage.needsConfirm += res.triage.needsConfirm;
+        }
         if (res.status === "extracted") {
           for (const slug of touchedSlugs) touchedByScope.push({ scope, slug });
         }
@@ -1297,24 +1534,21 @@ export async function runDailyMemoryExtract(opts: { date?: string; now?: Date; f
     else aggStatus = "no_evidence";
 
     if (aggStatus === "extracted") {
-      const where = [
-        file ? "笔记 tab → memory/_candidates" : "",
-        routed ? `角色页（${routed} 条决策待确认）` : "",
-        roleRouted ? `角色页（${roleRouted} 条角色候选待确认）` : "",
-      ].filter(Boolean).join("；");
-      if (where) {
+      const autoTotal = aggTriage.archived + aggTriage.committed + aggTriage.merged + aggTriage.discarded;
+      const pendingTotal = aggTriage.needsConfirm || (routed + roleRouted + (file ? 1 : 0));
+      if (autoTotal > 0 || pendingTotal > 0) {
+        const { formatTriageBriefingLine } = await import("./memory-triage.ts");
         const { notify } = await import("./notify.ts");
-        await notify(`🧠 今日记忆候选已生成，去确认：${where}${recorded ? `（另有 ${recorded} 条自己的决策已自动记入）` : ""}`, {
+        const summaryText = formatTriageBriefingLine({ total: autoTotal, ...aggTriage, undone: 0 }, pendingTotal);
+        await notify(`🧠 记忆处理简报（${targetDate}）：${summaryText}（可在「今日」查看处理记录或撤销）`, {
           source: "heartbeat",
           level: "fyi",
           key: "memory-candidates",
         });
-      } else if (recorded) {
-        log(`memory: ${recorded} 条自己的决策已自动记入项目记忆`);
       }
     }
 
-    return { status: aggStatus, date: targetDate, file, routed, recorded, roleRouted, byScope };
+    return { status: aggStatus, date: targetDate, file, routed, recorded, roleRouted, triage: aggTriage, byScope };
   } finally {
     dailyExtractInFlight = false;
   }

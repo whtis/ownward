@@ -66,6 +66,10 @@ import ai.ownward.app.data.StewardInfo
 import ai.ownward.app.data.Meeting
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.WorkSnapshotOrder
+import ai.ownward.app.data.WorkItemsPayload
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.Tab
+import androidx.compose.material3.PrimaryTabRow
 import ai.ownward.app.data.ReportDraftDetail
 import ai.ownward.app.data.ReportDraftSummary
 import ai.ownward.app.data.ShiftJobItem
@@ -92,7 +96,9 @@ private class TodayState {
     var loadedOnce by mutableStateOf(false)
     var draftLoadFailed by mutableStateOf(false)
     var draftsLoaded by mutableStateOf(false)
-    var workItems by mutableStateOf<List<ai.ownward.app.data.WorkItem>>(emptyList())
+    var snapshot by mutableStateOf<WorkItemsPayload?>(null)
+    var boardFailed by mutableStateOf(false)
+    val workItems get() = snapshot?.items.orEmpty()
     var shifts by mutableStateOf<List<ShiftJobItem>>(emptyList())
     var reportDrafts by mutableStateOf<List<ReportDraftSummary>>(emptyList())
     var busyShiftIds by mutableStateOf(setOf<String>())
@@ -118,11 +124,13 @@ fun TodayScreen(
     client: OwnwardClient,
     onOpenTask: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    approvalCenter: ApprovalCenter,
     initialDraftKey: String? = null,
     onDraftConsumed: () -> Unit = {},
     bridgedActionIds: Set<String> = emptySet(),
 ) {
     val st = remember(client) { TodayState() }
+    var showBoard by rememberSaveable { mutableStateOf(false) }
     val workOrder = remember(client) { WorkSnapshotOrder(polling = true) }
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
@@ -150,6 +158,7 @@ fun TodayScreen(
 
     LaunchedEffect(initialDraftKey) {
         val key = initialDraftKey?.trim() ?: return@LaunchedEffect
+        showBoard = false
         val idx = key.lastIndexOf(':')
         if (idx > 0) {
             openDraft(key.substring(0, idx), key.substring(idx + 1))
@@ -157,21 +166,37 @@ fun TodayScreen(
         onDraftConsumed()
     }
 
+    suspend fun refreshBoard() {
+        val request = workOrder.beginRequest()
+        val data = runCatching { client.workItems() }.onFailure {
+            if (it is kotlinx.coroutines.CancellationException) throw it
+        }.getOrNull()
+        if (data == null) {
+            if (workOrder.isCurrent(request)) st.boardFailed = true
+            return
+        }
+        when (workOrder.receive(data, request)) {
+            WorkSnapshotOrder.Result.APPLY -> { st.snapshot = data; st.boardFailed = false }
+            WorkSnapshotOrder.Result.UNCHANGED -> st.boardFailed = false
+            else -> Unit
+        }
+    }
+    if (showBoard) Poller(key = "today-board") {
+        refreshBoard()
+        5_000L
+    }
+
     // 锦上添花的两块：取不到就安静地不显示（同 web today/store）
     suspend fun refreshSide() = coroutineScope {
         val g = async { runCatching { client.goals() }.getOrNull() }
         val s = async { runCatching { client.stewards().stewards }.getOrNull() }
         val tz = async { runCatching { client.state().timezone }.getOrNull() }
-        val request = workOrder.beginRequest()
-        val wi = async { runCatching { client.workItems() }.getOrNull() }
+        if (!showBoard) launch { refreshBoard() }
         val sh = async { runCatching { client.shifts() }.getOrNull() }
         val dr = async { runCatching { client.reportDrafts() }.getOrNull() }
         st.goals = g.await()?.takeIf { it.goals.isNotEmpty() }
         st.stewards = s.await().orEmpty()
         tz.await()?.let { st.timezone = it }
-        wi.await()?.let {
-            if (workOrder.receive(it, request) == WorkSnapshotOrder.Result.APPLY) st.workItems = it.items
-        }
         sh.await()?.takeIf { it.ok }?.let { st.shifts = it.shifts }
         val drafts = dr.await()?.takeIf { it.ok }
         if (drafts != null) st.reportDrafts = drafts.drafts
@@ -230,16 +255,22 @@ fun TodayScreen(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.statusBars,
         topBar = {
-            TopAppBar(
-                title = { Text(tr("今日", "Today"), fontWeight = FontWeight.Bold) },
-                modifier = Modifier.glassBar(),
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                actions = {
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Filled.Settings, tr("设置", "Settings"))
-                    }
-                },
-            )
+            Column {
+                TopAppBar(
+                    title = { Text(tr("今日", "Today"), fontWeight = FontWeight.Bold) },
+                    modifier = Modifier.glassBar(),
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+                    actions = {
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Filled.Settings, tr("设置", "Settings"))
+                        }
+                    },
+                )
+                PrimaryTabRow(selectedTabIndex = if (showBoard) 1 else 0) {
+                    Tab(selected = !showBoard, onClick = { showBoard = false }, text = { Text(tr("总览", "Overview")) })
+                    Tab(selected = showBoard, onClick = { showBoard = true }, text = { Text(tr("会话看板", "Chat board")) })
+                }
+            }
         },
     ) { padding ->
         androidx.compose.material3.pulltorefresh.PullToRefreshBox(
@@ -247,11 +278,18 @@ fun TodayScreen(
             onRefresh = {
                 scope.launch {
                     st.refreshing = true
-                    try { refresh(); refreshSide() } finally { st.refreshing = false }
+                    try {
+                        if (showBoard) { refreshBoard(); approvalCenter.tick() }
+                        else { refresh(); refreshSide() }
+                    } finally { st.refreshing = false }
                 }
             },
             modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
         ) {
+        if (showBoard) {
+            SessionBoard(st.snapshot, st.boardFailed, st.timezone, approvalCenter, onOpenTask, ::refreshBoard)
+            return@PullToRefreshBox
+        }
         LazyColumn(
             Modifier.fillMaxSize().hazeContent(),
             contentPadding = PaddingValues(

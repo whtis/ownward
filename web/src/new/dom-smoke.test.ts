@@ -162,7 +162,7 @@ test("派发表单：默认值来自 dispatchDefaults；点名角色带出它的
   expect(calls.some((c) => c.url === "/api/roles/resolve" && c.body.dir === "/ws/erp" && c.body.extraDirs[0] === "/ws/web")).toBe(true);
   calls.length = 0;
   await act(async () => { (root.querySelector(".nx-f-acts .nx-btn.primary") as HTMLElement).click(); await sleep(40); });
-  expect(calls.find((c) => c.url === "/api/work")?.body).toEqual({ dir: "/ws/erp", task: "把导出按钮挪到右上角", bg: true, provider: "claude", worktree: true, permission: "safe", extraDirs: ["/ws/web"], role: "arch" });
+  expect(calls.find((c) => c.url === "/api/work")?.body).toEqual({ dir: "/ws/erp", task: "把导出按钮挪到右上角", bg: true, provider: "claude", model: "opus", worktree: true, permission: "safe", extraDirs: ["/ws/web"], role: "arch" });
   expect(location.search).toBe("?tab=work&item=20261104-wkok");
   render(null, root);
 });
@@ -181,7 +181,9 @@ test("派发草稿单独选模型，派出后回到侧栏的活跃模型", async
   expect([provider.value, model.value, effort.value]).toEqual(["claude", "opus", "high"]);
 
   await act(() => setVal(provider, "codex"));
-  // 切到 codex 自动落到目录声明的真实档位 low，且不含笼统「默认」项
+  // 切到 codex 自动落到目录声明的真实默认模型与档位，模型与深度均不含笼统「默认」项
+  expect(model.value).toBe("gpt-5.6-sol");
+  expect([...model.options].map((o) => o.value)).toEqual(["gpt-5.6-sol"]);
   expect(effort.value).toBe("low");
   expect([...effort.options].map((o) => [o.value, o.textContent])).toEqual([
     ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"], ["ultra", "ultra"],

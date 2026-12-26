@@ -294,7 +294,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey, deskto
     ? <div class="nx-rw-notice" role="alert">{t("会话列表没拉到：{0}", entryStatus.error)} <button type="button" class="nx-link" onClick={() => void chooseRole(entryStatus.key)}>{t("重试")}</button></div>
     : <div class="nx-rw-loading" role="status">{t("正在载入…")}</div>);
   const isRolesManage = r.item === "roles" || r.item === "role:+new" || r.item === "role:new";
-  const toolbarMinimal = r.item === "assistant" || isRolesManage;
+  const toolbarMinimal = r.item === "assistant" || r.item === "new:assistant" || !!r.item?.startsWith("new:consult:") || isRolesManage;
   const toolbarLabel = observing ? t("旁观") : r.item === "roles" ? t("角色") : isRolesManage ? t("新建角色") : selected.name;
   const unifiedSessionHeader = !!item && !!r.item && !paneKind(r.item) && composeTarget(item).kind === "session";
   const sidebarButton = !v4Desktop ? (
@@ -352,11 +352,11 @@ export function Workspace({ item, children, width, onResize, onResizeKey, deskto
           <div class="nx-rw-toolbar" data-minimal={toolbarMinimal ? "true" : undefined}>
             {sidebarButton}
             {r.item?.startsWith("as:")
-              ? <span><button type="button" class="nx-link nx-rw-crumb-home" data-act="crumb-assistant" onClick={() => navigate({ item: "assistant", turn: null, drawer: null })}>{selected.name}</button>{item ? ` › ${headlineOf(item)}` : ""}</span>
+              ? <span>{selected.name}{item ? ` › ${headlineOf(item)}` : ""}</span>
               : <span>{roleCrumb && !isRolesManage && !observing && !r.item?.startsWith("role-chat:")
                 ? <button type="button" class="nx-link nx-rw-crumb-home" data-act="crumb-role" onClick={roleCrumb.onOpen}>{roleCrumb.label}</button>
                 : toolbarLabel}{!isRolesManage && item && owner === selectedRole && item.id !== mainTaskId && item.kind === "task" ? ` › ${headlineOf(item)}` : ""}{!observing && !isRolesManage && (selected.role?.status === "archived" || selected.historical) ? ` · ${t("历史角色")}` : ""}</span>}
-            {r.item?.startsWith("as:") && <button type="button" class="nx-btn sm ghost" data-act="back-all-cards" onClick={() => navigate({ item: "assistant", turn: null, drawer: null })}>{t("全部卡片")}</button>}
+            {r.item?.startsWith("as:") && <button type="button" class="nx-btn sm ghost" data-act="new-conversation" onClick={() => navigate({ item: "assistant", turn: null, drawer: null })}>{t("新建会话")}</button>}
             {mattersControl}
           </div>
         )}

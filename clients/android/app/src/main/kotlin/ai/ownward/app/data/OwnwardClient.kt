@@ -228,6 +228,7 @@ class OwnwardClient(
 
     /** 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null） */
     suspend fun usage(): ProvidersUsage = get("/api/usage")
+    suspend fun agyUsage(): ProvidersUsage = get("/api/usage?provider=agy")
 
     /** tail = 只要最后几条（服务端回 omitted = 前面省掉的条数）；0 = 只要元数据（审批卡之类）；null = 全量 */
     suspend fun devMessages(id: String, tail: Int? = null): AgentState =
@@ -402,8 +403,8 @@ class OwnwardClient(
 
     /** ask_user 卡上「提交」：text 是「我的选择：…」（服务端按 picks 重新生成正文），answers 带卡 id 与每题选了什么；
      *  同一张卡没回包重点复用同一个 clientMutationId。卡已经答过了服务端回 ok + msg「这张卡已经答过了」，也算成功 */
-    suspend fun assistantAnswer(text: String, askId: String, picks: List<AskUserPick>, clientMutationId: String): AssistantResult =
-        post("/api/assistant/send", ai.ownward.app.ui.assistantAnswerBody(text, clientMutationId, askId, picks))
+    suspend fun assistantAnswer(text: String, askId: String, picks: List<AskUserPick>, clientMutationId: String, threadId: String? = null): AssistantResult =
+        post("/api/assistant/send", ai.ownward.app.ui.assistantAnswerBody(text, clientMutationId, askId, picks, threadId))
 
     /** 失败 409 带 msg（角色不可用 / 没派出去）：照常抛 ApiException，msg 可直接展示 */
     suspend fun assistantDispatchRole(

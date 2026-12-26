@@ -3,6 +3,7 @@
 // - 所有高风险交付动作（开 PR / 推送 / 预发布 / 预发布上线）严格受 HUMAN_VIA（web / lark / mobile）人机门保护，
 //   api / vertical 来源一律 403（AGENTS.md 红线 4）；
 // - 卡片通过 actions.ts openAction(kind: "decide", options, ref: { task_id }) 落盘，由 kernel/approval/signoff.ts 自动桥接进请求坞。
+import { comparisonBlock } from "./today/comparison-store.ts";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { listActions, openAction, resolveActionExact, type Action } from "./actions.ts";
@@ -945,10 +946,13 @@ export async function openDeliveryCard(
 } | { ok: false; msg: string }> {
   const t = deliveryDeps.task(taskId);
   if (!t) return { ok: false, msg: `找不到任务 ${taskId}` };
+  const blocked = comparisonBlock(t, deliveryDeps.dataRoot);
+  if (blocked) return { ok: false, msg: blocked };
   const cap = deliveryDeps.capability(t.projectDir);
   if (!cap.isGit) return { ok: false, msg: "当前任务不是 Git 仓库，无需代码交付放行卡" };
   let rs: RepoStatus | null = null;
   try { rs = await deliveryDeps.repoStatus(taskId); } catch { /* 容错 */ }
+  if (t.comparisonId && rs?.branch !== t.branch) return { ok: false, msg: "双方案分支已变化，请先核对" };
   const branch = rs?.branch && rs.branch !== "(detached)" ? rs.branch : (t.branch || "");
   if (!branch) return { ok: false, msg: "当前工作区没有可发布的分支" };
 
@@ -1149,6 +1153,8 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
   }
   const t = deliveryDeps.task(input.taskId);
   if (!t) return { ok: false, msg: `任务 ${input.taskId} 不存在`, status: 404 };
+  const blocked = comparisonBlock(t, deliveryDeps.dataRoot);
+  if (blocked) return { ok: false, msg: blocked, status: 409 };
   const cap = deliveryDeps.capability(t.projectDir);
   if (!cap.isGit) return { ok: false, msg: "当前任务目录不是 Git 仓库", status: 400 };
 
@@ -1156,6 +1162,7 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
   try { rs = await deliveryDeps.repoStatus(input.taskId); }
   catch (e) { return { ok: false, msg: `读取仓库状态失败：${e instanceof Error ? e.message : e}`, status: 400 }; }
   if (!rs.gitOk) return { ok: false, msg: "当前工作区 Git 状态不可读", status: 400 };
+  if (t.comparisonId && rs?.branch !== t.branch) return { ok: false, msg: "双方案分支已变化，请先核对", status: 409 };
   const branch = rs.branch && rs.branch !== "(detached)" ? rs.branch : (t.branch || "");
   if (!branch || branch === "main" || branch === "master") {
     return { ok: false, msg: `拒绝直接对受保护分支 ${branch || "(detached)"} 执行交付动作`, status: 409 };

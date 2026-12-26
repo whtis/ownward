@@ -223,6 +223,7 @@ fun assistantSendBody(
         if (!clientMutationId.isNullOrEmpty()) put("clientMutationId", JsonPrimitive(clientMutationId))
         if (!resendOf.isNullOrEmpty()) put("resendOf", JsonPrimitive(resendOf))
         if (!threadId.isNullOrEmpty()) put("threadId", JsonPrimitive(threadId))
+        else if (resendOf.isNullOrEmpty()) put("newThread", JsonPrimitive(true))
         if (engine != null) put("engine", buildJsonObject {
             put("provider", JsonPrimitive(engine.provider))
             put("model", JsonPrimitive(engine.model))
@@ -458,6 +459,7 @@ fun threadTaskIds(g: AsThread): List<String> {
     for (m in g.items) {
         m.dispatch?.taskId?.takeIf { it.isNotEmpty() }?.let { seen += it }
         m.report?.taskId?.takeIf { it.isNotEmpty() }?.let { seen += it }
+        m.roleProposal?.taskId?.takeIf { it.isNotBlank() }?.let { seen += it }
     }
     return seen.toList()
 }
@@ -825,4 +827,18 @@ fun activeTurnCompactSummary(active: AssistantActiveTurn, nowMs: Long = System.c
     val meta = activeTurnMeta(active, nowMs)
     val main = if (!head.detail.isNullOrEmpty()) "${head.title} · ${head.detail}" else head.title
     return listOf(main, meta.steps, meta.elapsed, meta.heartbeat).filter { it.isNotEmpty() }.joinToString(" · ")
+}
+
+/** 仅本页发起的最后一轮可跳转，唯一目标在整个话题内判断，避免第二份派发尚未落盘就抢先跳走。 */
+internal fun singleHandoffTarget(thread: AsThread, state: AssistantState, action: String?): String? {
+    if (action.isNullOrBlank() || state.breaker != null || isThreadArchived(thread, state)) return null
+    val turn = thread.turns.lastOrNull() ?: return null
+    if (turn.items.none {
+            (it.dispatch != null && (turn.user?.id == action || it.resolves == action)) ||
+                (it.roleProposal?.id == action && it.roleProposal.status == "dispatched" && !it.roleProposal.taskId.isNullOrBlank())
+        }) return null
+    if (turn.items.any { it.error } || thread.items.any { it.roleProposal?.status == "preparing" }) return null
+    if (chatControls(state, thread).isNotEmpty() || thread.turns.any { it.key in state.busy }) return null
+    if (asThreadState(thread, state).key !in setOf("run", "done")) return null
+    return threadTaskIds(thread).singleOrNull()
 }

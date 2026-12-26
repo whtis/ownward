@@ -10,6 +10,7 @@ export type PaneId =
   | "roles"
   | "notes"
   | "shares"
+  | "files"
   | "pluginsNav"
   | "pluginInspector"
   | "sources"
@@ -49,8 +50,9 @@ export const PANE_SPECS: Record<PaneId, PaneSpec> = {
   sidePane: spec("side-pane-w", 480, 340, 880, 0.58, CHAT_MIN_W),
   roomBoard: spec("room-board-w", 360, 300, 640, 0.5, 420),
   roles: spec("roles-w", 284, 220, 460, 0.45, 420),
-  notes: spec("notes-w", 280, 220, 460, 0.45, 420),
-  shares: spec("shares-w", 308, 240, 480, 0.45, 420),
+  notes: spec("notes-w", 280, 220, 460, 0.45, 420, 148),
+  shares: spec("shares-w", 308, 240, 480, 0.45, 420, 148),
+  files: spec("files-w", 308, 240, 480, 0.45, 420, 148),
   pluginsNav: spec("plugins-nav-w", 220, 180, 340, 0.36, CHAT_MIN_W, 116),
   pluginInspector: spec("plugin-insp-w", 420, 320, 680, 0.55, CHAT_MIN_W),
   sources: spec("sources-w", 300, 220, 460, 0.45, 380),
@@ -60,6 +62,7 @@ export const PANE_SPECS: Record<PaneId, PaneSpec> = {
 
 const RAIL_COLLAPSED_KEY = PREFIX + "rail-collapsed";
 const PLUGINS_NAV_COLLAPSED_KEY = PREFIX + "plugins-nav-collapsed";
+const LIBRARY_NAV_COLLAPSED_KEY = PREFIX + "library-nav-collapsed";
 
 export function paneBounds(id: PaneId, containerWidth?: number, overlay = false): { min: number; max: number } {
   const s = PANE_SPECS[id];
@@ -110,6 +113,7 @@ function readAllWidths(): Record<PaneId, number> {
 export const paneWidths = signal<Record<PaneId, number>>(readAllWidths());
 export const railCollapsed = signal<boolean>(readBool(RAIL_COLLAPSED_KEY));
 export const pluginsNavCollapsed = signal<boolean>(readBool(PLUGINS_NAV_COLLAPSED_KEY));
+export const libraryNavCollapsed = signal<boolean>(readBool(LIBRARY_NAV_COLLAPSED_KEY));
 
 export function paneWidth(id: PaneId): number {
   return paneWidths.value[id];
@@ -150,10 +154,16 @@ export function togglePluginsNavCollapsed() {
   setPluginsNavCollapsed(!pluginsNavCollapsed.value);
 }
 
+export function setLibraryNavCollapsed(collapsed: boolean) {
+  libraryNavCollapsed.value = collapsed;
+  writeRaw(LIBRARY_NAV_COLLAPSED_KEY, String(collapsed));
+}
+
 export function syncPanePreferences() {
   paneWidths.value = readAllWidths();
   railCollapsed.value = readBool(RAIL_COLLAPSED_KEY);
   pluginsNavCollapsed.value = readBool(PLUGINS_NAV_COLLAPSED_KEY);
+  libraryNavCollapsed.value = readBool(LIBRARY_NAV_COLLAPSED_KEY);
 }
 
 /** 桌面外壳左侧实际占用的像素宽（含 .nx-shell 右边距 6px），用于实时判定右侧面板停靠还是浮层 */

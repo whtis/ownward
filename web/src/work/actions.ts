@@ -13,7 +13,7 @@ import type { ComposerImage } from "./images.ts";
 import type { EngineTuple } from "../EngineTuplePicker.tsx";
 import { assistantName } from "../state/assistant-name.ts";
 
-export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string };
+export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string; id?: string };
 
 /** 发到会话。忙时服务端入队（queued=true），不是失败。
  *  cmid：调用方（Composer）把它和那份原文绑在一起，失败后原样重发时复用——服务端按它去重，不会入队两条（规则 11 / 评审 M2） */
@@ -64,18 +64,18 @@ export async function reconfigure(id: string, patch: { model?: string; effort?: 
 }
 
 export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string, engine?: EngineTuple, uploadScope?: string): Promise<SendOutcome> {
-  const r = await postResult<{ msg?: string }>("/api/assistant/send", {
+  const r = await postResult<{ id?: string; msg?: string }>("/api/assistant/send", {
     text, clientMutationId: cmid,
-    ...(threadId ? { threadId } : {}),
+    ...(threadId ? { threadId } : { newThread: true }),
     ...(engine ? { engine } : {}),
     ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     ...(uploadScope ? { uploadScope } : {}),
   });
   if (!r.ok) { toast(t(r.msg || "没发出去"), "bad"); return { ok: false }; }
-  toast(threadId ? t("已接着发送给 {0}", assistantName()) : t("已交给 {0}，它会派给合适的角色", assistantName()));
+  toast(threadId ? t("已接着发送给 {0}", assistantName()) : t("已发给 {0}", assistantName()));
   if (threadId) clearManualUnreadGuard([`as:${threadId}`]);
   void refreshWork();
-  return { ok: true };
+  return { ok: true, id: r.id };
 }
 
 export async function interrupt(id: string) {

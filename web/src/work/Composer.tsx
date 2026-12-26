@@ -114,7 +114,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
   const uploading = up.uploading.value;
   const [choice, setChoice] = useState<{ key: string; engine: EngineTuple } | null>(null);
   const engine = choice?.key === draftKey ? choice.engine : undefined;
-  const histKey = target.kind === "session" ? `task:${target.sessionId}` : target.kind === "assistant" ? "assistant" : "";
+  const histKey = target.kind === "session" ? `task:${target.sessionId}` : target.kind === "assistant" ? draftKey : "";
   const sessionId = target.kind === "session" ? target.sessionId : "";
   const running = dev?.turn === "running";
   const canInput = target.kind === "assistant" || (target.kind === "session" && (dev?.control ?? "ownward") === "ownward");

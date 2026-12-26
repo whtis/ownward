@@ -441,6 +441,7 @@ func threadTaskIds(_ g: AssistantThread) -> [String] {
     for m in g.items {
         if let id = m.dispatch?.taskId, !id.isEmpty, seen.insert(id).inserted { out.append(id) }
         if let id = m.report?.taskId, !id.isEmpty, seen.insert(id).inserted { out.append(id) }
+        if let id = m.roleProposal?.taskId, !id.isEmpty, seen.insert(id).inserted { out.append(id) }
     }
     return out
 }
@@ -779,4 +780,35 @@ func activeTurnCompactSummary(_ active: AssistantActiveTurn, nowMs: Double = Dat
     let meta = activeTurnMeta(active, nowMs: nowMs)
     let main = head.detail.map { "\(head.title) · \($0)" } ?? head.title
     return [main, meta.steps, meta.elapsed, meta.heartbeat].filter { !$0.isEmpty }.joined(separator: " · ")
+}
+
+/// 仅在本次访问刚刚发出的一轮触发。目标唯一性必须覆盖整个话题，不能在第二次派发落盘前抢跑。
+func singleHandoffTarget(_ g: AssistantThread, _ st: AssistantState, action: String?) -> String? {
+    guard let action, !action.isEmpty, st.breaker == nil, !isThreadArchived(g, st),
+          let turn = g.turns.last, turn.items.contains(where: { m in
+              (m.dispatch != nil && (turn.user?.id == action || m.resolves == action)) ||
+              (m.roleProposal?.id == action && m.roleProposal?.status == "dispatched" && m.roleProposal?.taskId != nil)
+          }),
+          !turn.items.contains(where: { $0.error == true }),
+          !g.items.contains(where: { $0.roleProposal?.status == "preparing" }) else { return nil }
+    let ids = Set(g.turns.map(\.key))
+    let targets = threadTaskIds(g)
+    guard targets.count == 1, visibleTurnControls(st, turnIds: ids).isEmpty,
+          ids.isDisjoint(with: st.busy), [.run, .done].contains(asThreadState(g, st).key) else { return nil }
+    return targets[0]
+}
+
+/// 共享会话的审批只认服务端绑定的工作项；旧协议仅在助手当前活动轮次显式持有该会话时匹配。
+func assistantOwns(_ decision: Decision, thread: AssistantThread, state: AssistantState) -> Bool {
+    guard decision.state == "pending" else { return false }
+    switch decision.workItemId {
+    case .item(let id): return id == "as:" + thread.key
+    case .unmapped: return false
+    case .legacy:
+        let controls = visibleTurnControls(state, turnIds: Set(thread.turns.map(\.key)))
+        return controls.contains { control in
+            guard let id = control.active?.sessionId, !id.isEmpty else { return false }
+            return id == decision.taskId || id == decision.sessionId
+        }
+    }
 }

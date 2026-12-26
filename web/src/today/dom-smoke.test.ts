@@ -163,12 +163,17 @@ test("今日总览与工作/定时排期去重：主栏只画个人行动项，�
   expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("任务想执行高危操作");
   expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("草稿已备好");
   expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("确认本周目标");
-  // 顶部直达条提示工作待处理件数，点击跳工作页；不重复铺「角色今日安排」大列表和「项目」列表
+  // 顶部直达条提示工作待处理件数，点击进入会话看板；不重复铺「角色今日安排」大列表和「项目」列表
   const workPill = root.querySelector('.nx-td-pill[data-link="work"]') as HTMLElement | null;
   expect(workPill?.textContent).toContain("2 件需要你");
   expect(workPill?.textContent).toContain("1 件在跑");
   expect(root.querySelector(".nx-today-automations")).toBeNull();
   expect(root.querySelector("#nx-td-projects")).toBeNull();
+  await act(() => workPill!.click());
+  expect(root.querySelector("#nx-td-board")).not.toBeNull();
+  expect(location.search).toBe("?tab=today&todayView=board");
+  await act(() => root.querySelector<HTMLButtonElement>('[data-view="todos"]')!.click());
+  expect(location.search).toBe("?tab=today");
   render(null, root);
 
   // NeedsYou 完整汇总（供管家今日复用）：仍画 Decision + 事项 + 个人行动项，「允许一次」只打 POST /api/decisions/:id

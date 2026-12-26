@@ -45,7 +45,7 @@ export const roleId = (key: string) => key.startsWith("role:") ? key.slice(5) : 
 /** Ownership comes only from roleId. Role names and working directories are not identifiers. */
 export function ownerOf(itemId: string | null, item: WorkItem | null): string | null {
   if (!itemId) return null;
-  if (itemId === "assistant" || itemId === "assistant-today" || itemId === "new:assistant" || itemId.startsWith("as:")) return ASSISTANT;
+  if (itemId === "assistant" || itemId === "assistant-today" || itemId === "new:assistant" || itemId.startsWith("new:consult:") || itemId.startsWith("as:")) return ASSISTANT;
   if (itemId.startsWith("new:role:")) return roleKey(itemId.slice(9));
   if (itemId.startsWith("role-chat:")) return roleKey(itemId.slice("role-chat:".length));
   if (itemId.startsWith("role:") && itemId !== "role:new" && itemId !== "role:+new") return roleKey(itemId.slice(5));

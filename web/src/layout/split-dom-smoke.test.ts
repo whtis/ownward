@@ -105,3 +105,22 @@ test("SplitHandle supports pointer drag, dblclick reset, keyboard resize, and sn
   render(null, root);
   root.remove();
 });
+
+test("分享列表双击复位保留默认偏好，窄分栏仍为正文留宽", async () => {
+  const { SplitHandle } = await import("./SplitHandle.tsx");
+  const { paneWidth, resetPaneWidth } = await import("../state/panes.ts");
+  resetPaneWidth("shares");
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(() => render(h(SplitHandle, {
+    pane: "shares", side: "left", label: "调整分享列表宽度",
+    value: 240, cssVar: "--nx-shares-side-w", containerWidth: 480,
+  }), root));
+  await act(() => {
+    root.querySelector('[data-split-pane="shares"]')!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  });
+  expect(root.style.getPropertyValue("--nx-shares-side-w")).toBe("240px");
+  expect(paneWidth("shares")).toBe(308);
+  render(null, root);
+  root.remove();
+});

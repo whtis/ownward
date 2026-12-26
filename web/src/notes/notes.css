@@ -1,5 +1,5 @@
 /* 笔记 tab：与插件中心 / 角色管理统一视觉语言（web/DESIGN.md）。
- * 左栏 260–320px 目录（52px 对齐顶栏、32px 带搜索图标框、1.5px SVG 折叠/目录图标、整齐单/双行列表），
+ * 左栏目录（分类搜索、1.5px SVG 折叠/目录图标、整齐单/双行列表），
  * 右栏居中 820px 白底纸页容器（1px 发丝线无阴影），阅读/编辑无缝同框。颜色全部取 /style.css token。 */
 
 .nx-main.nx-notes {
@@ -20,8 +20,7 @@ html[data-wp] .nt-side {
 .nt-ic,
 .nt-chev,
 .nt-dir-ic,
-.nt-file-ic,
-.nt-search-ic {
+.nt-file-ic {
   flex: none;
   fill: none;
   stroke: currentColor;
@@ -55,8 +54,8 @@ details[open] > summary > .nt-chev {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 52px;
-  padding: 10px 10px 10px 16px;
+  min-height: 44px;
+  padding: 8px 10px 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .nt-side-head h1 {
@@ -81,62 +80,8 @@ details[open] > summary > .nt-chev {
   height: 28px;
 }
 
-.nt-search-box {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 32px;
-  margin: 10px 12px 8px;
-  padding: 0 9px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  color: var(--text-tertiary);
-  cursor: text;
-  transition: border-color 120ms ease;
-}
-.nt-search-box:hover {
-  border-color: var(--border-strong);
-}
-.nt-search-box:focus-within {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -1px;
-  border-color: transparent;
-}
-/* 双类名确保压过 work.css 的 .nx-search */
-.nt-side .nt-q {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  outline: none;
-  background: transparent;
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 12.5px;
-}
-.nt-side .nt-q::placeholder {
-  color: var(--text-tertiary);
-}
-.nt-search-clear {
-  flex: none;
-  width: 18px;
-  height: 18px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text-tertiary);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-grid;
-  place-items: center;
-}
-.nt-search-clear:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
+.nt-side > .lib-search-box {
+  margin: 10px 12px 0;
 }
 
 .nt-form {

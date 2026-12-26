@@ -10,7 +10,13 @@ export interface WorkNode { stage?: string; label: string; state: WorkNodeState;
 export type WorkAct = "open" | "prLink" | "assistant" | "choose" | "seen";
 /** 家族（同一项目、同一句原话、24h 内重复派发的 task 卡）：ids 按 lastAt 倒序，latest=true 只标代表条——列表只画代表条（×count），其余折在它下面 */
 export interface WorkFamily { key: string; count: number; ids: string[]; latest: boolean }
+export interface PrTracking {
+  repo: string; number: string;
+  state: "open" | "ci" | "review" | "changes" | "failed" | "passed" | "closed" | "merged" | "checking" | "untracked";
+  checkedAt?: number; staleAt?: number; check?: string; runId?: string;
+}
 export interface WorkItem {
+  prTracking?: PrTracking[];
   collaboration?: { rootTaskId: string; total: number; running: number; needsAttention: number; reported: number; ownColumn?: WorkColumn; ownFailed?: boolean; ownSeen?: boolean };
   id: string;
   kind: "task" | "thread" | "ask" | "pr";
@@ -101,7 +107,9 @@ export type DecisionPrecheckView =
 export type DecisionChoice = "allow" | "deny" | "answer";
 export interface DecisionPolicy { verdict: "allow" | "ask" | "deny"; why: string }
 export interface DecisionView {
-  id: string; taskId: string; sessionId: string; requestId: string; kind: DecisionKind;
+  /** 仅作导航和按事项归组。null 为来源不可证，不可按共享会话回退。旧服务不返回此字段。 */
+  workItemId?: string | null;
+  id: string; taskId: string; sessionId: string; requestId: string; runId?: string; kind: DecisionKind;
   subject: { toolName: string; command?: string; brief: string; question?: string; options?: { label: string; description?: string }[]; multiSelect?: boolean };
   policy: DecisionPolicy | null;
   state: "pending" | "decided" | "expired";
@@ -209,7 +217,12 @@ export interface RepoStatus {
   gitOk?: boolean; upstream?: boolean; pr?: { number: number; url?: string; state?: string; isDraft?: boolean } | null;
 }
 export interface UsageWindow { label: string; percent: number; resetsAt?: string }
-export interface UsageResponse { ok?: boolean; claude?: { windows: UsageWindow[]; plan?: string } | null; codex?: { windows: UsageWindow[]; plan?: string } | null }
+export interface UsageResponse {
+  agy?: { status: string; windows: (UsageWindow & { group: string })[]; fetchedAt?: string };
+  ok?: boolean;
+  claude?: { windows: UsageWindow[]; plan?: string } | null;
+  codex?: { windows: UsageWindow[]; plan?: string } | null;
+}
 
 /* ============ W2：发起这一侧（＋ 新建 / 派发 / 主助手 / 随便问 / 旁观）用到的形状 ============ */
 /** GET /api/roles 的一个角色（src/roles.ts Role 的子集） */
@@ -226,7 +239,7 @@ export interface RolePreview {
 }
 /** GET /api/assistant（src/assistant.ts threadState） */
 export interface AssistantMsg {
-  id: string; role: "user" | "assistant"; text: string; ts: string; replyTo?: string; threadId?: string; error?: boolean; reportFor?: string; resolves?: string;
+  id: string; role: "user" | "assistant"; text: string; ts: string; replyTo?: string; threadId?: string; isolated?: true; error?: boolean; reportFor?: string; resolves?: string;
   delivery?: "withdrawn" | "breaker-rejected" | "engine-rejected";
   resendOf?: string;
   /** 「新对话」分隔线（POST /api/assistant/new）：主会话在这里丢了上下文重开 */
@@ -294,8 +307,8 @@ export interface AssistantState {
   controls?: AssistantTurnControl[];
   breaker?: BreakerIncident;
 }
-/** /api/cc/sessions 的一行（CC 与 codex 合并） */
-export interface CcSessionMeta { id: string; roleId?: string; roleName?: string; cwd: string; project: string; title: string; firstUser?: string; mtime: number; active: boolean; kind?: string }
+/** /api/cc/sessions 的一行（CC、codex 与 agy CLI/App 合并） */
+export interface CcSessionMeta { id: string; roleId?: string; roleName?: string; cwd: string; project: string; title: string; firstUser?: string; mtime: number; active: boolean; kind?: string; source?: string; readOnly?: boolean; readOnlyReason?: string }
 export interface CcRead { messages: { role: string; text: string; name?: string; ts?: string; images?: string[]; askUser?: AssistantAskUser }[]; offset: number; truncated: boolean; before?: number; revision?: string }
 /** /api/fs/dirs */
 export interface FsDirs { ok: boolean; msg?: string; path: string | null; parent: string | null; entries: { name: string; path: string; git?: boolean }[]; truncated?: boolean }

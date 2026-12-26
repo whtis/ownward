@@ -2,13 +2,13 @@
 // 开着哪页、看哪一轮都在地址里（drawer= / turn=；人关了写 drawer=off）；⌘⇧1/2/3 切页绑在 Item 上。
 // 页签尾随：过程 ⚠n（最近一轮出错数，规则 12：常驻、标红）、改动 diffstat（/api/dev/repo 的 diff --stat）。
 // 改动页：范围分段 本轮（GET /api/dev/repo/turns 按时间窗对上的那一轮的精确改动，turns.ts；对不上 / 拿不到时退回「会话里认出的编辑 × 任务 diff」并写明是推测）/ 本任务（GET /api/dev/repo/diff）/ 对 main（GET /api/gh/pr/diff，要先有 PR）；
-//   按文件 diffstat，点开 diff 块，块底「评论这一行」把 `> 文件:行` 引进输入框。没有的记录照实说，不编。
+//   按文件 diffstat，点开可引用单行，也可跨文件暂存批注、合并退改和复验（ReviewPanel.tsx）。
 // 任务页：读数（状态 / 任务号 / 角色 / 项目 / 引擎 · 模型 · 深度 / 分支 / 目录 / 开始 / 原话 / ctx / 额度 / 审批档位）+ 操作（中断 / 输入权 / 分叉 / 接力 / 分享）。
 //   审批档位与记住的规则搬去了 设置 · 审批（旧「审批」页由请求坞取代）。
 import { Fragment } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, type ApiError } from "../api.ts";
-import { diffStatOf, parseStatLine, parseUnifiedDiff, quoteLine, repoSlugOf, type DiffFile, type DiffHunk, type DiffLine } from "../conversation/diff.ts";
+import { diffStatOf, parseStatLine, parseUnifiedDiff, repoSlugOf, type DiffFile } from "../conversation/diff.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { isRemoteSession, modKey } from "../desktop-bridge.ts";
 import { segmentEdits } from "../conversation/split.ts";
@@ -22,7 +22,7 @@ import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { modeLabel } from "./decision-model.ts";
 import { control, interrupt, repoAct } from "./actions.ts";
 import { headlineOf } from "./card-model.ts";
-import { insertIntoComposer } from "./Composer.tsx";
+import { DiffBlock, ReviewPanel, useReviewFile } from "./ReviewPanel.tsx";
 import { CtxPill, UsagePill } from "./meters.tsx";
 import { ProcessView } from "./ProcessView.tsx";
 import { loadRepo, repoErrorText, repoOf } from "./repo-state.ts";
@@ -94,34 +94,19 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
 type Scope = "turn" | "task" | "main";
 type DiffLoad = { key: string; files: DiffFile[]; err: string; empty: boolean };
 const SCOPES: { key: Scope; label: string }[] = [{ key: "turn", label: "本轮" }, { key: "task", label: "本任务" }, { key: "main", label: "对 main" }];
-const matchFile = (files: DiffFile[], p: string) => files.find((f) => f.path === p || p.endsWith(`/${f.path}`) || f.path.endsWith(`/${p}`));
-
-function DiffBlock({ file, hunk }: { file: DiffFile; hunk: DiffHunk }) {
-  const [sel, setSel] = useState<DiffLine | null>(null);
-  const range = /^@@ -(\d+(?:,\d+)?) \+(\d+(?:,\d+)?) @@/.exec(hunk.header);
-  return (
-    <div class="nx-diff">
-      <div class="nx-diff-h mono"><span class="nx-diff-file">{file.path}</span><span class="nx-dim">{range ? `@@ ${range[1]} → ${range[2]}` : hunk.header}</span></div>
-      <div class="nx-diff-lines mono">
-        {hunk.lines.map((l, i) => (
-          <button type="button" key={i} class="nx-dl" data-t={l.t} data-on={sel === l ? "true" : undefined} title={t("选这一行，再点「评论这一行」")} onClick={() => setSel(sel === l ? null : l)}>
-            <span class="nx-dl-no">{l.newNo ?? l.oldNo ?? ""}</span><span class="nx-dl-t">{l.t}{l.text}</span>
-          </button>
-        ))}
-      </div>
-      <div class="nx-diff-foot">
-        <button type="button" class="nx-btn sm ghost" data-act="quote-line" onClick={() => { insertIntoComposer(quoteLine(file.path, sel, hunk)); }}>{t("评论这一行")}</button>
-        <span class="nx-dim">{t("评论会作为引用进入下一条追问")}</span>
-      </div>
-    </div>
-  );
+function matchFile(files: DiffFile[], path: string) {
+  const exact = files.find((f) => f.path === path);
+  if (exact) return exact;
+  const matches = files.filter((f) => path.endsWith(`/${f.path}`) || f.path.endsWith(`/${path}`));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function FileRow({ file, path }: { file: DiffFile | null; path: string }) {
   const [open, setOpen] = useState(false);
+  const focus = useReviewFile(file, setOpen);
   const can = !!file && file.hunks.length > 0;
   return (
-    <div class="nx-file-wrap">
+    <div class="nx-file-wrap" ref={focus}>
       <button type="button" class="nx-file" data-on={open ? "true" : undefined} disabled={!can} aria-expanded={can ? open : undefined} onClick={() => setOpen(!open)} title={!file ? t("任务 diff 里没有这个文件（可能已提交并合并，或改动已撤回）") : file.binary ? t("二进制文件") : file.untracked ? t("未跟踪的新文件") : undefined}>
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.8h7l3.2 3.2v11.2H5z" /></svg>
         <span class="nx-file-p mono">{file?.path || path}</span>
@@ -153,23 +138,32 @@ function TurnFileRow({ sessionId, turn, file, diffKey }: { sessionId: string; tu
   );
 }
 
-function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: ConvModel; sessionId: string; turnKey: number | null; scope: Scope; setScope: (s: Scope) => void }) {
+function ChangesPane({ model, sessionId, dev, itemId, turnKey, scope, setScope }: { model: ConvModel; dev: DevMessages; itemId: string; sessionId: string; turnKey: number | null; scope: Scope; setScope: (s: Scope) => void }) {
   const [taskDiff, setTaskDiff] = useState<DiffLoad | null>(null), [prDiff, setPrDiff] = useState<DiffLoad | null>(null), [busy, setBusy] = useState(false);
   const entry = repoOf(sessionId), repo = entry?.status || null, pr = repo?.pr || null;
   useEffect(() => { void loadRepo(sessionId); }, [sessionId]);
   // 任务 diff：本轮 / 本任务都要（本轮的 diff 块从里面挑文件）；仓库一变（dirty / diffStat）就重拉
-  const taskKey = `${sessionId}|${repo?.dirty ?? ""}|${repo?.diffStat ?? ""}`;
-  useEffect(() => {
-    if (scope === "main" || taskDiff?.key === taskKey) return;
-    let gone = false;
-    getJSON<{ ok: boolean; text?: string; msg?: string }>(`/api/dev/repo/diff?id=${encodeURIComponent(sessionId)}`).then((r) => {
-      if (gone) return;
-      if (!r.ok) { setTaskDiff({ key: taskKey, files: [], err: r.msg || t("diff 获取失败"), empty: false }); return; }
-      const files = parseUnifiedDiff(r.text || "");
+  const taskKey = `${sessionId}|${dev.turnEnds?.at(-1)?.commandId || ""}|${repo?.dirty ?? ""}|${repo?.diffStat ?? ""}`;
+  // 预览、发送和复验均强制取最新补丁。内容可能改了，统计数字却没变。
+  const serial = useRef(0);
+  const refresh = async () => {
+    const n = ++serial.current;
+    try {
+      const r = await getJSON<{ ok: boolean; text?: string; msg?: string }>(`/api/dev/repo/diff?id=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+      if (!r.ok || typeof r.text !== "string") throw new Error(r.msg || t("diff 获取失败"));
+      const files = parseUnifiedDiff(r.text);
+      if (n !== serial.current) throw new Error(t("请求已取消"));
       setTaskDiff({ key: taskKey, files, err: "", empty: !files.length });
-    }, (e) => { if (!gone) setTaskDiff({ key: taskKey, files: [], err: (e as ApiError).message, empty: false }); });
-    return () => { gone = true; };
-  }, [scope, taskKey]);
+      return files;
+    } catch (e) {
+      if (n === serial.current) setTaskDiff({ key: taskKey, files: [], err: (e as Error).message, empty: false });
+      throw e;
+    }
+  };
+  useEffect(() => {
+    void refresh().catch(() => {}); // 失败已在改动页标明
+    return () => { serial.current++; };
+  }, [taskKey]);
   // 按轮的改动：页面一开就拉（页签尾随也读它）；仓库读数、段数、在跑与否一变就重拉——在跑的任务这一轮的终点在动
   const turnsKey = `${taskKey}|${model.segs.length}|${model.running ? 1 : 0}`;
   useEffect(() => { void loadTurns(sessionId, turnsKey); }, [sessionId, turnsKey]);
@@ -252,7 +246,10 @@ function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: Co
           {stat && stat.files > 0 && <span>{t("{0} 个文件", stat.files)} <DS add={stat.add} del={stat.del} /></span>}
         </div>
       )}
-      <div class="nx-files">{body}</div>
+      <ReviewPanel sessionId={sessionId} itemId={itemId} dev={dev} files={taskDiff?.key === taskKey && !taskDiff.err ? taskDiff.files : null}
+        refresh={refresh} showTask={() => setScope("task")}>
+        <div class="nx-files">{body}</div>
+      </ReviewPanel>
       {scope !== "main" && repo && (
         <div class="nx-pane-acts">
           <button type="button" class="nx-btn sm" disabled={busy || !repo.dirty} onClick={() => void act("commit")}>{t("提交…")}</button>
@@ -295,7 +292,7 @@ export function Drawer({ item, model, dev, task, sessionId, tab, forceOverlay = 
       <div class="nx-panel-body">
         {!dev || !model ? <div class="nx-state">{t("正在载入…")}</div>
           : cur === "process" ? <ProcessView model={model} dev={dev} k={selectedK} onPick={(turn) => navigate({ turn })} compact foot={foot} />
-          : cur === "changes" ? <ChangesPane model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
+          : cur === "changes" ? <ChangesPane key={JSON.stringify([sessionId, item.id])} dev={dev} itemId={item.id} model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
           : <TaskPane item={item} dev={dev} task={task} sessionId={sessionId} />}
       </div>
     </aside>

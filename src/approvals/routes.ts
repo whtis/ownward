@@ -1,6 +1,25 @@
 // 审批 Decision（列表/单查/作答/会话档位）与已记住授权规则路由（挂载于 workbench.ts）。
 import { DATA } from "../util.ts";
+import type { Decision } from "../kernel/approval/decision.ts";
 import { decisionError, decisionVia, json } from "../workbench.ts";
+
+/** 隐藏的编排 Runner 和协作室席位不单列为工作项。只在已过滤的返回值中补入口，
+ *  不改变 Decision 的身份、授权范围、提交目标或存储。 */
+export async function withDecisionWorkItems(rows: Decision[], dataRoot = DATA): Promise<(Decision & { workItemId?: string | null })[]> {
+  if (!rows.some((d) => d.state === "pending")) return rows;
+  const { loadTasksAt } = await import("../dispatch.ts");
+  const { resolveDecisionNotifyTarget } = await import("../kernel/approval/service.ts");
+  const tasks = new Map(loadTasksAt(dataRoot).filter((task) => task?.id).map((task) => [task.id, task]));
+  return Promise.all(rows.map(async (d) => {
+    if (d.state !== "pending") return d;
+    // null 表示共享会话的来源不可证，不能让客户端按 sessionId 猜到另一个话题。
+    const fallback = tasks.get(d.taskId)?.kind === "org-main" ? { ...d, workItemId: null } : d;
+    try {
+      const { itemId, threadId, roomId } = await resolveDecisionNotifyTarget(d, dataRoot, tasks);
+      return threadId || roomId ? { ...d, workItemId: itemId } : fallback;
+    } catch { return fallback; } // 旧任务元数据异常也不能阻断审批
+  }));
+}
 
 export async function routeApprovals(req: Request, url: URL): Promise<Response | null> {
   const p = url.pathname;
@@ -17,12 +36,12 @@ export async function routeApprovals(req: Request, url: URL): Promise<Response |
     const roomsOn = isRoomsLabEnabled();
     if (roomsOn) {
       const page = approvalService().listPage({ ...(state ? { state } : {}), ...(taskId ? { taskId } : {}), limit });
-      const res = json(page.items); res.headers.set("X-Total-Count", String(page.total)); return res;
+      const res = json(await withDecisionWorkItems(page.items)); res.headers.set("X-Total-Count", String(page.total)); return res;
     }
     const hiddenTasks = hiddenRoomTaskIds(DATA, false);
     const visible = approvalService().list({ ...(state ? { state } : {}), ...(taskId ? { taskId } : {}) })
       .filter((d) => !isHiddenRoomDecision(d, hiddenTasks, false));
-    const res = json(visible.slice(0, limit)); res.headers.set("X-Total-Count", String(visible.length)); return res;
+    const res = json(await withDecisionWorkItems(visible.slice(0, limit))); res.headers.set("X-Total-Count", String(visible.length)); return res;
   }
   if (p.startsWith("/api/decisions/")) {
     const { approvalService } = await import("../kernel/approval/service.ts");

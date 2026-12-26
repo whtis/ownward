@@ -85,7 +85,7 @@ test("router：来处进 history.state；同一件事里开面板 depth +1；pop
 });
 
 test("桌面：主助手卡 → 会话（头部「‹ 主助手」）→ Esc 回到那张卡、该块 data-focus；浏览器后退落同一处", async () => {
-  await openAt("/?tab=work&item=assistant");
+  await openAt("/?tab=work&item=as%3Au1");
   await until(() => document.querySelector(".nx-as-card"));
   await click(".nx-as-card");
   expect(location.search).toBe(`?tab=work&item=${T1}`);
@@ -133,6 +133,11 @@ test("桌面：从收件箱点一行进会话，Esc 不动、‹ 不显示；今
   expect(history.state).toMatchObject({ from: { tab: "today" }, depth: 1, via: "今日" });
   await until(() => document.querySelector('.nx-item-head .nx-back[data-from="true"]'));
   expect(document.querySelector(".nx-item-head .nx-back")!.textContent).toBe("‹今日");
+  // 新建页默认聚焦输入框。编辑时保留 Esc 给输入法与草稿，离开输入框后才使用全局返回。
+  expect(document.activeElement?.tagName).toBe("TEXTAREA");
+  await esc();
+  expect(location.search).toBe("?tab=work&item=assistant");
+  (document.activeElement as HTMLElement).blur();
   await esc();
   expect(location.search).toBe("?tab=today");
 });
@@ -179,7 +184,7 @@ test("手机宽度（390）：列表 → 一行 → Esc 回列表页；主助手
   await act(async () => { await sleep(100); });
   expect(R.route.value.item).toBeNull();                             // 异步列表更新也不把人拉回旧会话
   // 底栏「对话」→ 主助手 → 卡 → 会话 → Esc 回那张卡
-  await act(async () => { R.navigate({ tab: "work", item: "assistant", drawer: null, turn: null }); await sleep(20); });
+  await act(async () => { R.navigate({ tab: "work", item: "as:u1", drawer: null, turn: null }); await sleep(20); });
   await until(() => document.querySelector(".nx-as-card"));
   await click(".nx-as-card");
   expect(location.search).toBe(`?tab=work&item=${T1}`);

@@ -1,7 +1,8 @@
-// 分享图的 canvas 绘制：旧 web/share-card.js 的主题 / 版式 / layout / render 原样移植（便签纸：纸面 + 双细框 + 角块，落款 Ownward）。
+// 分享图的 canvas 绘制（便签纸：纸面 + 双细框 + 角块，落款 Ownward）。
 // 纯 Canvas 2D：零依赖；不走 SVG foreignObject（Safari 会污染画布，toBlob 直接抛错）。图片只在本机浏览器里生成，不上传。
 import { lang } from "../i18n.ts";
-import { blocks, inline, redact, wrap } from "./text.ts";
+import { blocks, inline, redact, wrap, type Line } from "./text.ts";
+import { CELL_LH, CELL_PAD, layoutTable, type Panel } from "./table.ts";
 
 type Theme = {
   label: string; paper: string; frame: string | null; text: string; heading: string; muted: string; accent: string;
@@ -43,6 +44,11 @@ const MONO = `"SF Mono", Menlo, Consolas, "Liberation Mono", monospace`;
 const SERIF = `Georgia, "Times New Roman", "Songti SC", serif`;
 const BODY = 14.5, LH = 26;   // 正文字号 / 行高（约 1.8 倍，便签的松快感主要靠它）
 const FONTS: Record<string, string> = { body: `400 ${BODY}px ${SANS}`, bold: `600 ${BODY}px ${SANS}`, link: `400 ${BODY}px ${SANS}`, code: `500 12.5px ${MONO}`, mono: `400 11.5px ${MONO}` };
+const TABLE_FONTS: Record<string, string> = {
+  body: `400 12px ${SANS}`, bold: `600 12px ${SANS}`, link: `400 12px ${SANS}`,
+  code: `500 10.75px ${MONO}`, boldCode: `700 10.75px ${MONO}`,
+  number: `400 11.25px ${MONO}`, boldNumber: `700 11.25px ${MONO}`,
+};
 const MAX_LINES = 80;   // 单条消息最多画这么多行，超出注明省略
 type C2D = CanvasRenderingContext2D;
 
@@ -73,38 +79,72 @@ function layout(c: C2D, opts: CardOpts, draw: boolean): { height: number; frameB
   if (sub) { for (const line of wrap((s) => measure(s, `400 11.5px ${SANS}`), [{ text: sub, style: "s" }], CONTENT).slice(0, 2)) { text(line.segs.map((s) => s.text).join(""), left, y + 8, `400 11.5px ${SANS}`, th.muted); y += 18; } }
   y += 18;
 
-  const drawLines = (lines: ReturnType<typeof wrap>, x: number, lh: number, color: string, max = Infinity) => {
+  const drawLine = (line: Line, x: number, cy: number, color: string, cell = false, header = false) => {
+    if (!draw) return;
+    for (const seg of line.segs) {
+      const code = seg.style === "code" || seg.style === "boldCode";
+      if (code) {
+        const h = cell ? 16 : LH - 8;
+        roundRect(c, x - 1.5, cy - h / 2, seg.w + 3, h, 3);
+        c.fillStyle = header ? th.paper : th.inline; c.fill();
+      }
+      text(seg.text, x, cy, cell ? TABLE_FONTS[seg.style] : seg.style, seg.style === "link" ? th.accent : code ? th.codeText : color);
+      if (seg.style === "link") { c.fillStyle = th.accent; c.globalAlpha = 0.35; c.fillRect(x, cy + (cell ? 7 : 9), seg.w, 1); c.globalAlpha = 1; }
+      x += seg.w;
+    }
+  };
+  const drawLines = (lines: Line[], x: number, lh: number, color: string, max = Infinity) => {
     const shown = lines.slice(0, max);
     for (const line of shown) {
-      let cx = x;
-      for (const seg of line.segs) {
-        if (draw && seg.style === "code") { roundRect(c, cx - 1.5, y + 4, seg.w + 3, lh - 8, 3); c.fillStyle = th.inline; c.fill(); }
-        text(seg.text, cx, y + lh / 2, seg.style, seg.style === "link" ? th.accent : seg.style === "code" ? th.codeText : color);
-        if (draw && seg.style === "link") { c.fillStyle = th.accent; c.globalAlpha = 0.35; c.fillRect(cx, y + lh / 2 + 9, seg.w, 1); c.globalAlpha = 1; }
-        cx += seg.w;
-      }
+      drawLine(line, x, y + lh / 2, color);
       y += lh;
     }
     return lines.length - shown.length;
   };
   const omittedNote = (n: number, x: number) => { if (n > 0) { text(isEn() ? `… ${n} more lines omitted` : `…以下省略 ${n} 行`, x, y + 10, `400 11.5px ${SANS}`, th.muted); y += 22; } };
 
+  // 首尾两列文字与正文对齐，表格外框借用两侧各一个单元格内边距。
+  const tableLeft = left - CELL_PAD, tableWidth = CONTENT + 2 * CELL_PAD;
+  const drawPanel = ({ widths, rows }: Panel, top: number) => {
+    let y = top;
+    rows.forEach((row, i) => {
+      if (i % 2 === 0) {
+        roundRect(c, tableLeft, y, tableWidth, row.height, [i ? 0 : 6, i ? 0 : 6, 0, 0]);
+        c.fillStyle = th.pre; c.globalAlpha = i ? 0.32 : 1; c.fill(); c.globalAlpha = 1;
+      }
+      if (i) { c.fillStyle = th.rule; c.fillRect(tableLeft, y, tableWidth, i === 1 ? 1 : 0.75); }
+      let x = tableLeft;
+      row.cells.forEach(({ lines, align }, j) => {
+        if (j) { c.fillStyle = th.rule; c.fillRect(x, y, 0.75, row.height); }
+        const cy = y + (row.height - (lines.length - 1) * CELL_LH) / 2;
+        lines.forEach((line, k) => {
+          const gap = widths[j] - line.w;
+          const inset = align === "right" ? gap - CELL_PAD : align === "center" ? gap / 2 : CELL_PAD;
+          drawLine(line, x + inset, cy + k * CELL_LH, i ? th.text : th.heading, true, i === 0);
+        });
+        x += widths[j];
+      });
+      y += row.height;
+    });
+    roundRect(c, tableLeft, top, tableWidth, y - top, 6);
+    c.strokeStyle = th.rule; c.lineWidth = 1; c.stroke();
+  };
+
   opts.messages.forEach((m, idx) => {
     if (idx) y += 14;
-    const body = clean(m.text);
-    if (m.role === "user") {
+    const question = m.role === "user", parts = blocks(clean(m.text), question);
+    if (question) {
       // 提问画成引文：左上一个大引号，正文退格、颜色压一档——一眼分得清「问」和「答」
       text("“", left - 2, y + 14, `700 30px ${SERIF}`, th.quoteMark);
-      const lines = wrap(measure, [{ text: body, style: "body" }], CONTENT - 20);
-      const rest = drawLines(lines, left + 20, LH, th.quote, MAX_LINES); omittedNote(rest, left + 20);
-      if (m.images) { text(isEn() ? `🖼 ${m.images} image(s)` : `🖼 ${m.images} 张图片`, left + 20, y + 10, `400 11.5px ${SANS}`, th.muted); y += 22; }
-      y += 2;
-      return;
+      if (parts[0]?.type === "table") y += 20;
     }
     let budget = MAX_LINES, cut = 0;
-    for (const b of blocks(body)) {
-      if (budget <= 0) { cut += b.type === "code" ? b.lines.length : 1; continue; }
-      if (b.type === "h") {
+    for (const b of parts) {
+      if (budget <= 0) { cut += b.type === "code" ? b.lines.length : b.type === "table" ? b.rows.length : 1; continue; }
+      if (question && b.type === "p") {
+        const lines = wrap(measure, [{ text: b.text, style: "body" }], CONTENT - 20);
+        cut += drawLines(lines, left + 20, LH, th.quote, budget); budget -= lines.length;
+      } else if (b.type === "h") {
         const size = b.level <= 1 ? 18 : b.level === 2 ? 16 : 15, font = `700 ${size}px ${SANS}`;
         const ls = wrap((s) => measure(s, font), [{ text: b.text.replace(/\*\*/g, ""), style: font }], CONTENT);
         y += 8; for (const l of ls) { text(l.segs.map((s) => s.text).join(""), left, y + size * 0.75, font, th.heading); y += size * 1.5; } y += 4; budget -= ls.length;
@@ -117,9 +157,17 @@ function layout(c: C2D, opts: CardOpts, draw: boolean): { height: number; frameB
         const ls = wrap(measure, inline(b.text), CONTENT - 16), top = y;
         cut += drawLines(ls, left + 16, LH, th.quote, budget); budget -= ls.length;
         if (draw) { c.fillStyle = th.quoteMark; c.fillRect(left + 2, top + 5, 2.5, y - top - 10); } y += 6;
-      } else if (b.type === "code" || b.type === "table") {
-        const raw = b.type === "code" ? b.lines : b.rows.map((r) => r.join("  │  "));
-        const ls = wrap(measure, [{ text: raw.join("\n"), style: "mono" }], CONTENT - 28);
+      } else if (b.type === "table") {
+        const table = layoutTable(b, tableWidth, budget, (s, style) => measure(s, TABLE_FONTS[style]));
+        for (const panel of table.panels) {
+          y += 6;
+          if (draw) drawPanel(panel, y);
+          y += panel.rows.reduce((h, row) => h + row.height, 0) + 10;
+        }
+        budget -= table.used;
+        omittedNote(table.omitted, left);
+      } else if (b.type === "code") {
+        const ls = wrap(measure, [{ text: b.lines.join("\n"), style: "mono" }], CONTENT - 28);
         const n = Math.min(ls.length, Math.max(1, budget)), h = n * 18.5 + 22 + (ls.length > n ? 20 : 0);
         y += 4; if (draw) { roundRect(c, left, y, CONTENT, h, 6); c.fillStyle = th.pre; c.fill(); }
         y += 11; const rest = drawLines(ls, left + 14, 18.5, th.preText, n);
@@ -131,7 +179,11 @@ function layout(c: C2D, opts: CardOpts, draw: boolean): { height: number; frameB
         const ls = wrap(measure, inline(b.text), CONTENT); cut += drawLines(ls, left, LH, th.text, budget); budget -= ls.length; y += 8;
       }
     }
-    omittedNote(cut, left);
+    omittedNote(cut, question ? left + 20 : left);
+    if (question) {
+      if (m.images) { text(isEn() ? `🖼 ${m.images} image(s)` : `🖼 ${m.images} 张图片`, left + 20, y + 10, `400 11.5px ${SANS}`, th.muted); y += 22; }
+      y += 2;
+    }
   });
 
   // 正文收尾；落款在框外的底带里

@@ -130,6 +130,7 @@ fun TaskDetailScreen(
     taskId: String,
     onBack: () -> Unit,
     onOpenTask: (String) -> Unit = {},
+    onOpenAssistant: (String) -> Unit = {},
     threadIndex: Int? = null,
     initialView: String? = null,
     focusRequestId: String? = null,
@@ -276,7 +277,8 @@ fun TaskDetailScreen(
                 detail = d
                 SessionSnapshotCache.put(taskId, state, d, etag, msgTail)
             }
-            if (!autoMarkedSeenForVisit && !manualUnreadGuarded && d.card != null && canAutoMarkSeen(d.card)) {
+            if (!autoMarkedSeenForVisit && !manualUnreadGuarded && d.card != null && canAutoMarkSeen(d.card) &&
+                pendingList.isEmpty() && approvalCenter?.items.orEmpty().none { it.pendingKey == taskId || it.pendingKey == cardId }) {
                 autoMarkedSeenForVisit = true
                 applyOptimisticCardSeen(true)
                 runCatching { client.workItemsSeen(listOf(d.card.id)) }
@@ -1203,6 +1205,7 @@ fun TaskDetailScreen(
             initialTurnStart = sheetTurnStart,
             onDismiss = { sheetTab = null },
             onOpenEngineSheet = { showEngineSheet = true },
+            onOpenAssistant = onOpenAssistant,
             onSetMode = ::setMode,
             onSetControl = ::setControl,
             onQuoteIntoComposer = { quote ->
@@ -1511,10 +1514,10 @@ fun sessionIdentityLabel(state: AgentState): String {
 
 /** 额度一行：按会话引擎取对应家的窗口，写法对齐 web 头部 / statusline 的「5h 46%(3h10m)」 */
 fun usageLabel(usage: ProviderUsage?, now: Long = System.currentTimeMillis()): String? {
-    val windows = usage?.windows?.takeIf { it.isNotEmpty() } ?: return null
+    val windows = usage?.windows?.takeIf { it.isNotEmpty() && it.all { w -> (w.percent ?: -1.0) in 0.0..100.0 } } ?: return null
     return tr("额度 ", "Quota ") + windows.joinToString(" · ") { w ->
         val eta = usageEta(w.resetsAt, now)
-        "${w.label} ${Math.round(w.percent)}%" + (if (eta.isEmpty()) "" else "($eta)")
+        "${w.label} ${Math.round(w.percent ?: 0.0)}%" + (if (eta.isEmpty()) "" else "($eta)")
     }
 }
 
@@ -1535,7 +1538,7 @@ fun usageEta(resetsAt: String?, now: Long = System.currentTimeMillis()): String 
 
 /** 最满的那个窗口过 70%/90% 变色（web/tasks.js 同阈值）：0 正常 / 1 警告 / 2 危险 */
 fun usageSeverity(usage: ProviderUsage?): Int {
-    val worst = usage?.windows?.maxOfOrNull { it.percent } ?: 0.0
+    val worst = usage?.windows?.mapNotNull { it.percent }?.maxOrNull() ?: 0.0
     return if (worst >= 90) 2 else if (worst >= 70) 1 else 0
 }
 

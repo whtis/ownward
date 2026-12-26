@@ -76,7 +76,7 @@ describe("shares-model", () => {
     expect(shareSourceRoute({ threadId: "u-99", roleName: "Ownward" })).toEqual({ tab: "work", item: "as:u-99" });
     expect(shareSourceRoute({ roleName: "历史角色" })).toBeNull();
     expect(shareSourceLabel({ roleName: "ownward Owner" })).toBe("ownward Owner");
-    expect(shareSourceLabel({ threadId: "u-99" })).toBe("主对话");
+    expect(shareSourceLabel({ threadId: "u-99" })).toBe("助手会话");
     expect(shareSourceLabel(null)).toBe("");
 
     const bundle = formatShareCopyBundle(mk({ title: "季度报告", url: "https://own.example.com/share/code/abc", passcode: "K7M9P2", expiresAt: null }));

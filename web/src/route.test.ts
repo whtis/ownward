@@ -185,6 +185,17 @@ test("角色工作区的今日与旧工作库书签平滑规范化", () => {
 });
 
 // Calendar navigation survives reload and browser history without leaking into other tabs.
+test("会话看板可深链，清掉排期与总览的定位；进入任务后可回到看板", () => {
+  const board = parseRoute("?tab=today&todayView=board&item=old&date=2026-12-01&calendarView=month&draft=log:2026-12-01");
+  expect(routeToSearch(board)).toBe("?tab=today&todayView=board");
+  expect(mergeRoute(parseRoute("?tab=calendar&item=a&date=2026-12-20"), { todayView: "board" })).toEqual(board);
+  expect(routeToSearch(mergeRoute(board, { todayView: null }))).toBe("?tab=today");
+  const task = mergeRoute(board, { tab: "work", item: "20261220-child" });
+  expect(task.todayView).toBeUndefined();
+  expect(nextWhence(board, task, null, false)).toEqual({ from: board, via: "会话看板", depth: 1 });
+  expect(parseRoute("?tab=work&todayView=board").todayView).toBeUndefined();
+});
+
 test("calendar date, month view and selected occurrence round-trip", () => {
   const r = parseRoute("?tab=calendar&date=2026-11-18&calendarView=month&item=auto-one");
   expect(r).toMatchObject({ tab: "today", todayView: "calendar", date: "2026-11-18", calendarView: "month", item: "auto-one" });

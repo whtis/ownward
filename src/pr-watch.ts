@@ -1,16 +1,29 @@
 // Thread 订阅直通（P4，2026-11-03）：任务订阅自己的 PR，PR 上有动静就直接进这个任务，不用人转述。
 // 不靠 GitHub 通知：通知只说「这个 PR 有动静」，不带评论内容，CI 也对不上是哪个提交。Kernel 直接 gh pr view 看订阅的 PR，
-// 和上次看到的比：新的人工评论 / 要求修改的评审 → 流水线从「修改」重新走（普通任务当一句追加）；当前提交 CI 变红 → 带着失败的检查项回「修改」；
-// CI 变绿而合 integration 还没成 → 补合。
+// 和上次看到的比。本人的新评论按原有规则追加，其他人的评论和 CI 只留上下文，检查状态只供查看。
 // 这个文件只放纯逻辑（快照对比、谁的话算数、怎么写给 agent），调 gh 和推进在 pr-watch-runner.ts。
 
 export interface PrComment { id: string; author: { login?: string; is_bot?: boolean }; body?: string; createdAt?: string; url?: string }
 export interface PrReview { id: string; author: { login?: string; is_bot?: boolean }; body?: string; state?: string; submittedAt?: string }
 export interface PrInline { id: string | number; reviewId?: string | number; user?: string; userType?: string; path?: string; line?: number | null; body?: string; createdAt?: string; url?: string }
 export interface PrCheck { name?: string; context?: string; status?: string; conclusion?: string | null; state?: string; detailsUrl?: string; targetUrl?: string; workflowName?: string }
-export interface PrSnapshot { state: string; url: string; headRefOid: string; baseRefName: string; comments: PrComment[]; reviews: PrReview[]; inline: PrInline[]; checks: PrCheck[] }
+export interface PrSnapshot {
+  state: string; url: string; headRefOid: string; baseRefName: string;
+  comments: PrComment[]; reviews: PrReview[]; inline: PrInline[]; checks: PrCheck[];
+  reviewDecision?: string; reviewRequested?: boolean; isDraft?: boolean;
+}
+/** 只保存当前提交的可展示证据。外部链接由仓库和编号重建，评论、检查详情链接永不透传。 */
+export interface PrObservation {
+  state: "open" | "ci" | "review" | "changes" | "failed" | "passed" | "closed" | "merged";
+  check?: string; runId?: string;
+}
+export interface PrTracking {
+  repo: string; number: string; state: PrObservation["state"] | "checking" | "untracked";
+  checkedAt?: number; staleAt?: number; check?: string; runId?: string;
+}
 export interface PrSeen {
   ids: string[];
+  observation?: PrObservation;
   failedHead?: string;
   greenHead?: string;
   at?: string;

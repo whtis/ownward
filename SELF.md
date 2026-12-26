@@ -129,7 +129,7 @@ src/capture.ts       自动收割：定时扫描 ~/.claude/projects 全部 trans
 src/command-report.ts 一条命令有结论了吗：按命令终态判，不按消息时间戳。主会话台账和主助手带回共用（judgeCommand / reportFromCommand）；要对得上命令，追加的话必须带 clientMutationId + solo 独占一帧
 src/agent-mcp.ts     Agent MCP 网关（/mcp/agent）与异步任务台账（data/roles/main-requests.jsonl）：V4 移除长期角色主会话 role-main 与 consult-role，保留 /mcp/agent 鉴权（按 token→session→kind 校验）与台账巡检 sweepAgentLedger（含并发单飞与 dirty 尾重跑）
 src/agent-tool-registry.ts daemon 侧 MCP 工具注册表（按 org-main / task / room-member 过滤 + 跨引擎 Schema 严格校验），统一加载 org-main / ask-user / delegation / orchestrator / rooms / shift / plugins / portfolio 模块
-src/org-main.ts      Ownward 主会话（多角色编排）：默认按日/活跃引擎滚动共享 kind=org-main 的 Runner 会话，事卡指定引擎/模型时使用独立会话，均在第一次发送时创建（ensureOrgMain 串行、失败回滚）；
+src/org-main.ts      助手编排（kind=org-main）。Web 的 newThread:true 使用 card:<根发言 id>|<模型选择或 auto>，首次发送才创建 Runner，会话内排队，跨会话并行。共享入口保持原来的按日滚动策略。
                      cwd=vault 根、不开 worktree、永远 noShell，工具超时由配置派生。核心工具（/mcp/agent，kinds=org-main）：
                      list_roles / list_tasks（只读）、propose_role（原地建角建议）、dispatch_task / follow_task（id 只认服务端查表；已移除每角色活跃任务数上限；verbatim 原文照转；
                      模型写的打 modelInput；记 main-requests.jsonl 带 userMsgId），并组合 ask_user / orchestrator / shift / plugins / portfolio 工具。
@@ -338,15 +338,15 @@ web/                 前端（V3 起唯一的 web 工作台；V2 的纯静态旧
                      shellHtmlWithLang，/api/state 也回 `lang`），i18n.ts 的 resolveLang（用例表 i18n.test.ts）按 localStorage 显式 zh / en >
                      壳上 lang > 浏览器语言（只有壳上是空或 auto 才看）定界面语言——auto 必须写成 auto 而不是留着 zh-CN，否则跟浏览器永远不生效。
                      地址只有一种形状 ?tab=&item=&view=（route.ts 纯逻辑 + router.ts pushState/popstate signal）；
-                     item 的前缀决定中间栏画什么（new/route-kinds.ts）：new:assistant | new:role:<id> 草稿态（＋ 新建选了对象、还没会话）、
-                     new:dir 派发表单、new:chat | chat:<id> 随便问、assistant | as:<那一问 id> 主助手对话、cc:<id> 旁观外部会话，其余是一件事；
-                     目录：role-workspace/ 角色工作区（左侧只列角色、中间原生聊天、右侧当前角色事项可整列关闭；点角色直达长期聊天、角标直达待处理事项；右栏默认关且单独记开合，按实际聊天空间 ≥480 占一列、否则右侧顶层 sheet（aria-modal/data-overlay，Escape 只关自己、Tab 不进背后聊天；手机列表页不渲染活动 sheet 只留偏好），窄屏错误提示独占一行，开合不进地址；左侧角色栏任意宽可开合；GET /api/work/role-sessions 按真实 roleId 分页，历史角色与无角色分开；过程面板为主区浮层，默认收起）；
-                     assistant-today 大管家今日复用 TodayPage；work-library 旧入口重定向至角色工作区。work/ 工作页（ListRows.tsx / SidebarGroups.tsx 按 DESIGN §6 画分组行、家族 ×n、peek 原地三键，
+                     item 的前缀决定中间栏画什么（new/route-kinds.ts）。assistant 与旧 new:assistant 是新建入口，new:consult:<id> 是跨事项提问草稿，as:<根发言 id> 是独立会话。
+                     new:role:<id> 为指定角色草稿，new:dir 为目录派发表单，cc:<id> 旁观外部会话。
+                     目录：role-workspace/ 角色工作区（桌面左侧列会话、中间原生聊天、右侧当前角色事项可整列关闭；点角色直达长期聊天、角标直达待处理事项；右栏默认关且单独记开合，按实际聊天空间 ≥480 占一列、否则右侧顶层 sheet（aria-modal/data-overlay，Escape 只关自己、Tab 不进背后聊天；手机列表页不渲染活动 sheet 只留偏好），窄屏错误提示独占一行，开合不进地址；左侧角色栏任意宽可开合；GET /api/work/role-sessions 按真实 roleId 分页，历史角色与无角色分开；过程面板为主区浮层，默认收起）；
+                     work-library 旧入口重定向至新建会话。work/ 工作页（ListRows.tsx / SidebarGroups.tsx 按 DESIGN §6 画分组行、家族 ×n、peek 原地三键，
                      纯逻辑 list-model.ts；Peek.tsx = 列表 peek + 手机胶囊；壳状态（分组 / 组开合 / peek / 列表抽屉）在 state/work.ts 只进 localStorage；
                      轨底额度条 meters.tsx QuotaBars；键盘表 shortcuts.ts 按 DESIGN §8：1–6 / j k ↑↓ / Space / ⌘G / ⌘1）、
                      new/ ＋ 新建与派发（含 catalog.ts 引擎能力表 = 旧 workDialogChoice 的纯函数移植）、
                      assistant/ 主助手（model.ts = 旧 asThreads）、observe/ 「全部」模式与旁观、roles/ 角色选择与名片；
-                     today/ 今日页（DESIGN.md §7）：TodayPage.tsx 页头 + 跨区直达条 + 左栏（需要你 / 待你审的草稿）+ 右栏 360（日程 / 定时任务 / 今天已收口）；
+                     today/ 今日页（DESIGN.md §7）。TodayPage.tsx 总览、SessionBoard.tsx 会话看板（todayView=board）、Calendar 定时排期。看板聚合工作项与待决策列表，保留各项请求，详情和追问回原会话。
                      NeedsYou.tsx「需要你」= workItems needs-you 代表条 × pendingDecisions × 行动项（model.ts needsYou 合并去重，同一 sessionId 一张；Decision 卡三个键只走
                      submitDecision，复用 work/DecisionKeys.tsx）；bits.tsx 字形 / 分区头 / 卡壳；ActionCard.tsx 行动项；
                      headline / family 由 A 块服务端投影给出，合并前 model.ts 按可选字段读（没 headline 退回原话前 24 字，没 family 当代表条）；

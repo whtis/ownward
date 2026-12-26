@@ -1,7 +1,7 @@
 import { existsSync } from "fs";
 import { ccSessionPath, inspectCcSessionFile, type CcSessionMeta } from "../../cc-sessions.ts";
 import { findCodexSessionFresh, type CodexMeta } from "../../codex-sessions.ts";
-import { findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
+import { AGY_APP_READONLY_REASON, findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
 import { DevSessionCandidateAuthority, DevSessionCandidateError, devSessionCandidates } from "./dev-candidates.ts";
 
 type Resolved =
@@ -32,6 +32,9 @@ export class DevAdoptCapabilityService {
   issue(stableId: string): { adoptToken: string } {
     const found = typeof stableId === "string" && stableId ? this.resolve(stableId) : null;
     if (!found || found.meta.id !== stableId) throw new DevSessionCandidateError("DEV_SESSION_OBSERVATION_NOT_FOUND", "会话不存在或身份已变化，请刷新后重试");
+    if (found.meta.readOnly || (found.provider === "agy" && found.meta.source === "app")) {
+      throw new DevSessionCandidateError("DEV_SESSION_ADOPT_UNSUPPORTED", found.meta.readOnlyReason || AGY_APP_READONLY_REASON);
+    }
     if (found.meta.active) {
       const msg = found.provider === "agy"
         ? "该 Antigravity 会话正在其他终端运行，等本轮结束后再接管"

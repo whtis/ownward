@@ -4,10 +4,11 @@ import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "fs
 import { join as physicalJoin, posix, relative, sep } from "path";
 import { writeFileAtomic } from "../fs-durable.ts";
 import { isoWeek, withFileLock } from "../memory.ts";
+import { buildMemoryBriefing, type MemoryBriefingSummary } from "../memory-triage.ts";
 import { projectDir, roleDir, scopeDir, type Scope } from "../paths.ts";
 import {
   acceptProjectCandidates, bumpFrontmatterDate, dismissProjectCandidate, insertIntoMarkdownSection, listProjectCandidates,
-  PROJECT_PROMOTE_TARGETS, promoteProjectCandidate, stripReservedMarkers, validateMarkdownAppendSafe,
+  normExactText, PROJECT_PROMOTE_TARGETS, promoteProjectCandidate, stripReservedMarkers, validateMarkdownAppendSafe,
 } from "../project-memory.ts";
 import {
   activeVault, dismissRoleCandidate, listRoleCandidates, listRoles, PROMOTE_TARGETS, promoteRoleCandidate,
@@ -35,6 +36,8 @@ export interface ReviewItem {
   suggested?: string;
   targets: Target[];
   warning?: string;
+  triageReason?: string;
+  triageCategory?: string;
 }
 type Entry = { item: ReviewItem; entity?: string; cid?: string };
 type Outcome = { ok: boolean; msg: string; path?: string; duplicate?: boolean };
@@ -42,12 +45,12 @@ const fail = (msg: string): Outcome => ({ ok: false, msg });
 const stale = () => fail("候选已变化或已处理，请刷新后核对");
 // Preserve existing per-platform candidate IDs for retries after a partial save.
 const digest = (source: string, raw: string) => createHash("sha256").update(source.split("/").join(sep)).update("\0").update(raw).digest("hex");
-const globalKeys = ["people", "commitments", "preferences", "goals"];
-const globalSuggestions = new Map([["person", "people"], ["commitment", "commitments"],
+const globalKeys = ["facts", "people", "commitments", "preferences", "goals"];
+const globalSuggestions = new Map([["fact", "facts"], ["person", "people"], ["commitment", "commitments"],
   ["preference", "preferences"], ["goal", "goals"]]);
 const projectSuggestions = new Map([["decision", "decisions"], ["operations", "operations"], ["pitfall", "pitfalls"]]);
 const labels: Record<string, string> = {
-  people: "人物", commitments: "承诺", preferences: "偏好", goals: "本周目标",
+  facts: "事实", people: "人物", commitments: "承诺", preferences: "偏好", goals: "本周目标",
   decisions: "决策", operations: "部署与排障", pitfalls: "已知陷阱", principles: "原则", backlog: "待办",
 };
 function targets(home: string, keys: readonly string[]): Target[] {
@@ -278,9 +281,46 @@ function collect() {
   return { entries, warnings };
 }
 
+const REASON_CATEGORY_LABEL: Record<string, string> = {
+  factual_conflict: "事实冲突",
+  uncertain_or_ambiguous: "待确认/不明确",
+  long_term_preference: "长期偏好",
+  personal_principle: "个人/角色原则",
+  major_decision: "重大决策",
+  manual_undo_restore: "已撤销退回",
+};
+
+function defaultTriageHint(item: ReviewItem): { category?: string; reason?: string } {
+  if (item.warning && /冲突/.test(item.warning)) return { category: "事实冲突", reason: item.warning };
+  if (item.type === "preference") return { category: "长期偏好", reason: "长期偏好，留待人工确认" };
+  if (item.kind === "role" || item.type === "role_principle") return { category: "个人/角色原则", reason: "个人/角色原则，留待人工确认" };
+  if (item.type === "goal") return { category: "重大决策", reason: "涉及阶段或长期目标方向，留待人工确认" };
+  if (item.type === "decision") return { category: "重大决策", reason: "重要决策或待核实事项，留待人工确认" };
+  return {};
+}
+
 export function listMemoryReview() {
   const { entries, warnings } = collect();
-  return { ok: true as const, items: entries.map(e => e.item), warnings };
+  const pendingByScope: Record<string, number> = {};
+  for (const e of entries) {
+    const sk = e.item.scope || "default";
+    pendingByScope[sk] = (pendingByScope[sk] || 0) + 1;
+  }
+  const { briefing, records, needsConfirmIndex } = buildMemoryBriefing({ pendingByScope });
+  const items = entries.map((e) => {
+    const sk = e.item.scope || "default";
+    const hit = needsConfirmIndex.get(`${sk}|${normExactText(e.item.text)}`);
+    if (hit) {
+      return {
+        ...e.item,
+        triageReason: hit.reason,
+        triageCategory: REASON_CATEGORY_LABEL[hit.reasonCode] || "待确认",
+      };
+    }
+    const def = defaultTriageHint(e.item);
+    return def.reason ? { ...e.item, triageReason: def.reason, triageCategory: def.category } : e.item;
+  });
+  return { ok: true as const, items, warnings, briefing: briefing as MemoryBriefingSummary, records };
 }
 
 function saveGlobal(item: ReviewItem, target: Target, text: string): Outcome {
@@ -299,7 +339,11 @@ function saveGlobal(item: ReviewItem, target: Target, text: string): Outcome {
   const plan = goal ? planGoals(path, raw, week) : undefined;
   if (plan?.error) return fail(plan.error);
   if (plan?.rollover?.version !== target.rollover?.version) return fail("目标文件或周次已变化，请刷新后重新确认");
-  const seed = goal ? `---\ntype: weekly_goals\nweek: ${week}\n---\n\n# 本周目标（${week}）\n` : `# ${target.label}${eol}`;
+  const seed = goal
+    ? `---\ntype: weekly_goals\nweek: ${week}\n---\n\n# 本周目标（${week}）\n`
+    : target.key === "facts"
+      ? `---\ntype: facts_memory\nupdated_at: ${day}\n---\n\n# 客观事实与背景知识\n`
+      : `# ${target.label}${eol}`;
   const body = bumpFrontmatterDate(plan?.body || raw || seed, day);
   const lines = body.split(/\r?\n/);
   let at = lines.length;

@@ -114,6 +114,59 @@ describe("modelOptionsFor", () => {
     expect(visibleLlmField("/llm/agyModel", "codex", new Set(["/llm/agyModel"]))).toBe(true);
   });
 
+  test("各引擎默认模型与思考深度：留空提示来自 CLI 默认而非自指，切换型号后联动深度选项", () => {
+    const customLive = applyCatalog({
+      claude: {
+        label: "Claude Code",
+        source: "cli-help",
+        defaultModel: "opus",
+        defaultEffort: "xhigh",
+        cliDefault: { model: "sonnet", effort: "high" },
+        models: ["opus", "sonnet", "haiku", "codex/gpt-6.3-astra"],
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+      },
+      codex: {
+        label: "Codex",
+        source: "cli-models",
+        defaultModel: "gpt-6.3-astra",
+        defaultEffort: "xhigh",
+        cliDefault: { model: "gpt-5.6-sol", effort: "low" },
+        models: [
+          { slug: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "medium" },
+          { slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high"], defaultEffort: "low" },
+        ],
+      },
+      agy: {
+        label: "Antigravity",
+        source: "cli-models",
+        defaultModel: "gemini-4-neon",
+        defaultEffort: "xhigh",
+        cliDefault: { model: "gemini-4-carbon", effort: "medium" },
+        models: ["gemini-4-neon", "gemini-4-carbon", "gemini-pro-orchestrator"],
+        efforts: ["low", "medium", "high", "xhigh"],
+        modelEfforts: { "gemini-4-neon": ["low", "medium", "high", "xhigh"], "gemini-4-carbon": ["low", "medium", "high"], "gemini-pro-orchestrator": [] },
+        modelInfo: { "gemini-4-neon": { displayName: "Gemini Neon", defaultEffort: "high" }, "gemini-4-carbon": { displayName: "Gemini Carbon", defaultEffort: "medium" }, "gemini-pro-orchestrator": { displayName: "Orchestrator (Carbon)", defaultEffort: "" } },
+      },
+      enabled: { claude: true, codex: true, agy: true, codebuddy: false, pi: false },
+    })!;
+
+    // 活跃模型 / 助手模型的「跟随引擎默认」提示优先显示 Ownward 生效默认（defaultModel）
+    const activeClaude = modelOptionsFor("/activeEngine/model", "", customLive, makeShown({ "/activeEngine/provider": "claude" }), tr)!;
+    expect(activeClaude.options[0]?.label).toBe("跟随引擎默认（当前：opus）");
+
+    // 而「各引擎默认模型」本身留空提示来自 CLI 默认（sonnet / GPT-5.6-Sol），避免自指
+    const provClaudeModel = modelOptionsFor("/providers/claude-code/defaultModel", "opus", customLive, makeShown({}), tr)!;
+    expect(provClaudeModel.options[0]?.label).toBe("跟随 CLI 默认（当前：sonnet）");
+    expect(provClaudeModel.groups?.map((g) => g.label)).toEqual(["codex"]);
+
+    const provCodexEffort = modelOptionsFor("/providers/codex/defaultEffort", "xhigh", customLive, makeShown({ "/providers/codex/defaultModel": "gpt-6.3-astra" }), tr)!;
+    expect(provCodexEffort.options.map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra"]);
+
+    const provAgyOrchEffort = modelOptionsFor("/providers/agy/defaultEffort", "", customLive, makeShown({ "/providers/agy/defaultModel": "gemini-pro-orchestrator" }), tr)!;
+    expect(provAgyOrchEffort.disabled).toBe(true);
+    expect(provAgyOrchEffort.emptyDisabledLabel).toBe("无档位");
+  });
+
   test("catalogSummaryItems 只统计已启用引擎的模型数量与不可用状态", () => {
     expect(catalogSummaryItems(LIVE)).toEqual([
       { id: "claude", label: "Claude Code", count: 6, unavailable: false },

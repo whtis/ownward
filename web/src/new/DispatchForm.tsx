@@ -114,8 +114,9 @@ export function DispatchForm() {
   const submit = async () => {
     setFail("");
     if (up.uploading.value > 0) { toast(t("文件还在上传，请稍候"), "bad"); return; }
+    const activeModelDiffers = !!active && !!ch.model && ch.model !== (active.model || "");
     const activeEffortDiffers = !!active && !!ch.effort && ch.effort !== (active.effort || "");
-    const explicit = provider && (selection || !active || activeEffortDiffers);
+    const explicit = provider && (selection || !active || activeModelDiffers || activeEffortDiffers);
     const fields = {
       dir, task, extraDirs: bg ? extra : [], bg, worktree, permission: perm, images,
       provider: explicit ? provider : "", model: explicit ? ch.model : "", effort: explicit ? ch.effort : "",
@@ -128,7 +129,7 @@ export function DispatchForm() {
     setBusy(true);
     const body = dispatchBody(fields, rs.role);
     const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/work",
-      (selection || activeEffortDiffers) && provider ? { ...body, model: ch.model, effort: ch.effort } : body);
+      (selection || activeModelDiffers || activeEffortDiffers) && provider ? { ...body, model: ch.model, effort: ch.effort } : body);
     setBusy(false);
     if (!r.ok) { setFail(r.msg || t("派发失败")); toast(t(r.msg || "派发失败"), "bad"); return; }
     toast(r.msg || t("已派发"));
@@ -204,12 +205,15 @@ export function DispatchForm() {
             <label class="nx-check-l"><input type="checkbox" checked={worktree} onChange={(e) => setWorktree((e.target as HTMLInputElement).checked)} /> {t("worktree 隔离")}</label>
             <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { const provider = e.currentTarget.value; setSelection(provider ? { provider } : null); }}>
               <option value="">{t("跟随全局默认")}</option>{PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
-            <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!provider} value={ch.model} onChange={(e) => {
+            <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!provider || (!ch.model && !capOf(c, provider).models.length)} value={ch.model} onChange={(e) => {
               const nextModel = e.currentTarget.value;
               const nextEffs = providerEfforts(c, provider, nextModel);
               setSelection({ provider, model: nextModel, ...(ch.effort && nextEffs.includes(ch.effort) ? { effort: ch.effort } : {}) });
             }}>
-              <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
+              {!provider ? <option value="">{t("未指定")}</option>
+                : !ch.model && !capOf(c, provider).models.length ? <option value="">{t("未检测到可用模型")}</option>
+                : !ch.model ? <option value="" disabled>{t("未指定")}</option> : null}
+              {[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
             <label class="nx-field">{t("思考深度")}<select class="nx-select" disabled={!provider || !ch.efforts.length} value={ch.effort} onChange={(e) => setSelection({ provider, model: ch.model, effort: e.currentTarget.value })}>
               {!provider ? <option value="">{t("未指定")}</option>
                 : !ch.efforts.length ? <option value="">{t("无档位")}</option>

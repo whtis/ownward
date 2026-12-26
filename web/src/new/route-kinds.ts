@@ -5,8 +5,8 @@ export function paneKind(item: string | null | undefined): PaneKind | null {
   if (item === "new:room" || item.startsWith("room:")) return "room";
   if (item.startsWith("role-chat:")) return "role-chat";
   if (item === "new:dir") return "dir";
-  if (item === "new:assistant" || item.startsWith("new:role:")) return "draft";
-  if (item === "assistant" || item.startsWith("as:")) return "assistant";
+  if (item.startsWith("new:role:")) return "draft";
+  if (item === "assistant" || item === "new:assistant" || item.startsWith("new:consult:") || item.startsWith("as:")) return "assistant";
   if (item.startsWith("cc:")) return "cc";
   // W4：PR 卡点开是 PR 页（pr:<repo>#<num>，与 work-items.ts 的卡 id 同形）；roles = 角色列表，role:<id> = 角色页（role:new 新建）
   if (item.startsWith("pr:")) return "pr";

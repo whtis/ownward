@@ -194,8 +194,21 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
       const b = await body() as {
         text?: string; evidence?: string; sourceChatId?: string;
         kind?: string; sourceType?: string; sourceDate?: string; sourceId?: string;
+        autoTriage?: boolean; confidence?: "high" | "medium" | "low";
+        uncertain?: boolean; major?: boolean; lowValue?: boolean; progressUpdate?: boolean;
+        dispositionHint?: import("../memory-triage.ts").TriageAction; reason?: string;
       } | null;
       if (!b) return json({ ok: false, msg: "请求体不是 JSON" }, 400);
+      if (b.autoTriage === true) {
+        const { ingestProjectMemoryItem } = await import("../memory-triage.ts");
+        const r = ingestProjectMemoryItem(e.role, b);
+        if (r.ok) {
+          try { await (await import("../memory.ts")).sweepCandidateReminders(); }
+          catch (err) { log("roles: 项目记忆分级处理后刷新提醒失败 " + err); }
+          (await import("../server.ts")).broadcastInbox("actions");
+        }
+        return out(r);
+      }
       return out(PM.createProjectCandidate(e.role.primaryProject, e.role.scope, {
         text: b.text, evidence: b.evidence, sourceChatId: b.sourceChatId, sourceRoleId: e.role.id,
         kind: b.kind, sourceType: b.sourceType, sourceDate: b.sourceDate, sourceId: b.sourceId,
@@ -230,7 +243,12 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
   if (req.method === "POST" && autoUndo) {
     const e = expertOf(autoUndo[1]);
     if (!e.ok) return out(e);
-    return out(PM.undoAutoDecision(e.role.primaryProject, e.role.scope, autoUndo[2]));
+    const res = PM.undoAutoDecision(e.role.primaryProject, e.role.scope, autoUndo[2]);
+    if (res.ok) {
+      try { (await import("../memory-triage.ts")).markTriageUndoneByAutoId(e.role.scope, autoUndo[2]); }
+      catch { /* 台账同步失败不阻断撤销 */ }
+    }
+    return out(res);
   }
   const projCandAct = p.match(/^\/api\/roles\/([\w-]+)\/project-candidates\/([\w-]+)\/(promote|dismiss)$/);
   if (req.method === "POST" && projCandAct) {

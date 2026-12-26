@@ -131,9 +131,30 @@ export function probeAgyCatalog(command: readonly string[], options: { enabled?:
 }
 
 const LEVEL_MAP: Record<string, AgyEffort> = { low: "low", medium: "medium", high: "high", xhigh: "xhigh", extra: "xhigh", max: "max" };
+const slugifyName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const stripVersionTokens = (s: string) => s.toLowerCase().replace(/\b\d+(?:\.\d+)*\b/g, " ").replace(/\s+/g, " ").trim();
 
-/** ~/.gemini/antigravity-cli/settings.json 里的 `model` 保存的是展示名（如 "Gemini 4 Carbon (Medium)"），
- *  反查成目录里的 { model, effort } 供派发框显示「默认（…）」 */
+function matchAgyModelFamily(models: readonly AgyModelEntry[], rawName: string): AgyModelEntry | undefined {
+  const lower = rawName.trim().toLowerCase();
+  if (!lower) return undefined;
+  const exact = models.find((m) => m.slug.toLowerCase() === lower || m.displayName.toLowerCase() === lower);
+  if (exact) return exact;
+  // settings.json 里常保留版本号（如 "Gemini 4 Neon"），而 `agy models` 展示名可能省略版本号（"Gemini Neon"，slug 为 gemini-4-neon）
+  const asSlug = slugifyName(rawName);
+  if (asSlug) {
+    const bySlug = models.find((m) => m.slug.toLowerCase() === asSlug);
+    if (bySlug) return bySlug;
+  }
+  const stripped = stripVersionTokens(rawName);
+  if (stripped) {
+    const hits = models.filter((m) => stripVersionTokens(m.displayName) === stripped);
+    if (hits.length === 1) return hits[0];
+  }
+  return undefined;
+}
+
+/** ~/.gemini/antigravity-cli/settings.json 里的 `model` 保存的是展示名（如 "Gemini 4 Carbon (Medium)" / "Gemini 4 Neon (XHigh)"），
+ *  反查成目录里的 { model, effort } 供派发框与默认回退使用 */
 export function readAgyCliDefaults(
   models: readonly AgyModelEntry[] = currentAgyCatalog().models,
   file = join(process.env.HOME || homedir(), ".gemini", "antigravity-cli", "settings.json"),
@@ -143,12 +164,12 @@ export function readAgyCliDefaults(
     const raw = JSON.parse(readFileSync(file, "utf8")) as { model?: unknown };
     const saved = typeof raw.model === "string" ? raw.model.trim() : "";
     if (!saved) return {};
-    const exact = models.find((m) => m.slug === saved || m.displayName.toLowerCase() === saved.toLowerCase());
+    const exact = matchAgyModelFamily(models, saved);
     if (exact) return { model: exact.slug, ...(exact.defaultEffort ? { effort: exact.defaultEffort } : {}) };
     const suffixMatch = saved.match(/^(.+?)\s*\((Low|Medium|High|XHigh|Extra|Max)\)\s*$/i);
     if (suffixMatch) {
-      const baseName = suffixMatch[1]!.trim().toLowerCase(), eff = LEVEL_MAP[suffixMatch[2]!.toLowerCase()];
-      const family = models.find((m) => m.displayName.toLowerCase() === baseName);
+      const eff = LEVEL_MAP[suffixMatch[2]!.toLowerCase()];
+      const family = matchAgyModelFamily(models, suffixMatch[1]!);
       if (family) return { model: family.slug, ...(eff && family.efforts.includes(eff) ? { effort: eff } : {}) };
     }
     const rawSlugMatch = saved.match(SUFFIX_RE);

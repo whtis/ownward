@@ -220,3 +220,79 @@ code.nx-td-mono { padding: 1px 5px; border-radius: 4px; background: var(--surfac
   background: var(--surface-1); border: 1px solid var(--border-default); border-radius: var(--radius-control);
 }
 .nx-td-follow { flex-basis: 100%; min-width: 0; }
+
+/* 会话看板：并排比较当前阶段、责任人和更新时间。窄屏把责任人与时间移到同一行。 */
+.nx-td-board { font-size: 13px; }
+.nx-td-board-filter, .nx-td-board-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-variant-numeric: tabular-nums; }
+.nx-td-board-filter button:last-child { margin-left: auto; }
+.nx-td-board-filter button[aria-pressed="true"] { color: var(--text-primary); background: var(--surface-hover); font-weight: 600; }
+.nx-td-board-filter button span { margin-left: 4px; }
+.nx-td-board-summary { gap: 4px 12px; padding: 0 8px; font-size: 12px; color: var(--text-secondary); }
+.nx-td-board-summary strong { color: var(--text-primary); font-weight: 500; }
+.nx-td-board-summary > span:last-child { margin-left: auto; }
+.nx-td-board-group { border-top: 1px solid var(--border-subtle); padding-top: 6px; }
+.nx-td-board-parent, .nx-td-board-row {
+  width: 100%; border: 0; background: transparent; border-radius: var(--radius-row); color: var(--text-secondary);
+  text-align: left; font: inherit; cursor: pointer; align-items: center; min-height: 44px; padding: 8px; gap: 12px;
+}
+.nx-td-board-parent { display: flex; font-size: 12px; }
+.nx-td-board-parent span { margin-left: auto; flex: none; }
+.nx-td-board-row { display: grid; grid-template-columns: minmax(76px, 10%) minmax(0, 1fr) minmax(112px, 22%) auto 14px; line-height: 1.5; }
+.nx-td-board-parent:hover, .nx-td-board-row:hover { background: var(--surface-hover); }
+.nx-td-board-parent:focus-visible, .nx-td-board-row:focus-visible { outline: 2px solid var(--focus-ring); }
+.nx-td-board-body { display: grid; gap: 2px; min-width: 0; font-size: 12px; }
+.nx-td-board-parent strong, .nx-td-board-body > *, .nx-td-board-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-td-board-body strong { color: var(--text-primary); font-size: 13px; font-weight: 500; }
+.nx-td-board-owner, .nx-td-board-at, .nx-td-board-state { font-size: 12px; }
+.nx-td-board-at { font-variant-numeric: tabular-nums; min-width: 82px; text-align: right; }
+.nx-td-board-state { font-weight: 600; }
+.nx-td-board-row[data-state="waiting"] .nx-td-board-state { color: var(--attention-ink); }
+.nx-td-board-row[data-state="failed"] .nx-td-board-state { color: var(--danger); }
+.nx-td-board-row[data-state="running"] .nx-td-board-state { color: var(--accent); }
+.nx-td-board-row[data-state="review"] .nx-td-board-state { color: var(--text-primary); }
+@media (max-width: 760px) {
+  .nx-td-board-filter .nx-btn.sm { min-height: 44px; }
+  .nx-td-board-summary > span:last-child { margin-left: 0; }
+  .nx-td-board-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 8px; }
+  .nx-td-board-body { grid-column: 1 / -1; grid-row: 2; }
+  .nx-td-board-owner { grid-column: 2; }
+  .nx-td-board-at { grid-column: 3; min-width: 0; }
+  .nx-td-board-go { display: none; }
+  .nx-td-board-body > * { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
+}
+@media (max-width: 640px) {
+  .nx-td-view { max-width: 100%; flex-wrap: wrap; }
+  .nx-today .nx-td-board { padding: 10px 8px; }
+  .nx-td-board-filter .nx-btn.sm { padding: 4px 8px; }
+}
+
+/* 看板的队列与状态筛选独立，收起后仍显示占用和异常。 */
+.nx-dq { padding: 8px; border-block: 1px solid var(--border-subtle); font-size: 12.5px; color: var(--text-secondary); }
+.nx-dq-bar, .nx-dq-controls, .nx-dq-actions, .nx-dq-target { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.nx-dq-bar { font-variant-numeric: tabular-nums; }
+.nx-dq-controls, .nx-dq-form .nx-btn.primary { margin-left: auto; }
+.nx-dq p { margin: 8px 0; }
+.nx-dq-form { display: grid; gap: 8px; margin-top: 12px; }
+.nx-dq select, .nx-dq input:not([type=checkbox]), .nx-dq textarea {
+  min-width: 0; max-width: 100%; padding: 5px 8px; color: var(--text-primary); font: inherit; font-size: 13px;
+  border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2);
+}
+.nx-dq-target select:first-child { flex: 0 1 190px; }
+.nx-dq-target input, .nx-dq-target select:nth-child(2) { flex: 1 1 180px; }
+.nx-dq textarea { resize: vertical; min-height: 72px; line-height: 1.5; }
+.nx-dq-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border-subtle); }
+.nx-dq-content { overflow-wrap: anywhere; }
+.nx-dq-content summary { font-size: 13px; font-weight: 500; color: var(--text-primary); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-dq-content details > div { white-space: pre-wrap; padding: 6px 0; }
+.nx-dq-content small { font-size: 12px; }
+.nx-dq-actions { max-width: 240px; }
+.nx-dq-error { color: var(--danger); overflow-wrap: anywhere; }
+.nx-dq-wait { color: var(--attention-ink); }
+@media (max-width: 680px) {
+  .nx-dq .nx-btn.sm, .nx-dq select, .nx-dq input:not([type=checkbox]), .nx-dq label { min-height: 44px; }
+  .nx-dq label { display: inline-flex; align-items: center; gap: 6px; }
+  .nx-dq-controls { margin-left: 0; }
+  .nx-dq-target select:first-child { flex: 1 1 100%; }
+  .nx-dq-row { grid-template-columns: auto minmax(0, 1fr); }
+  .nx-dq-actions { grid-column: 1 / -1; justify-self: end; }
+}

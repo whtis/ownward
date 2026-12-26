@@ -7,6 +7,9 @@ struct AssistantView: View {
     let client: OwnwardClient
     let openItem: (String) -> Void
     let openDispatch: () -> Void
+    let newChat: () -> Void
+    let handoff: (String) -> Void
+    @Environment(\.scenePhase) private var scenePhase
 
     @Environment(ApprovalCenter.self) private var approvals
     @State private var store: AssistantStore
@@ -20,17 +23,28 @@ struct AssistantView: View {
     @State private var uploading = 0
     @State private var importing = false
     @State private var scrollTrigger = 0
+    @State private var submittingReply = false
     @FocusState private var focused: Bool
 
-    init(client: OwnwardClient, focusKey: String, openItem: @escaping (String) -> Void, openDispatch: @escaping () -> Void) {
+    init(client: OwnwardClient, focusKey: String, justSent: Bool, openItem: @escaping (String) -> Void,
+         openDispatch: @escaping () -> Void, newChat: @escaping () -> Void, handoff: @escaping (String) -> Void) {
         self.client = client
+        self.newChat = newChat
+        self.handoff = handoff
         self.openItem = openItem
         self.openDispatch = openDispatch
-        _store = State(initialValue: AssistantStore(client: client, focusKey: focusKey))
+        _store = State(initialValue: AssistantStore(client: client, focusKey: focusKey, justSent: justSent))
     }
 
     private var pendingIds: Set<String> {
-        Set(approvals.pending.flatMap { [$0.taskId, $0.decision.sessionId] }.filter { !$0.isEmpty })
+        Set(approvals.pending.compactMap(\.workID))
+    }
+
+    private var requests: [PendingDecision] {
+        guard let thread = store.thread, let state = store.state else {
+            return approvals.items.filter { $0.decision.workItemId == .item("as:" + store.focusKey) }
+        }
+        return approvals.items.filter { assistantOwns($0.decision, thread: thread, state: state) }
     }
 
     var body: some View {
@@ -46,7 +60,6 @@ struct AssistantView: View {
             }
             if let st = store.state, let thread = store.thread {
                 conversation(thread, state: st)
-                    .safeAreaBar(edge: .bottom) { composer(thread, state: st) }
                     .toolbar { heading(thread, state: st) }
             } else if store.state != nil {
                 ContentUnavailableView(tr("找不到这个会话", "Chat unavailable"), systemImage: "bubble.left",
@@ -58,11 +71,29 @@ struct AssistantView: View {
             }
         }
         .background(OW.bg)
+        .safeAreaBar(edge: .bottom) {
+            if !requests.isEmpty {
+                ScrollView { InlineRequests(items: requests) }
+                    .frame(maxHeight: 240).background(.ultraThinMaterial)
+            } else if let st = store.state, let thread = store.thread {
+                composer(thread, state: st)
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toast($store.notice)
         .actionToast($store.actionToast)
         .onChange(of: pendingIds, initial: true) { _, ids in store.pendingIds = ids }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { store.cancelHandoff() } }
+        .onDisappear { store.cancelHandoff() }
+        .onChange(of: focused) { _, editing in if editing { store.cancelHandoff() } }
+        .onChange(of: submittingReply ? nil : store.handoffTarget) { _, target in
+            guard let target else { return }
+            store.cancelHandoff()
+            guard scenePhase == .active, requests.isEmpty, reply.isEmpty, images.isEmpty,
+                  uploads.isEmpty, uploading == 0, !importing, !focused else { return }
+            handoff(target)
+        }
         .poll(id: store.focusKey) { await store.refresh(); return store.pollInterval }
         .onChange(of: photos) { _, items in
             guard !items.isEmpty else { return }
@@ -80,7 +111,7 @@ struct AssistantView: View {
     @ToolbarContentBuilder private func heading(_ thread: AssistantThread, state st: AssistantState) -> some ToolbarContent {
         let state = asThreadState(thread, st, task: taskLookup(from: store.work))
         let archived = isThreadArchived(thread, st)
-        let canArchive = store.workAvailable && canArchiveThread(thread, status: state, work: store.work, pending: pendingIds)
+        let canArchive = requests.isEmpty && store.workAvailable && canArchiveThread(thread, status: state, work: store.work, pending: pendingIds)
         let shift = threadShiftTaskId(thread)
         ToolbarItem(placement: .principal) {
             VStack(spacing: 1) {
@@ -232,6 +263,15 @@ struct AssistantView: View {
     private func send(_ key: String) async {
         let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !store.sending, uploading == 0, !text.isEmpty || !images.isEmpty || !uploads.isEmpty else { return }
+        if resetsAssistantContext(text, hasAttachments: !images.isEmpty || !uploads.isEmpty) {
+            store.cancelHandoff()
+            reply = ""
+            focused = false
+            newChat()
+            return
+        }
+        submittingReply = true
+        defer { submittingReply = false }
         let cid = retry.key(text: text, images: images.map(\.id), uploadScope: uploadScope, uploads: uploads, engine: engine)
         guard await store.send(text, cid: cid, threadId: key, engine: engine, images: images.map(\.payload),
                                uploadScope: uploads.isEmpty ? nil : uploadScope) else { return }

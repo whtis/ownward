@@ -44,6 +44,7 @@ struct EngineTupleSheet: View {
     @State private var catalogEfforts: [String: [String]] = [:]
     @State private var catalogHandoffModels: [String: String] = [:]
     @State private var catalogDefaultModels: [String: String] = [:]
+    @State private var catalogDefaultEfforts: [String: String] = [:]
     @State private var catalogCliDefaultModels: [String: String] = [:]
     @State private var catalogCliDefaultEfforts: [String: String] = [:]
     @State private var catalogDisplayNames: [String: [String: String]] = [:]
@@ -124,17 +125,30 @@ struct EngineTupleSheet: View {
         return workProviderEfforts(p, model: m)
     }
 
-    /// 仅返回引擎 / 模型明确声明的真实默认思考深度，未声明时返回空串，绝不猜测。
+    /// 切到该引擎时默认选中的真实模型（Ownward 引擎默认 > CLI 本机默认 > 实时目录首项）
+    private func preferredDefaultModelFor(_ p: String) -> String {
+        guard !p.isEmpty else { return "" }
+        let mList = modelsFor(p)
+        if let defM = catalogDefaultModels[p], !defM.isEmpty, (mList.isEmpty || mList.contains(defM)) { return defM }
+        if let cliM = catalogCliDefaultModels[p], !cliM.isEmpty { return cliM }
+        if let hm = catalogHandoffModels[p], !hm.isEmpty, (mList.isEmpty || mList.contains(hm)) { return hm }
+        return mList.first ?? workProviderDefaultModel(p)
+    }
+
+    /// 仅返回引擎 / 模型明确声明的真实默认思考深度（Ownward 引擎默认 > CLI 配置 > 模型目录），未声明时返回空串，绝不猜测。
     private func knownDefaultEffortFor(_ p: String, model m: String) -> String {
         guard !p.isEmpty else { return "" }
         let allowed = effortsFor(p, model: m)
         guard !allowed.isEmpty else { return "" }
+        let defModel = catalogDefaultModels[p] ?? ""
+        let defEff = catalogDefaultEfforts[p] ?? ""
+        if (m.isEmpty || defModel.isEmpty || defModel == m), !defEff.isEmpty, allowed.contains(defEff) { return defEff }
         let cliModel = catalogCliDefaultModels[p] ?? ""
         let cliEff = catalogCliDefaultEfforts[p] ?? ""
         let cliMatches = p != "agy" || m.isEmpty || cliModel.isEmpty || cliModel == m
         if cliMatches, !cliEff.isEmpty, allowed.contains(cliEff) { return cliEff }
         let effModel = m.isEmpty
-            ? (p == "codex" ? (catalogDefaultModels["codex"] ?? catalogModels["codex"]?.first ?? "") : cliModel)
+            ? (defModel.isEmpty ? (cliModel.isEmpty ? (catalogModels[p]?.first ?? "") : cliModel) : defModel)
             : m
         if let modelDef = modelDefaultEffortsByProvider[p]?[effModel], !modelDef.isEmpty, allowed.contains(modelDef) {
             return modelDef
@@ -214,9 +228,6 @@ struct EngineTupleSheet: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(tr("2. 模型 (Model)", "2. Model")).font(.owLabel).foregroundStyle(OW.textDim)
                             VStack(spacing: 0) {
-                                if allowEmptyModelEffort {
-                                    modelOptionRow(value: "", label: tr("默认模型（跟随 CLI）", "Default model (CLI)"))
-                                }
                                 ForEach(models, id: \.self) { m in
                                     modelOptionRow(value: m, label: displayNameFor(provider, model: m))
                                 }
@@ -347,15 +358,16 @@ struct EngineTupleSheet: View {
             return
         }
         if isDraft {
-            model = ""
-            effort = knownDefaultEffortFor(next, model: "")
+            model = preferredDefaultModelFor(next)
+            effort = knownDefaultEffortFor(next, model: model)
         } else if next == currentSessionProvider, let s = sessionState {
             model = s.model ?? ""
             effort = s.effort ?? ""
         } else {
             let mList = modelsFor(next)
-            let defM = catalogHandoffModels[next] ?? workProviderHandoffModel(next)
-            model = mList.contains(defM) ? defM : (mList.first ?? defM)
+            let defM = preferredDefaultModelFor(next)
+            let fallbackM = workProviderHandoffModel(next)
+            model = !defM.isEmpty ? defM : (mList.first ?? fallbackM)
             effort = knownDefaultEffortFor(next, model: model)
         }
     }
@@ -391,6 +403,9 @@ struct EngineTupleSheet: View {
                 }
                 if let dm = sec["defaultModel"]?.stringValue, !dm.isEmpty {
                     catalogDefaultModels[p] = dm
+                }
+                if let de = (sec["defaultEffort"]?.stringValue ?? sec["handoffEffort"]?.stringValue), !de.isEmpty {
+                    catalogDefaultEfforts[p] = de
                 }
                 if case .object(let cd) = sec["cliDefault"] {
                     if let cm = cd["model"]?.stringValue, !cm.isEmpty { catalogCliDefaultModels[p] = cm }
@@ -437,6 +452,9 @@ struct EngineTupleSheet: View {
                 if let dm = cdx["defaultModel"]?.stringValue, !dm.isEmpty {
                     catalogDefaultModels["codex"] = dm
                 }
+                if let de = (cdx["defaultEffort"]?.stringValue ?? cdx["handoffEffort"]?.stringValue), !de.isEmpty {
+                    catalogDefaultEfforts["codex"] = de
+                }
                 if let hm = cdx["handoffModel"]?.stringValue, !hm.isEmpty {
                     catalogHandoffModels["codex"] = hm
                 }
@@ -446,8 +464,11 @@ struct EngineTupleSheet: View {
                 }
             }
             catalogLoaded = true
-            if !effortTouched && providerSwitched && !provider.isEmpty && effort.isEmpty {
-                effort = knownDefaultEffortFor(provider, model: model)
+            if providerSwitched && !provider.isEmpty {
+                if model.isEmpty { model = preferredDefaultModelFor(provider) }
+                if !effortTouched && effort.isEmpty {
+                    effort = knownDefaultEffortFor(provider, model: model)
+                }
             }
         }
     }
@@ -465,7 +486,7 @@ struct EngineTupleSheet: View {
 
         case .session(let s, let store):
             let curProv = agentProvider(s)
-            let effModel = (!allowEmptyModelEffort && model.isEmpty) ? workProviderHandoffModel(provider) : model
+            let effModel = (!allowEmptyModelEffort && model.isEmpty) ? (preferredDefaultModelFor(provider).isEmpty ? workProviderHandoffModel(provider) : preferredDefaultModelFor(provider)) : model
             // 按界面当前选中值原样提交，不背着界面静默替换未展示的档位
             let outcome = await store.handoff(
                 to: provider,

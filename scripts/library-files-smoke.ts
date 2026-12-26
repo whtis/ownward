@@ -52,6 +52,27 @@ async function download(c: Cdp, name: string) {
   assert.equal(digest, await hash(join(root, name)));
   console.log("SHA-256 OK", name, statSync(dest).size, digest.slice(0, 12));
 }
+
+// DOM 冒烟只验证状态。在真实布局里还要确保列表和分割条让出整列、全局导航不动。
+async function checkSidebar(c: Cdp, main: string, mobile: boolean) {
+  if (mobile) {
+    assert.equal(await c.ev('!!document.querySelector(".lib-page .nx-sidebar-toggle, .lib-body .nx-split-handle")'), false);
+    return;
+  }
+  const measure = () => c.ev<Record<"rail" | "side" | "body" | "main" | "handle", number>>(`(() => {
+    const width = selector => document.querySelector(selector)?.offsetWidth || 0;
+    return { rail: width(".nx-slim-rail"), side: width("#lib-sidebar"), body: width(".lib-body"),
+      main: width("${main}"), handle: width(".lib-body .nx-split-handle") };
+  })()`);
+  const before = await measure();
+  assert(before.rail > 0 && before.side > 0 && before.handle > 0 && before.main > 0);
+  assert.equal(before.side + before.main, before.body);
+  await click(c, '[data-act="collapse-library-nav"]');
+  assert.deepEqual(await measure(), { ...before, main: before.body, side: 0, handle: 0 });
+  await click(c, '[data-act="expand-library-nav"]');
+  assert.deepEqual(await measure(), before);
+}
+
 async function open(mobile: boolean) {
   const c = await launchCdp();
   tabs.push(c);
@@ -74,11 +95,14 @@ async function open(mobile: boolean) {
     return true;
   })()`), "note list");
   await wait(() => c.ev('document.body.innerText.includes("Hello from the original note")'), "note");
+  await checkSidebar(c, ".nt-main", mobile);
   await click(c, '[data-lib-tab="shares"]');
   await click(c, ".lib-sh-row");
   await wait(() => c.ev('document.querySelector(".lib-sh-title")?.innerText === "Library fixture"'), "share");
+  await checkSidebar(c, ".lib-sh-main", mobile);
   await click(c, '[data-lib-tab="files"]');
   await wait(() => c.ev('!!document.querySelector(".lib-files")'), "files");
+  await checkSidebar(c, ".lib-file-main", mobile);
   assert.equal(await c.ev('document.querySelectorAll(".lib-file-mobile").length'), 2);
   assert.equal(await c.ev('!!document.querySelector(".lib-file-mobile").offsetWidth'), mobile);
   assert.equal(await c.ev('document.querySelector(".lib-files").scrollWidth <= document.querySelector(".lib-files").clientWidth'), true);

@@ -16,7 +16,7 @@ export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", 
   { label: "next-assistant", path: "/?tab=work&item=assistant" },
   { label: "next-room-new", path: "/?tab=work&item=new:room" },
   { label: "next-work-library", path: "/?tab=work&item=work-library" },
-  { label: "next-today", path: "/?tab=today" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
+  { label: "next-today", path: "/?tab=today" }, { label: "next-board", path: "/?tab=today&todayView=board" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
   { label: "next-settings-general", path: "/?tab=settings&item=general" },
   { label: "next-settings-labs", path: "/?tab=settings&item=labs" },
   { label: "next-settings-status", path: "/?tab=settings&item=status" },
@@ -356,7 +356,7 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
           const shell = document.querySelector('.nx-shell');
           const rail = document.querySelector('.nx-rail.nx-sidebar');
           const box = rail?.querySelector('[data-work-sidebar]');
-          const desk = rail?.querySelector('.nx-desk-entry');
+          const desk = rail?.querySelector('.nx-start-chat');
           const filterBar = box?.querySelector('.nx-sb-filter-bar');
           return {
             railMode: shell?.getAttribute('data-rail') ?? null,
@@ -374,9 +374,9 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
         })()`);
         if (wideSb.railMode !== "wide" || wideSb.railWidth !== 248) errors.push(`桌面工作区未保持 248px 稳定宽侧栏（mode=${wideSb.railMode}, width=${wideSb.railWidth}）`);
         if (wideSb.legacyLink) errors.push("侧栏仍残留旧 work-library 跳页入口");
-        const hasMainName = wideSb.deskText.includes("主对话") || /\bMain\b/.test(wideSb.deskText);
-        if (!hasMainName || wideSb.deskText.includes("案头") || /\bDesk\b/.test(wideSb.deskText) || wideSb.hasDeskSub || wideSb.deskH > 40) {
-          errors.push(`主对话单行入口不符合规范（text=${wideSb.deskText}, h=${wideSb.deskH}, sub=${wideSb.hasDeskSub}）`);
+        const hasMainName = wideSb.deskText.includes("新建会话") || /New (session|chat)/i.test(wideSb.deskText);
+        if (!hasMainName || wideSb.deskText.includes("案头") || /\bDesk\b/.test(wideSb.deskText) || wideSb.hasDeskSub || wideSb.deskH <= 0 || wideSb.deskH > 40) {
+          errors.push(`新建会话单行入口不符合规范（text=${wideSb.deskText}, h=${wideSb.deskH}, sub=${wideSb.hasDeskSub}）`);
         }
         if (!wideSb.hasViewTrigger) errors.push("侧栏缺少统一的分组/范围下拉触发器");
         if (wideSb.hasOrphanReadAll || wideSb.filterOverflow || wideSb.filterBarH > 30) {
@@ -437,8 +437,7 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
       if (await cdp.ev<boolean>(exists(".nx-picker .nx-contact-s"))) return true;
       if (Date.now() >= nextTryAt && !await cdp.ev<boolean>(exists(".nx-picker"))) {
         if (phone) {
-          // NewShortcut 在 pickerOpen 为 true 时幂等忽略重复按键；挂载竞态下安全重派直到弹窗出现
-          await cdp.ev("document.body?.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }))");
+          await click('.nx-draft [data-act="choose-role"]');
         } else {
           await click(".nx-new-btn");
         }
@@ -454,9 +453,11 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
       const phone = size.width <= 640;
       await cdp.open(`${base}/?tab=work&item=work-library`, { ...size, waitMs: 120 });
       if (!await ready(`new URLSearchParams(location.search).get('tab') === 'work' && new URLSearchParams(location.search).get('item') === 'assistant' && !document.querySelector('[data-act="work-library"]') && !!document.querySelector('.nx-shell') && ${phone ? exists(".nx-bar") : "document.querySelector('.nx-shell')?.getAttribute('data-rail') === 'wide'"}`)) {
-        errors.push("旧 work-library 书签未规范化回主对话或未保持宽侧栏");
+        errors.push("旧 work-library 书签未规范化回新建会话或未保持宽侧栏");
       }
-      // 手机在主助手详情页收起了导航与新建浮钮；待外壳挂载稳定后走键盘入口并在未弹出时限次重派。
+      if (!await ready(exists(".nx-as-new textarea")) || await cdp.ev(exists(".nx-bento-grid"))) errors.push("新建页没有直接显示独立输入框");
+      if (!phone && !await ready(exists(".nx-sidebar .nx-start-chat"))) errors.push("缺少新建会话入口");
+      // 手机端用输入框上方的选角色按钮，桌面同时验证独立的指定角色入口。
       if (!await openNewPicker(phone)) errors.push("新建联系人选择器未打开");
       else {
         const centered = await cdp.ev<boolean>(`(() => {
@@ -496,9 +497,31 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
       await cdp.open(`${base}/?tab=calendar&date=2026-11-18&calendarView=month`, { ...size, waitMs: 120 });
       if (!await ready(`${exists('.nx-cal-grid.month')} && new URLSearchParams(location.search).get('tab') === 'today' && new URLSearchParams(location.search).get('todayView') === 'calendar' && new URLSearchParams(location.search).get('date') === '2026-11-18'`)) errors.push("旧日历书签未保留月视图和日期");
       if (!await click('.nx-td-view [data-view="todos"]') || !await ready(exists('.nx-td-layout'))) errors.push("今日未切到待办");
+      if (!await click('.nx-td-view [data-view="board"]') || !await ready(exists('#nx-td-board'))) errors.push("今日未切到会话看板");
+      if (phone && await cdp.ev(exists(".nx-fab"))) errors.push("会话看板仍有浮钮遮挡会话");
+      if (!await click('.nx-dq button[aria-expanded="false"]') || !await ready(exists(".nx-dq-form textarea"))) {
+        errors.push("派发队列未加载或无法展开");
+      } else {
+        const inside = await cdp.ev<boolean>(`[...document.querySelectorAll('.nx-dq :is(button, input, select, textarea)')].every(el => {
+          const rect = el.getBoundingClientRect();
+          return !rect.width || (rect.left >= -1 && rect.right <= innerWidth + 1);
+        })`);
+        if (!inside) errors.push("派发队列有按钮或输入框超出屏幕");
+        if (!await click('.nx-dq button[aria-expanded="true"]') || !await ready("!document.querySelector('.nx-dq-form')")) errors.push("派发队列无法收起");
+      }
+      if (!await click('.nx-board-tools > button[aria-expanded="false"]') || !await ready(exists(".nx-compare textarea"))) {
+        errors.push("双方案未加载或无法展开");
+      } else {
+        const fits = await cdp.ev<boolean>(`[...document.querySelectorAll('.nx-compare :is(button, input, select, textarea)')].every(el => {
+          const box = el.getBoundingClientRect();
+          return !box.width || (box.left >= -1 && box.right <= innerWidth + 1);
+        })`);
+        if (!fits) errors.push("双方案控件超出屏幕");
+        if (!await click('.nx-board-tools > button[aria-expanded="true"]') || !await ready("!!document.querySelector('.nx-compare[hidden]') && !" + exists(".nx-compare textarea"))) errors.push("双方案无法收起");
+      }
       if (!await click('.nx-td-view [data-view="calendar"]') || !await ready(exists('.nx-cal-grid.week'))) errors.push("今日未切到默认周视图");
       if (phone) {
-        if (!await ready(`JSON.stringify([...document.querySelectorAll('.nx-bar .nx-bar-item')].filter(el => el.getClientRects().length).map(el => el.dataset.navKey)) === '["work","today","chat"]'`)) errors.push("手机底栏不是工作、今日、对话三项");
+        if (!await ready(`JSON.stringify([...document.querySelectorAll('.nx-bar .nx-bar-item')].filter(el => el.getClientRects().length).map(el => el.dataset.navKey)) === '["work","today","chat"]'`)) errors.push("手机底栏不是会话、今日、新会话三项");
         if (!await ready(exists('.nx-m-more .nx-more-btn')) || !await click('.nx-m-more .nx-more-btn') || !await ready(exists('.nx-m-more [data-key="roles"]')) || !await click('.nx-m-more [data-key="roles"]')) errors.push("手机更多菜单缺少角色入口");
       } else if (!await ready(exists('.nx-rail [aria-keyshortcuts="3"][data-nav-key="roles"]')) || !await click('.nx-rail [aria-keyshortcuts="3"][data-nav-key="roles"]')) errors.push("桌面轨第三项不是角色");
       if (!await ready(exists('.nx-roles-directory input[type="search"]'))) errors.push("角色导航未打开独立角色目录");
@@ -540,7 +563,7 @@ if (import.meta.main) {
     }
     for (const { width, errors } of await navigationChecks(base)) {
       if (errors.length) { failed++; console.log(`   失败 · 导航 @${width} · ${errors.join("；")}`); }
-      else console.log(`   通过 · 导航 @${width}（角色、今日待办、旧日历）`);
+      else console.log(`   通过 · 导航 @${width}（角色、今日总览、会话看板、旧日历）`);
     }
     // 角色布局桌面 / 平板 / 手机档：拿一件真实会话类的事，验证默认关闭和手动浮层。
     const layoutPath = await smokeSessionItem(base);

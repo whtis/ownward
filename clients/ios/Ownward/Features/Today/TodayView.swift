@@ -1,4 +1,4 @@
-// 「今日」（原收件箱）：口径与 web today/ 一致——只放非任务类的「需要你处理」，审批只走胶囊条与工作页。
+// 「今日」总览显示非任务类待办，跨日工作与请求汇入会话看板。
 // 定时任务读 /api/shifts，待审草稿读 /api/report-drafts，PR 从工作列表提取。
 // 会议单独走 /api/calendar/today，lark-cli 没配时要等超时，不能拖住主栏。
 // 加载失败要和「空」分开：任一来源没拿到，页头不说「都处理完了」。
@@ -19,6 +19,9 @@ final class TodayStore {
     var stewards: [StewardInfo] = []
     private let workOrder = WorkSnapshotOrder(polling: true)
     var workItems: [WorkItem] = []
+    var pinned: [PinnedSession] = []
+    var boardError: String?
+    var boardLoaded = false
     var shifts: [ShiftJobItem] = []
     var reportDrafts: [ReportDraftSummary] = []
     var busyShiftIds: Set<String> = []
@@ -39,20 +42,37 @@ final class TodayStore {
         loadedOnce && !failed && visibleActions.isEmpty && attention.isEmpty && reportDrafts.isEmpty && activeShifts.isEmpty
     }
 
+    func refreshBoard() async {
+        let request = workOrder.beginRequest()
+        do {
+            let work = try await client.workItems()
+            guard !Task.isCancelled else { return }
+            switch workOrder.receive(work, request: request) {
+            case .apply:
+                workItems = work.items
+                pinned = work.pinned ?? []
+            case .unchanged: break
+            case .confirmed, .ignore: return
+            }
+            boardLoaded = true
+            boardError = nil
+        } catch {
+            if workOrder.isCurrent(request), !Task.isCancelled { boardError = error.userMessage }
+        }
+    }
+
     func refresh() async {
         seq += 1
         let my = seq
-        let request = workOrder.beginRequest()
         if timezone == nil, let s = try? await client.state() { timezone = s.timezone }
         async let a = attempt { try await client.actions() }
         async let at = attempt { try await client.attention() }
         async let g = try? await client.goals()
         async let st = try? await client.stewards()
-        async let wi = try? await client.workItems()
+        async let wi: Void = refreshBoard()
         async let sh = try? await client.shifts()
         async let dr = try? await client.reportDrafts()
-        let (ra, rat, rg, rst, rwi, rsh, rdr) = await (a, at, g, st, wi, sh, dr)
-        if let rwi, !Task.isCancelled, workOrder.receive(rwi, request: request) == .apply { workItems = rwi.items }
+        let (ra, rat, rg, rst, _, rsh, rdr) = await (a, at, g, st, wi, sh, dr)
         guard my == seq else { return }   // 其他接口没有版本号，仍按本地请求顺序
         var errs: [String: String] = [:]
         switch ra { case .success(let v): actions = v; case .failure(let e): actions = []; errs["actions"] = e.userMessage }
@@ -130,6 +150,9 @@ struct TodayView: View {
     let client: OwnwardClient
     let openRoute: (Route) -> Void
     let openSettings: () -> Void
+    let openBoardRoute: (Route) -> Void
+    @State private var boardOpen = false
+    @State private var boardFilter: BoardFilter = .active
     var initialDraftKey: String? = nil
     var onDraftConsumed: () -> Void = {}
     @State private var store: TodayStore
@@ -156,10 +179,12 @@ struct TodayView: View {
         client: OwnwardClient,
         openRoute: @escaping (Route) -> Void,
         openSettings: @escaping () -> Void,
+        openBoardRoute: @escaping (Route) -> Void,
         initialDraftKey: String? = nil,
         onDraftConsumed: @escaping () -> Void = {}
     ) {
         self.client = client; self.openRoute = openRoute; self.openSettings = openSettings
+        self.openBoardRoute = openBoardRoute
         self.initialDraftKey = initialDraftKey; self.onDraftConsumed = onDraftConsumed
         _store = State(initialValue: TodayStore(client: client))
     }
@@ -204,7 +229,7 @@ struct TodayView: View {
         }
     }
 
-    var body: some View {
+    private var overview: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header
@@ -499,6 +524,23 @@ struct TodayView: View {
             .padding(.top, 4)
             .owAnimation(.snappy, value: store.actions)
         }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker(tr("今日视图", "Today view"), selection: $boardOpen) {
+                Text(tr("总览", "Overview")).tag(false)
+                Text(tr("会话看板", "Session board")).tag(true)
+            }
+            .pickerStyle(.segmented).padding(.horizontal, 16).padding(.vertical, 6)
+
+            if boardOpen {
+                SessionBoardView(store: store, filter: $boardFilter, open: openBoardRoute)
+            } else {
+                overview
+                    .refreshable { Haptics.tap(); async let m: Void = store.refreshMeetings(); await store.refresh(); await m }
+            }
+        }
         .background(OW.bg)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -532,7 +574,6 @@ struct TodayView: View {
             onDraftConsumed()
             openDraft(jobId: jobId, date: date)
         }
-        .refreshable { Haptics.tap(); async let m: Void = store.refreshMeetings(); await store.refresh(); await m }
         .poll(id: "today-meetings") { await store.refreshMeetings(); return .seconds(300) }
         .poll(id: "today") { await store.refresh(); return .seconds(60) }
         .task {
@@ -941,7 +982,7 @@ private struct TodayActionCard: View {
     }
 }
 
-private struct SectionErrorRow: View {
+struct SectionErrorRow: View {
     let text: String
     var body: some View {
         HStack(spacing: 8) {

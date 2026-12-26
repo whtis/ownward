@@ -39,6 +39,8 @@ const owners: Record<string, readonly string[]> = {
   dismissProjectCandidates: ["project-memory.ts", roles],
   // 今日审核复用角色操作。统一审核写入只允许在人机路由内发起，不能被定时任务或 MCP 调用。
   applyMemoryReview: [review, today],
+  undoMemoryTriageEntry: ["memory-triage.ts", today, "cli.ts"],
+  triagePendingCandidates: ["memory-triage.ts", today, "cli.ts"],
   confirmGoals: ["memory.ts", today],
   routeToday: [today, "workbench.ts"],
   undoAutoDecision: ["project-memory.ts", roles],

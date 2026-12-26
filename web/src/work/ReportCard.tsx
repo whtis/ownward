@@ -18,6 +18,7 @@ import type { WorkItem, WorkItemDetail, WorkItemDetailResponse } from "../types.
 import { Md } from "./bits.tsx";
 import { allVerifications, duplicateReplyIndex, leadOf, outcomeOf, prMetric, testMetric, type Metric } from "./card-model.ts";
 import { focusComposer } from "./Composer.tsx";
+import { PrStatus } from "./PrStatus.tsx";
 import { loadRepo, repoOf } from "./repo-state.ts";
 import { refreshSession, segLimit, session } from "../state/session.ts";
 
@@ -92,7 +93,8 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
   const stat = repo ? parseStatLine(repo.diffStat) : null;
   const edited = model ? new Set(model.segs.flatMap((s) => segmentEdits(model.msgs, s))).size : 0;
   const files: Metric | null = stat ? { key: "files", label: "文件", value: t("{0} 个文件", stat.files), add: stat.add, del: stat.del } : edited ? { key: "files", label: "文件", value: t("{0} 个文件", edited) } : null;
-  const metrics = [files, testMetric(vs, t), prMetric(repo?.pr, item.links?.prUrl, t)].filter((m): m is Metric => !!m);
+  // 仓库探测可以暂时失败，已有 PR 订阅时不能同时显示「PR 未开」。
+  const metrics = [files, testMetric(vs, t), item.prTracking?.length ? null : prMetric(repo?.pr, item.links?.prUrl, t)].filter((m): m is Metric => !!m);
   const prUrl = safeUrl(repo?.pr?.url || item.links?.prUrl || "");
   const canSeen = item.acts.includes("seen") && !item.seen;
   const latestDelivery = deliverInfo?.jobs?.[0] ?? null;
@@ -105,6 +107,7 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
         <span class="nx-spacer" />
         {task?.branch && <span class="mono nx-report-branch">{task.branch}</span>}
       </div>
+      {item.kind === "task" && <PrStatus rows={item.prTracking} prUrl={prUrl} busy={(item.collaboration?.ownColumn ?? item.column) !== "done"} />}
       {short ? <div class="nx-report-body nx-report-lead"><Md outputFiles text={short.lead} class="nx-doc" />{short.more && <button type="button" class="nx-act nx-report-full" onClick={toReply}>{t("看完整答复")} ↓</button>}</div>
         : body ? <Md outputFiles text={body} class="nx-report-body nx-doc" /> : <div class="nx-report-body nx-dim">{t("还没有结论")}</div>}
       {metrics.length > 0 && (

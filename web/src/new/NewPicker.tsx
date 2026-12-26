@@ -21,6 +21,7 @@ export function pickContact(c: Contact, keyboard = false) {
   closePicker();
   navigate({ tab: "work", item: draftItemId(c.key), view: null, drawer: null, turn: null });
   if (keyboard) keyboardPick.value = route.peek();
+  if (c.key === "assistant") queueMicrotask(() => dispatchEvent(new CustomEvent("nx-assistant-home")));
 }
 
 function ContactAv({ c }: { c: Contact }) {

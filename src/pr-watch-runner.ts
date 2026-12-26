@@ -5,10 +5,12 @@
 import { log, run as runCmd, type RunResult } from "./util.ts";
 import { loadTasks, updateTask, type WorkTask } from "./dispatch.ts";
 import { isArchived } from "./archived-sessions.ts";
-import { assertPrCursor, ciFailedText, diffPr, feedbackText, fromOwner, parseThreadKey, PR_FEEDBACK_LIMIT, type PrEvent, type PrSnapshot } from "./pr-watch.ts";
+import { latestChecks } from "./github-pr.ts";
+import { assertPrCursor, ciFailedText, diffPr, feedbackText, fromOwner, parseThreadKey, PR_FEEDBACK_LIMIT, type PrEvent, type PrObservation, type PrSnapshot, type PrTracking } from "./pr-watch.ts";
 
 type Run = (args: string[]) => Promise<RunResult>;
 const WATCH_DAYS = 14;
+const STALE_MS = 10 * 60_000; // 三轮巡检还没有成功时，提示到 GitHub 刷新核对。
 
 export function subscribe(taskId: string, key: string | null): void {
   if (!key) return;
@@ -37,10 +39,55 @@ export function subscribedKeys(tasks: readonly WorkTask[] = loadTasks()): Set<st
   return new Set(tasks.flatMap((t) => (t.subscriptions ?? []).filter((k) => watching(t, k))));
 }
 
+/** 没有明确的检查或评审请求时，仅说明订阅状态。已合并仍可订阅反馈，但不能再说在等。 */
+function observe(key: string, snap: PrSnapshot): PrObservation | undefined {
+  if (snap.state === "MERGED") return { state: "merged" };
+  if (snap.state === "CLOSED") return { state: "closed" };
+  if (snap.state !== "OPEN" || !snap.headRefOid) return;
+  const checks = snap.checks;
+  const failed = checks.find(c => ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"].includes(c.conclusion || c.state || ""));
+  const pending = checks.find(c => !c.conclusion && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "WAITING", "REQUESTED"].includes(c.status || c.state || ""));
+  const check = failed || pending;
+  if (check) {
+    const name = (check.name || check.context || "").replace(/\s+/g, " ").trim().slice(0, 100);
+    const run = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)(?:[/?#]|$)/i.exec(check.detailsUrl || check.targetUrl || "");
+    const runId = run && run[1].toLowerCase() === parseThreadKey(key)?.repo.toLowerCase() ? run[2] : null;
+    return { state: failed ? "failed" : "ci", ...(name ? { check: name } : {}), ...(runId ? { runId } : {}) };
+  }
+  if (snap.reviewDecision === "CHANGES_REQUESTED") return { state: "changes" };
+  if (!snap.isDraft && (snap.reviewDecision === "REVIEW_REQUIRED" || snap.reviewRequested)) return { state: "review" };
+  const results = checks.map(c => c.conclusion || c.state || "");
+  if (results.includes("SUCCESS") && results.every(r => ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(r))) return { state: "passed" };
+  return { state: "open" };
+}
+
+/** 工作台只读同一份订阅游标。过期、归档和手动退订都不承诺后续更新。 */
+export function prTracking(t: WorkTask, now: number): PrTracking[] {
+  const keys = new Set([...(t.subscriptions ?? []), ...Object.keys(t.subscribedAt ?? {}), ...Object.keys(t.threadSeen ?? {})]);
+  const rows: PrTracking[] = [];
+  for (const key of keys) {
+    const pr = parseThreadKey(key);
+    if (!pr || pr.repo.split("/").some(s => s === "." || s === "..")) continue;
+    const seen = t.threadSeen?.[key], obs = seen?.observation;
+    const checkedAt = Date.parse(seen?.at || "");
+    const active = t.subscriptions?.includes(key) && watching(t, key, now);
+    const terminal = obs?.state === "closed" || obs?.state === "merged";
+    const state = !active && !terminal ? "untracked" : !obs || !Number.isFinite(checkedAt) ? "checking" : obs.state;
+    const start = Date.parse(t.subscribedAt?.[key] ?? t.startedAt);
+    rows.push({
+      ...pr, state,
+      ...(Number.isFinite(checkedAt) ? { checkedAt } : {}),
+      ...(active && !terminal ? { staleAt: Math.min((checkedAt || start) + STALE_MS, start + WATCH_DAYS * 86_400_000) } : {}),
+      ...(state === "ci" || state === "failed" ? { check: obs?.check, runId: obs?.runId } : {}),
+    });
+  }
+  return rows;
+}
+
 export async function fetchPr(key: string, run: Run): Promise<PrSnapshot | null> {
   const k = parseThreadKey(key);
   if (!k) return null;
-  const v = await run(["gh", "pr", "view", k.number, "-R", k.repo, "--json", "state,url,headRefOid,baseRefName,statusCheckRollup"]);
+  const v = await run(["gh", "pr", "view", k.number, "-R", k.repo, "--json", "state,url,headRefOid,baseRefName,statusCheckRollup,reviewDecision,reviewRequests,isDraft"]);
   if (v.code !== 0) throw new Error(`gh pr view ${key}: ${(v.stderr || v.stdout).slice(0, 200)}`);
   const d = JSON.parse(v.stdout);
   // 评论 / 评审走 REST：gh pr view 给的作者把 [bot] 后缀去掉了、也不带账号类型，Copilot 这类机器人评审会被当成人（2026-11-03 实测）
@@ -64,7 +111,8 @@ export async function fetchPr(key: string, run: Run): Promise<PrSnapshot | null>
     rest(`pulls/${k.number}/comments`, "[.[] | {id, reviewId: .pull_request_review_id, user: .user.login, userType: .user.type, path, line, body, createdAt: .created_at, url: .html_url}]"),
   ]);
   if (comments.length + reviews.length + inline.length > PR_FEEDBACK_LIMIT) throw new Error(`PR 反馈超过 ${PR_FEEDBACK_LIMIT} 条，跳过整份快照`);
-  return { state: d.state, url: d.url, headRefOid: d.headRefOid, baseRefName: d.baseRefName, comments, reviews, inline, checks: d.statusCheckRollup ?? [] };
+  return { state: d.state, url: d.url, headRefOid: d.headRefOid, baseRefName: d.baseRefName, comments, reviews, inline, checks: d.statusCheckRollup ?? [],
+    reviewDecision: d.reviewDecision, reviewRequested: Array.isArray(d.reviewRequests) && d.reviewRequests.length > 0, isDraft: d.isDraft };
 }
 
 export interface WatchIO {
@@ -112,9 +160,11 @@ export async function watchOne(t: WorkTask, key: string, io: WatchIO): Promise<n
     if (!await deliver(await io.self(), false)) return 0;
     n++;
   }
-  const snap = await io.fetch(key);
+  const raw = await io.fetch(key);
   const fresh = active();
-  if (!snap || !fresh) return n;
+  if (!raw || !fresh) return n;
+  // 同名检查重跑后只看最近一次。证据和上下文不能各指向不同的一次运行。
+  const snap = { ...raw, checks: latestChecks(raw.checks) };
   const { events, seen } = diffPr(snap, fresh.threadSeen?.[key], Date.parse(fresh.subscribedAt?.[key] ?? fresh.startedAt));
   const feedback = events.find(ev => ev.kind === "feedback");
   const self = feedback ? await io.self() : "";
@@ -144,7 +194,7 @@ export async function watchOne(t: WorkTask, key: string, io: WatchIO): Promise<n
   // 游标和两类消息同一次落盘。关闭时等 Kernel 确认收到或持久排队，再自动退订。
   const inbox = [...(cur.threadInbox ?? []), ...context];
   io.patch(t.id, {
-    threadSeen: { ...cur.threadSeen, [key]: { ...seen, baselineAt: seen.baselineAt ?? at, at } },
+    threadSeen: { ...cur.threadSeen, [key]: { ...seen, baselineAt: seen.baselineAt ?? at, at, observation: observe(key, snap) } },
     ...(context.length ? { threadInbox: inbox.slice(-20) } : {}),
     ...(close && !seen.pendingOwner ? { subscriptions: cur.subscriptions!.filter(k => k !== key) } : {}),
   });

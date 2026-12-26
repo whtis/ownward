@@ -49,16 +49,10 @@ if (typeof window !== "undefined") effect(() => {
   if (sig || pendingDecisions.value.length) void refreshPending();
 });
 
-const livePendingIds = () => new Set([...(session.peek()?.dev?.pending || []).map((p) => p.decisionId), ...pendingDecisions.peek().filter((d) => d.kind === "signoff").map((d) => d.id)].filter(Boolean) as string[]);
-/** 这张卡的阶段还有没有用：会话还没载入（不知道）就当有用；载入的是它那个任务（decisionId = 任务号:requestId）而 pending 里没它了、
- *  或者载入的根本是别的任务（卡不在屏幕上），就没用了。卡还在 pending 里时留着，等会话刷新自然收走，不让按钮闪回可点 */
+// 父会话也能展示子任务的审批坞。按确切请求 ID 保留仍挂在任一队列的错误与已提交状态。
+const livePendingIds = () => new Set([...(session.value?.dev?.pending || []).map((p) => p.decisionId), ...pendingDecisions.peek().map((d) => d.id)].filter(Boolean) as string[]);
 function phaseStale(id: string): boolean {
-  const s = session.peek();
-  if (!s?.dev) return false;
-  // 拍板的 id 是 `${taskId}:action:${actionId}`，按最后一个冒号切不出任务号：只看它还在不在 pending 里
-  if (id.includes(":action:")) return !livePendingIds().has(id);
-  const task = id.slice(0, Math.max(0, id.lastIndexOf(":")));
-  return s.id !== task || !livePendingIds().has(id);
+  return !!session.peek()?.dev && !livePendingIds().has(id);
 }
 /** 清掉一张卡的阶段；提交中的不动（回包还要落） */
 function dropPhase(id: string) {
@@ -70,9 +64,8 @@ function dropPhase(id: string) {
 
 // 会话里已经不在 pending 的卡，阶段留着没用：清掉（提交中的留着，回包还要落）
 if (typeof window !== "undefined") effect(() => {
-  // 拍板不在会话 pending[] 里：还挂在 pendingDecisions 的那些阶段也留着（出错的提示不能 2s 后就被会话轮询冲掉）。
   // peek 不订阅：这个 effect 只该跟着会话变（订阅 pendingDecisions 会在每次 refreshPending 后把今日页刚答完的「已允许」冲掉）
-  const ids = new Set([...(session.value?.dev?.pending || []).map((p) => p.decisionId), ...pendingDecisions.peek().filter((d) => d.kind === "signoff").map((d) => d.id)].filter(Boolean) as string[]);
+  const ids = livePendingIds();
   const cur = cardPhases.peek(), keep: Record<string, CardPhase> = {};
   let changed = false;
   for (const [id, p] of Object.entries(cur)) { if (ids.has(id) || p.k === "submitting") keep[id] = p; else changed = true; }

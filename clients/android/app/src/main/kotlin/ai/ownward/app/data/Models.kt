@@ -387,6 +387,8 @@ data class Decision(
     val rememberLimit: String? = null,
     /** 派生字段（2026-11 起，服务端一处算）：question/signoff → false；rememberLimit=session 或命令任一段命中风险键表（git push / sudo / rm -rf …）→ true。老 daemon 不下发 = null，胶囊条退回只看 rememberLimit */
     val risky: Boolean? = null,
+    /** 缺省（旧版）允许按 session 归属。显式 null 表示共享 Runner 的原话题不可证，严禁猜测。 */
+    val workItemId: String? = "",
 )
 
 /** POST /api/decisions/:id 的回包；失败时 ApiException.body 里也是这个形状（409 带当时那条 decision） */
@@ -481,6 +483,9 @@ data class WorkRoomInfo(
 )
 
 @Serializable
+data class WorkFamily(val key: String = "")
+
+@Serializable
 data class WorkItem(
     val id: String,
     val kind: String = "task",      // task | thread | ask | pr
@@ -508,6 +513,8 @@ data class WorkItem(
     val acts: List<String> = emptyList(),
     val fromAssistant: Boolean? = null,
     val room: WorkRoomInfo? = null,
+    val decisionIds: List<String> = emptyList(),
+    val family: WorkFamily? = null,
 )
 
 @Serializable
@@ -621,6 +628,9 @@ data class WorkItemView(
     val final: String = "",
 )
 
+@Serializable
+data class AssistantThreadOrigin(val threadId: String = "")
+
 /** GET /api/work/items/:id（契约 WorkItemDetailResponse）：任务 / 线程有 item；as: / pr: 只有 card */
 @Serializable
 data class WorkItemDetailLite(
@@ -631,6 +641,7 @@ data class WorkItemDetailLite(
     val report: String = "",
     val thread: WorkThreadSlice? = null,
     val collaboration: CollaborationView? = null,
+    val assistantThread: AssistantThreadOrigin? = null,
 )
 
 // ---- 主助手（src/assistant.ts，GET /api/assistant） ----
@@ -955,14 +966,16 @@ data class ResumeInfo(
  *  Codex 按套餐（Pro 只有周）；label 已是「5h」「周」这种展示用短标签，resetsAt 是标准 ISO */
 @Serializable
 data class UsageWindow(
+    val group: String? = null,
     val label: String = "",
     val seconds: Long = 0,
-    val percent: Double = 0.0,
+    val percent: Double? = null,
     val resetsAt: String? = null,
 )
 
 @Serializable
 data class ProviderUsage(
+    val status: String? = null,
     val windows: List<UsageWindow> = emptyList(),
     val plan: String? = null,
     val fetchedAt: String? = null,
@@ -972,11 +985,13 @@ data class ProviderUsage(
 data class ProvidersUsage(
     val claude: ProviderUsage? = null,
     val codex: ProviderUsage? = null,
+    val agy: ProviderUsage? = null,
 ) {
     /** 会话是谁的引擎就取谁的额度；codebuddy 之类没有额度源返回 null */
     fun forProvider(providerId: String): ProviderUsage? = when (providerId) {
         "claude" -> claude
         "codex" -> codex
+        "agy" -> agy
         else -> null
     }
 }

@@ -79,20 +79,22 @@ describe("今日记忆审核：全局候选", () => {
     const path = work.slice(5);
     const long = "长".repeat(240);
     seed(path, template + "## [commitment] 长长…\n- 内容：" + long + "\n- 建议写入：../../evil.md\n\n"
-      + "## [preference] 直说\n- 建议写入：?\n\n## [fact] 事实\n- 建议写入：people.md\n");
-    const [a, b, c] = listMemoryReview().items;
+      + "## [preference] 直说\n- 建议写入：?\n\n## [decision] 决策\n- 建议写入：people.md\n\n## [fact] 事实\n- 建议写入：people.md\n");
+    const [a, b, c, d] = listMemoryReview().items;
     expect(a.text).toBe(long);
     expect(a.scope).toBe("");
     expect(a.suggested).toBe("commitments");
     expect(b.suggested).toBe("preferences");
     expect(c.suggested).toBeUndefined();
+    expect(d.suggested).toBe("facts");
     const result = await applyMemoryReview({ op: "accept", items: [
-      { id: a.id, target: a.suggested }, { id: b.id, target: b.suggested }, { id: c.id },
+      { id: a.id, target: a.suggested }, { id: b.id, target: b.suggested }, { id: c.id }, { id: d.id, target: d.suggested },
     ] });
     expect(result.ok).toBe(false);
-    expect(result.results.map(r => r.ok)).toEqual([true, true, false]);
+    expect(result.results.map(r => r.ok)).toEqual([true, true, false, true]);
     expect(read("memory/commitments.md")).toContain("- [ ] " + long);
     expect(read("memory/preferences.md")).toContain("- 直说");
+    expect(read("memory/facts.md")).toContain("- 事实");
     expect(listMemoryReview().items.map(i => i.id)).toEqual([c.id]);
     expect(existsSync(file("evil.md"))).toBe(false);
   });

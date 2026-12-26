@@ -9,7 +9,7 @@ import { GroupBlock } from "./ListRows.tsx";
 import { sidebarGroups } from "./sidebar-groups-model.ts";
 import { isArchivedNow } from "../role-workspace/store.ts";
 import { loadListAux, pinned } from "./task-actions.ts";
-import { pendingRequestedAtMap } from "./triage-model.ts";
+import { pendingRequestedAtMap, sidebarPendingProjection } from "./triage-model.ts";
 
 export function SidebarGroups({ item, selected, onItem, savedGroups }: {
   savedGroups?: { current: Record<string, boolean> };
@@ -22,14 +22,19 @@ export function SidebarGroups({ item, selected, onItem, savedGroups }: {
   useEffect(() => { afterFirstScreen(() => void loadListAux()); }, []);
   const board = workItems.value;
   // 归档只隐藏入口；当前会话由 WorkPage 保留，不能因 selected 的兜底行又回到未归档列表。
-  const visibleItem = (it: WorkItem) => !isArchivedNow(it.links?.sessionId || it.id, it.lastAt);
+  const roomsEnabled = roomsLabEnabled();
+  const visibleItem = (it: WorkItem) => {
+    const room = it.room || it.id.startsWith("room:");
+    return (!room || roomsEnabled) && !isArchivedNow(room ? it.id : it.links?.sessionId || it.id, it.lastAt);
+  };
   const reqAt = pendingRequestedAtMap(pendingDecisions.value);
+  const project = sidebarPendingProjection(pendingDecisions.value);
   const list = sidebarGroups(
-    (board?.items || []).filter(visibleItem),
-    item && visibleItem(item) ? item : null,
+    (board?.items || []).filter(visibleItem).map(project),
+    item && visibleItem(item) ? project(item) : null,
     pinned.value,
     reqAt,
-    { isArchived: isArchivedNow, roomsEnabled: roomsLabEnabled() },
+    { isArchived: isArchivedNow, roomsEnabled },
   );
   return <>
     <div role="status" aria-live="polite">

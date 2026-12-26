@@ -30,6 +30,24 @@ export const LLM_MODEL_PROVIDER: Readonly<Record<string, string>> = {
   "/llm/codebuddyModel": "codebuddy",
 };
 
+export interface ProviderDefaultFieldMeta {
+  provider: string;
+  kind: "model" | "effort";
+  modelPointer: string;
+  effortPointer: string;
+}
+
+export const PROVIDER_DEFAULT_META: Readonly<Record<string, ProviderDefaultFieldMeta>> = {
+  "/providers/claude-code/defaultModel": { provider: "claude", kind: "model", modelPointer: "/providers/claude-code/defaultModel", effortPointer: "/providers/claude-code/defaultEffort" },
+  "/providers/claude-code/defaultEffort": { provider: "claude", kind: "effort", modelPointer: "/providers/claude-code/defaultModel", effortPointer: "/providers/claude-code/defaultEffort" },
+  "/providers/codex/defaultModel": { provider: "codex", kind: "model", modelPointer: "/providers/codex/defaultModel", effortPointer: "/providers/codex/defaultEffort" },
+  "/providers/codex/defaultEffort": { provider: "codex", kind: "effort", modelPointer: "/providers/codex/defaultModel", effortPointer: "/providers/codex/defaultEffort" },
+  "/providers/agy/defaultModel": { provider: "agy", kind: "model", modelPointer: "/providers/agy/defaultModel", effortPointer: "/providers/agy/defaultEffort" },
+  "/providers/agy/defaultEffort": { provider: "agy", kind: "effort", modelPointer: "/providers/agy/defaultModel", effortPointer: "/providers/agy/defaultEffort" },
+  "/providers/pi/defaultModel": { provider: "pi", kind: "model", modelPointer: "/providers/pi/defaultModel", effortPointer: "/providers/pi/defaultEffort" },
+  "/providers/pi/defaultEffort": { provider: "pi", kind: "effort", modelPointer: "/providers/pi/defaultModel", effortPointer: "/providers/pi/defaultEffort" },
+};
+
 export type OptionItem = { value: string; label: string; raw?: boolean; disabled?: boolean };
 export type OptionGroup = { label: string; raw?: boolean; items: OptionItem[] };
 export type SelectSpec = {
@@ -69,10 +87,17 @@ export function groupModelOptions(
   return { plain, groups };
 }
 
-/** 某引擎声明的默认模型展示名（来自 CLI 配置或官方目录） */
+/** 某引擎生效的默认模型展示名（Ownward 引擎默认 > CLI 配置 > 实时目录首项） */
 export function defaultModelHint(c: Caps, provider: string): string {
   const cap = capOf(c, provider);
-  const raw = cap.cliDefault?.model || cap.defaultModel || "";
+  const raw = cap.defaultModel || cap.cliDefault?.model || cap.models[0] || "";
+  return raw ? modelDisplayName(c, provider, raw) : "";
+}
+
+/** 某引擎 CLI 本机配置的默认模型展示名（用于「各引擎默认模型」留空回落提示，避免自指） */
+export function cliDefaultModelHint(c: Caps, provider: string): string {
+  const cap = capOf(c, provider);
+  const raw = cap.cliDefault?.model || cap.models[0] || "";
   return raw ? modelDisplayName(c, provider, raw) : "";
 }
 
@@ -226,6 +251,31 @@ export function modelOptionsFor(
   }
   if (pointer === "/approval/precheck/engine") {
     return { options: [{ value: "codex", label: "Codex", raw: true }] };
+  }
+  const provDefault = PROVIDER_DEFAULT_META[pointer];
+  if (provDefault) {
+    if (provDefault.kind === "model") {
+      return modelSelectSpec(c, provDefault.provider, {
+        emptyLabel: "跟随 CLI 默认",
+        emptyHint: cliDefaultModelHint(c, provDefault.provider),
+        tr,
+      });
+    }
+    const cap = capOf(c, provDefault.provider);
+    const configuredModel = String(shownAt(provDefault.modelPointer) || "");
+    const effModel = configuredModel || cap.cliDefault?.model || cap.models[0] || "";
+    const efforts = providerEfforts(c, provDefault.provider, effModel);
+    const cliEff = cap.cliDefault?.effort || "";
+    const cliMatches = provDefault.provider === "claude" || provDefault.provider === "codebuddy"
+      || !configuredModel || !cap.cliDefault?.model || cap.cliDefault.model === configuredModel;
+    const emptyOption: OptionItem = cliMatches && cliEff && efforts.includes(cliEff)
+      ? { value: "", label: tr("{0}（当前：{1}）", tr("跟随 CLI 默认"), cliEff), raw: true }
+      : { value: "", label: "跟随 CLI 默认" };
+    return {
+      options: [emptyOption, ...efforts.map((e) => ({ value: e, label: e, raw: true }))],
+      disabled: !efforts.length && !currentValue,
+      emptyDisabledLabel: efforts.length ? "跟随 CLI 默认" : "无档位",
+    };
   }
   return null;
 }

@@ -7,8 +7,18 @@ struct PendingDecision: Identifiable, Equatable, Sendable {
     var title: String
     var id: String { decision.id }
     var taskId: String { decision.taskId }
+    var workID: String? { decision.workItemId == .unmapped ? nil : decision.pendingKey }
+
+    var destination: Route? {
+        switch decision.workItemId {
+        case .unmapped: return nil
+        case .item(let id): return id.hasPrefix("room:") ? nil : itemRoute(id, view: .chat)
+        case .legacy: return .decision(taskId: taskId.isEmpty ? decision.sessionId : taskId, requestId: decision.requestId)
+        }
+    }
+
     var quickApprovable: Bool {
-        capsuleQuickApprovable(kind: pendingKind(perm), verdict: decision.policy?.verdict, rememberLimit: perm.rememberLimit, risky: decision.risky)
+        workID != nil && capsuleQuickApprovable(kind: pendingKind(perm), verdict: decision.policy?.verdict, rememberLimit: perm.rememberLimit, risky: decision.risky)
     }
 }
 
@@ -24,15 +34,18 @@ final class ApprovalCenter {
     private(set) var phases: [String: CardPhase] = [:]
     /// 老 daemon 没有 /api/decisions（404）：停用浮层（今日页 M3 起不再摆审批区，这类 daemon 上审批只能回网页处理）
     private(set) var unsupported = false
+    private(set) var loadError: String?
+    private(set) var loaded = false
+    private var revision = 0
     private var seen: Set<String> = []
-    private var titles: [String: String] = [:]         // taskId → 看板标题
+    private var titles: [String: String] = [:]         // 工作项 → 看板标题
     private let titleOrder = WorkSnapshotOrder(polling: true)
 
     init(client: OwnwardClient) { self.client = client }
 
     var items: [PendingDecision] {
         decisions.map { d in
-            PendingDecision(decision: d, perm: pendingPerm(d, rememberLimit: d.rememberLimit), title: titles[d.taskId] ?? "")
+            PendingDecision(decision: d, perm: pendingPerm(d, rememberLimit: d.rememberLimit), title: titles[d.pendingKey] ?? "")
         }
     }
     /// 条上显示的（提交中的先藏起来，失败再放回）
@@ -40,7 +53,8 @@ final class ApprovalCenter {
 
     /// 一整份 pending（轮询）：新出现的震一次；服务端已经没有的不再挂着
     func ingest(_ list: [Decision]) {
-        let ps = list.filter { $0.state == "pending" }
+        revision += 1
+        let ps = list.filter { $0.state == "pending" && !$0.id.isEmpty }
         let ids = Set(ps.map(\.id))
         if !ids.subtracting(seen).isEmpty { Haptics.warning() }
         seen.formUnion(ids)
@@ -51,6 +65,7 @@ final class ApprovalCenter {
 
     /// SSE `decision` 一帧：pending 新增 → 加进来并震一次；decided / expired → 移除（不论是不是当前会话的）
     func apply(_ d: Decision) {
+        revision += 1
         if d.state == "pending" {
             guard !decisions.contains(where: { $0.id == d.id }) else { return }
             if !seen.contains(d.id) { Haptics.warning(); seen.insert(d.id) }
@@ -65,13 +80,19 @@ final class ApprovalCenter {
 
     func tick() async -> Duration {
         guard !unsupported else { return .seconds(300) }
+        revision += 1
+        let token = revision
         do {
-            ingest(try await client.decisions(state: "pending"))
+            let list = try await client.decisions(state: "pending", limit: 1000)
+            guard token == revision, !Task.isCancelled else { return .seconds(5) }
+            ingest(list)
+            loadError = nil
+            loaded = true
             await enrich()
         } catch let e as ApiError where e.code == 404 {
-            unsupported = true
+            if token == revision { unsupported = true }
         } catch {
-            // 离线：保留旧数据
+            if token == revision, !Task.isCancelled { loadError = error.userMessage }
         }
         return pending.isEmpty ? .seconds(20) : .seconds(5)
     }
@@ -83,9 +104,11 @@ final class ApprovalCenter {
                 for try await ev in client.events() {
                     if Task.isCancelled { break }
                     guard ev.event == "decision", !unsupported else { continue }
-                    if let d = try? JSONDecoder().decode(Decision.self, from: Data(ev.data.utf8)), !d.id.isEmpty {
+                    if var d = try? JSONDecoder().decode(Decision.self, from: Data(ev.data.utf8)), !d.id.isEmpty {
+                        // SSE 不携带工作项归属。轮询确认前仅允许原地答复，不按共享 Runner 跳转。
+                        if d.state == "pending" && d.workItemId == .legacy { d.workItemId = .unmapped }
                         apply(d)
-                        await enrich()
+                        if d.state == "pending" { _ = await tick() }
                     } else {
                         _ = await tick()
                     }
@@ -97,16 +120,16 @@ final class ApprovalCenter {
 
     /// 给还没补过标题的 Decision 补任务标题
     private func enrich() async {
-        guard decisions.contains(where: { titles[$0.taskId] == nil }) else { return }
+        guard decisions.contains(where: { titles[$0.pendingKey] == nil }) else { return }
         let request = titleOrder.beginRequest()
         guard let w = try? await client.workItems(), !Task.isCancelled else { return }
         switch titleOrder.receive(w, request: request) {
         case .apply:
-            for it in w.items where it.kind == "task" { titles[it.id] = it.title }
+            for it in w.items { titles[it.id] = it.title }
         case .unchanged, .confirmed: break
         case .ignore: return
         }
-        for d in decisions where titles[d.taskId] == nil { titles[d.taskId] = "" }
+        for d in decisions where titles[d.pendingKey] == nil { titles[d.pendingKey] = "" }
     }
 
     /// 会话页直接完成作答后同步移除（不等下一次轮询/SSE）
@@ -115,6 +138,7 @@ final class ApprovalCenter {
             apply(decision)
             return
         }
+        revision += 1
         withOWAnimation(.snappy) { decisions.removeAll { $0.id == id } }
         inflight.remove(id)
     }
@@ -123,6 +147,9 @@ final class ApprovalCenter {
     @discardableResult
     func decide(_ item: PendingDecision, choice: String, answer: String = "", remember: String = "", hideWhileInflight: Bool = true) async -> String? {
         let key = item.id
+        guard decisions.contains(item.decision) else {
+            return tr("请求已更新或已处理，请重新核对。", "This request changed or was resolved. Review it again.")
+        }
         let cur = phases[key] ?? .idle
         let started = nextPhase(cur, .submit(choice))
         if started == cur { return nil }    // 提交中 / 已答过：不重复提交
@@ -144,6 +171,7 @@ final class ApprovalCenter {
             Haptics.error()
             return msg
         }
+        revision += 1
         Haptics.success()
         withOWAnimation(.snappy) {
             decisions.removeAll { $0.id == key }

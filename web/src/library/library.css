@@ -12,6 +12,7 @@
 
 html[data-wp] .nx-main.lib-page,
 html[data-wp] .lib-topbar,
+html[data-wp] .lib-file-side,
 html[data-wp] .lib-sh-side {
   background: transparent;
 }
@@ -25,7 +26,7 @@ html[data-wp] .lib-sh-side {
   stroke-linejoin: round;
 }
 
-/* ============ 统一顶栏（分段 Tab + 跨 Tab 搜索） ============ */
+/* ============ 资料库分类与排序 ============ */
 .lib-topbar {
   flex: none;
   display: flex;
@@ -45,11 +46,21 @@ html[data-wp] .lib-sh-side {
   gap: 6px;
   flex: none;
 }
+@media (min-width: 761px) {
+  .lib-topbar { padding-left: 12px; }
+  .lib-topbar-l { gap: 4px; }
+  .lib-page:not([data-nav-collapsed]) .lib-topbar-l {
+    width: calc(var(--lib-side-w) - 20px);
+    container: lib-nav / inline-size;
+  }
+  .lib-topbar-l .nx-sidebar-toggle { margin-left: auto; }
+  .lib-page[data-nav-collapsed] .nx-sidebar-toggle { order: -1; margin-left: 0; }
+}
 .lib-tabs button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 12px;
+  padding: 4px 8px;
   font-size: 13px;
   font-weight: 500;
   user-select: none;
@@ -72,6 +83,13 @@ html[data-wp] .lib-sh-side {
 }
 .lib-tabs button[data-on="true"] .lib-tab-cnt {
   color: var(--text-secondary);
+}
+/* 拖窄时优先保留三个页签、排序和折叠操作，让折叠键始终贴着列表右侧。 */
+@container lib-nav (max-width: 287px) {
+  .lib-tabs button { padding-inline: 4px; gap: 3px; }
+}
+@container lib-nav (max-width: 254px) {
+  .lib-tab-cnt { display: none; }
 }
 
 .lib-order-btn {
@@ -212,48 +230,28 @@ html[data-wp] .lib-sh-side {
   cursor: default;
 }
 
-.lib-topbar-r {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.lib-cross-hit {
-  flex: none;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--border-default);
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-.lib-cross-hit:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
-  border-color: var(--border-strong);
-}
-
+/* 列表搜索跟随当前分类的可用宽度。 */
 .lib-search-box {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 7px;
-  width: min(320px, 100%);
   min-width: 0;
   height: 32px;
-  padding: 0 9px;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-control);
   background: var(--surface-2);
   color: var(--text-tertiary);
-  cursor: text;
   transition: border-color 120ms ease;
+}
+.lib-search-box label {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 9px;
+  gap: 7px;
+  cursor: text;
 }
 .lib-search-box:hover {
   border-color: var(--border-strong);
@@ -275,13 +273,17 @@ html[data-wp] .lib-sh-side {
   font: inherit;
   font-size: 12.5px;
 }
+.lib-search-in:focus-visible { outline: none; }
+.lib-search-in::-webkit-search-cancel-button { -webkit-appearance: none; }
 .lib-search-in::placeholder {
   color: var(--text-tertiary);
 }
 .lib-search-clear {
   flex: none;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin-right: 3px;
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -299,21 +301,29 @@ html[data-wp] .lib-sh-side {
 
 /* ============ 内容容器 ============ */
 .lib-body {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
   display: flex;
 }
-.lib-notes-pane {
+.lib-split {
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--nx-notes-side-w, 280px) minmax(0, 1fr);
+  grid-template-columns: var(--lib-side-w) minmax(0, 1fr);
   height: 100%;
   overflow: hidden;
+}
+/* 只收起列表所在的列，保留列表滚动位置、编辑器与预览实例。 */
+.lib-page[data-nav-collapsed] .lib-split {
+  grid-template-columns: minmax(0, 1fr);
+}
+.lib-page[data-nav-collapsed] .lib-split > aside {
+  display: none;
 }
 .nt-side-sub {
   font-size: 12.5px;
@@ -322,17 +332,6 @@ html[data-wp] .lib-sh-side {
 }
 
 /* ============ 分享 Tab 主框架 ============ */
-.lib-shares {
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: var(--nx-shares-side-w, 308px) minmax(0, 1fr);
-  height: 100%;
-  overflow: hidden;
-}
-
 /* 左侧列表栏 */
 .lib-sh-side {
   display: flex;
@@ -651,6 +650,7 @@ html[data-wp] .lib-sh-side {
   background: var(--bg-canvas);
 }
 .lib-sh-detail {
+  container-type: inline-size;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
@@ -658,8 +658,87 @@ html[data-wp] .lib-sh-side {
   flex-direction: column;
   overflow: hidden;
 }
-.lib-sh-head {
+.lib-sh-detail.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--bg-canvas);
+}
+.lib-sh-preview-bar {
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px 0 16px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.lib-sh-back {
+  display: none;
+}
+.lib-sh-back svg {
+  transform: rotate(180deg);
+}
+.lib-sh-title {
+  min-width: 0;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.lib-sh-toggle.nx-btn {
+  flex: none;
+  margin-left: auto;
+  padding: 0 4px;
+  gap: 4px;
+}
+.lib-sh-toggle .lib-chev {
+  transform: rotate(90deg);
+}
+.lib-sh-toggle[aria-expanded="true"] .lib-chev {
+  transform: rotate(-90deg);
+}
+.lib-sh-toggle[aria-expanded="true"] {
+  background: var(--surface-active);
+  color: var(--text-primary);
+}
+.lib-sh-preview-acts {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+.lib-sh-preview-acts .nx-btn {
+  gap: 4px;
+  padding: 0 8px;
+}
+/* 分栏可以拖窄，按正文列的实际宽度收起操作文字。 */
+@container (max-width: 560px) {
+  .lib-sh-preview-bar { gap: 4px; padding: 0 4px 0 8px; }
+  .lib-sh-preview-acts { gap: 0; }
+  .lib-sh-preview-acts .nx-btn { padding: 0; width: 32px; }
+  .lib-sh-preview-acts .nx-btn span { display: none; }
+}
+
+@container (max-width: 420px) {
+  .lib-sh-toggle .lib-vis-badge svg { display: none; }
+  .lib-sh-toggle.nx-btn { padding: 0 2px; gap: 2px; }
+}
+@container (max-width: 359px) {
+  .lib-sh-toggle-label { display: none; }
+}
+
+/* 管理区独立滚动，短屏和多版本分享仍能操作并保留阅读区。 */
+.lib-sh-head:not([hidden]) {
+  flex: none;
+  max-height: 60%;
+  overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -675,9 +754,6 @@ html[data-wp] .lib-sh-side {
   min-width: 0;
   flex-wrap: wrap;
 }
-.lib-sh-back {
-  display: none;
-}
 .lib-sh-title-wrap {
   flex: 1 1 220px;
   min-width: 0;
@@ -688,15 +764,10 @@ html[data-wp] .lib-sh-side {
   gap: 6px;
   min-width: 0;
 }
-.lib-sh-title {
-  margin: 0;
-  font-size: 16px;
+.lib-sh-full-title {
+  font-size: 14px;
   font-weight: 600;
-  line-height: 1.3;
-  color: var(--text-primary);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .lib-sh-edit-btn {
   flex: none;
@@ -709,6 +780,7 @@ html[data-wp] .lib-sh-side {
 }
 .lib-sh-title-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -735,9 +807,10 @@ html[data-wp] .lib-sh-side {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
+  max-width: 100%;
   flex-wrap: wrap;
 }
+.lib-sh-primary-acts:empty { display: none; }
 .lib-sh-primary-acts .nx-btn {
   display: inline-flex;
   align-items: center;
@@ -747,6 +820,7 @@ html[data-wp] .lib-sh-side {
 
 .lib-sh-summary {
   margin: 0;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
   line-height: 1.5;
   color: var(--text-secondary);
@@ -823,6 +897,10 @@ html[data-wp] .lib-sh-side {
   color: var(--text-tertiary);
   white-space: nowrap;
 }
+.lib-vis-seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
 .lib-vis-seg button {
   display: inline-flex;
   align-items: center;
@@ -837,9 +915,9 @@ html[data-wp] .lib-sh-side {
   flex-wrap: wrap;
 }
 .lib-code-val {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  line-height: 22px;
   padding: 0 8px;
   border-radius: var(--radius-control);
   background: var(--surface-3);
@@ -850,6 +928,7 @@ html[data-wp] .lib-sh-side {
 }
 .lib-code-form {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
 }
@@ -958,6 +1037,7 @@ html[data-wp] .lib-sh-side {
 }
 .lib-rev-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 28px;
@@ -992,6 +1072,12 @@ html[data-wp] .lib-sh-side {
 .lib-rev-rollback {
   margin-left: auto;
   flex: none;
+}
+
+@container (max-width: 300px) {
+  .lib-sh-head:not([hidden]) { padding: 10px 8px; }
+  .lib-sh-history-hint, .lib-vis-seg svg { display: none; }
+  .lib-vis-seg button { padding: 0 6px; }
 }
 
 /* 回滚与批量清理弹窗 */
@@ -1091,85 +1177,23 @@ html[data-wp] .lib-sh-side {
   font-variant-numeric: tabular-nums;
 }
 
-/* 下方站内预览区 */
-.lib-sh-preview {
-  flex: 1 1 auto;
-  min-height: 200px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-canvas);
-}
-.lib-sh-preview.is-fullscreen {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  background: var(--bg-canvas);
-}
-.lib-sh-preview-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 36px;
-  padding: 4px 14px;
-  background: var(--surface-1);
-  border-bottom: 1px solid var(--border-subtle);
-}
-.lib-sh-preview-l {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.lib-sh-preview-lbl {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-.lib-sh-sandbox-tag {
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-.lib-sh-preview-acts {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.lib-sh-preview-acts .nx-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  text-decoration: none;
-}
+/* 正文直接接在标题栏下方，短视口不强制 iframe 最小高度。 */
 .lib-sh-frame-wrap {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
-  min-width: 0;
-  padding: 12px 16px 16px;
   display: flex;
-  flex-direction: column;
-}
-.lib-sh-preview.is-fullscreen .lib-sh-frame-wrap {
-  padding: 0;
+  overflow: auto;
 }
 .lib-sh-iframe {
-  flex: 1 1 auto;
   width: 100%;
   height: 100%;
-  min-height: 260px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-panel);
-  background: var(--surface-2);
-}
-.lib-sh-preview.is-fullscreen .lib-sh-iframe {
   border: 0;
-  border-radius: 0;
+  background: var(--surface-2);
 }
 .lib-sh-expired-box {
   margin: auto;
+  flex: none;
+  width: 100%;
   max-width: 420px;
   padding: 20px;
   border: 1px solid var(--border-default);
@@ -1221,16 +1245,10 @@ html[data-wp] .lib-sh-side {
     width: auto;
     max-width: calc(100% - 44px);
   }
-  .lib-topbar-r {
-    flex: 1 1 100%;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-  }
-  .lib-search-box {
-    width: 100%;
-  }
-  .lib-notes-pane {
-    grid-template-columns: 1fr;
+  .lib-search-box { height: 44px; }
+  .lib-search-clear { width: 44px; height: 44px; margin-right: 0; }
+  .lib-split {
+    grid-template-columns: minmax(0, 1fr);
   }
   .lib-notes-pane[data-mobile-view="list"] .nt-main {
     display: none;
@@ -1238,26 +1256,32 @@ html[data-wp] .lib-sh-side {
   .lib-notes-pane[data-mobile-view="detail"] .nt-side {
     display: none;
   }
-  .lib-shares {
-    grid-template-columns: 1fr;
-  }
   .lib-shares[data-mobile-view="list"] .lib-sh-main {
     display: none;
   }
   .lib-shares[data-mobile-view="detail"] .lib-sh-side {
     display: none;
   }
-  .lib-sh-back {
+  .lib-sh-detail:not(.is-fullscreen) .lib-sh-back {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
-  .lib-sh-head {
+  .lib-sh-preview-bar {
+    gap: 2px;
+    padding: 0 4px;
+  }
+  .lib-sh-preview-bar .nx-icon-btn,
+  .lib-sh-preview-bar .nx-btn {
+    min-width: 44px;
+    height: 44px;
+  }
+  .lib-sh-head:not([hidden]) {
     padding: 10px 12px;
   }
-  .lib-sh-head-top {
-    gap: 8px;
-  }
-  .lib-sh-primary-acts {
-    width: 100%;
+  .lib-sh-detail :is(.nx-btn.sm, .lib-sh-edit-btn, .lib-vis-seg button, .lib-inline-in, .lib-sh-history-head) {
+    min-height: 44px;
+    min-width: 44px;
   }
   .lib-sh-controls {
     gap: 8px;
@@ -1265,18 +1289,7 @@ html[data-wp] .lib-sh-side {
   .lib-sh-del-btn {
     margin-left: 0;
   }
-  .lib-sh-preview-bar {
-    padding: 4px 10px;
-    flex-wrap: wrap;
-  }
-  .lib-sh-sandbox-tag {
-    display: none;
-  }
-  .lib-sh-frame-wrap {
-    padding: 8px;
-  }
   .lib-rev-row {
-    flex-wrap: wrap;
     padding: 6px 8px;
   }
   .lib-rev-rollback {
@@ -1284,14 +1297,60 @@ html[data-wp] .lib-sh-side {
   }
 }
 
-/* 文件：同一滚动区可拖入，预览按需展开，不预取原件。 */
+@media (max-width: 640px) {
+  /* 手机底栏仍有新会话，避免浮钮遮挡正文和操作区。 */
+  .nx-shell:has(.lib-shares[data-mobile-view="detail"]) .nx-fab { display: none; }
+}
+
+/* 文件：桌面列表与预览各自滚动，窄屏仍在原行下预览。两栏均可拖入文件。 */
 .lib-files {
-  flex: 1;
-  min-width: 0;
-  overflow: auto;
-  padding: 16px max(24px, (100% - 960px) / 2) 32px;
   font-size: 13px;
   color: var(--text-secondary);
+}
+.lib-file-side {
+  min-width: 0;
+  overflow: auto;
+  background: var(--surface-1);
+  border-right: 1px solid var(--border-subtle);
+  padding: 6px 8px;
+}
+.lib-file-side .lib-search-box {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 6px 4px 10px;
+}
+.lib-file-side .lib-file-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+  border-radius: var(--radius-row);
+}
+.lib-file-side .lib-file-item:hover { background: var(--surface-hover); }
+.lib-file-side .lib-file-item[data-on] { background: var(--surface-active); }
+.lib-file-select {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 0 8px 10px;
+  border: 0;
+  border-radius: var(--radius-row);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lib-file-select .lib-file-info > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lib-file-select .lib-file-info strong { font-size: 13px; }
+.lib-file-main {
+  min-width: 0;
+  overflow: auto;
+  padding: 16px 24px 32px;
 }
 .lib-files[data-drag] {
   outline: 2px dashed var(--accent);
@@ -1309,6 +1368,8 @@ html[data-wp] .lib-sh-side {
   padding: 0 0 16px;
   font-size: 12.5px;
 }
+.lib-file-tools .lib-search-box { width: min(300px, 100%); }
+.lib-file-actions { margin-right: auto; }
 .lib-file-actions .lib-file-mobile { display: none; }
 .lib-file-line {
   min-height: 56px;
@@ -1328,7 +1389,8 @@ html[data-wp] .lib-sh-side {
 .lib-file-preview { text-align: center; padding: 8px 0 16px; }
 .lib-file-preview > * { max-height: 55vh; max-width: 100%; }
 @media (max-width: 760px), (pointer: coarse) {
-  .lib-files { padding: 12px 16px 32px; }
+  .lib-file-main { padding: 12px 16px 32px; }
+  .lib-file-tools .lib-search-box { width: 100%; }
   .lib-file-actions .lib-file-mobile { display: inline-flex; }
   .lib-file-actions { flex-wrap: wrap; }
   .lib-file-desktop { display: none; }

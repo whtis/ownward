@@ -121,3 +121,25 @@ test("changing defaults preserves existing Claude org-main bindings", async () =
   expect(out.org).toMatchObject({ id: "old-org", mode: "claude-bg", model: "opus" });
   expect(out.oldOrg).toMatchObject({ providerId: "claude", model: "opus" });
 });
+
+test("今日队列按指定角色创建独立任务，保留重启对账标记并限制工作区权限", async () => {
+  const out = await scenario(`
+    makeRole("owner-queue");
+    const {dispatchQueue:q} = await import("./today/dispatch-queue.ts");
+    const batch=q.apply({action:"add",revision:0,dir:repo,roleId:"owner-queue",clientMutationId:"first-batch",prompts:["A","B"]});
+    q.apply({action:"resume",revision:batch.revision});
+    await q.tick();
+    const rows=q.snapshot().items;
+    const tasks=rows.map(row=>D.loadTasks().find(t=>t.id===row.taskId));
+    const blocked=await D.dispatchTask({dir:repo,prompt:"pi",provider:"pi",permission:"safe",role:"none",dispatchQueueId:"pi-test"}).then(()=>"",e=>e.message);
+    console.log(JSON.stringify({rows,tasks,created,blocked}));
+  `);
+  expect(out.rows.map((r: any) => r.state)).toEqual(["running", "running"]);
+  expect(out.created).toHaveLength(2);
+  expect(out.tasks[0].cwd).not.toBe(out.tasks[1].cwd);
+  for (const [i, task] of out.tasks.entries()) {
+    expect(task).toMatchObject({ roleId: "owner-queue", dispatchQueueId: out.rows[i].id, id: out.rows[i].taskId });
+    expect(out.created[i]).toMatchObject({ taskId: task.id, access: "workspace" });
+  }
+  expect(out.blocked).toContain("pi 无法限制工作区权限");
+});

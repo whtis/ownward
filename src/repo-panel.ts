@@ -1,5 +1,6 @@
 // Repo 状态栏：引擎任务的验收落地面——看状态/diff、commit、push、开 PR、清 worktree。
 // 全部在任务的 cwd 里执行；worktree 清理有脏检查。
+import { comparisonBlock } from "./today/comparison-store.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync } from "fs";
 import { homedir } from "os";
@@ -29,12 +30,12 @@ export interface RepoStatus {
   pr: { number: number; state: string; url: string; isDraft: boolean; title: string } | null;
 }
 
-function taskCwd(id: string): { cwd: string; projectDir: string } {
+function taskCwd(id: string) {
   const t = loadTasks().find((x) => x.id === id);
   if (!t) throw new Error("任务不存在");
   if (t.workspaceKind === "scratch") throw new Error("这是非代码工作区，没有 Git 仓库");
   if (!existsSync(t.cwd)) throw new Error("工作目录已不存在（可能已清理）");
-  return { cwd: t.cwd, projectDir: t.projectDir };
+  return t;
 }
 
 /** 任务 diff 基线：优先派发时冻结的 startHead——agent 常自己 commit，只 diff HEAD 会把
@@ -168,7 +169,14 @@ async function findOpenPrUrlForBranch(cwd: string, branch: string): Promise<stri
 }
 
 export async function repoAct(id: string, action: RepoAction, msg?: string): Promise<string> {
-  const { cwd, projectDir } = taskCwd(id);
+  const task = taskCwd(id);
+  const { cwd, projectDir } = task;
+  if (task.comparisonId && action !== "clean") {
+    const blocked = comparisonBlock(task, DATA);
+    if (blocked) throw new Error(blocked);
+    const branch = await run(["git", "-C", cwd, "branch", "--show-current"], { timeoutMs: 10_000 });
+    if (branch.code !== 0 || branch.stdout.trim() !== task.branch) throw new Error("双方案工作树已切换分支，请先核对");
+  }
   const g = (args: string[], t = 30_000) => run(["git", "-C", cwd, ...args], { timeoutMs: t });
 
   if (action === "commit") {

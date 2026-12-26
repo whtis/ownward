@@ -9,7 +9,7 @@ import type { WorkTask } from "./dispatch.ts";
 import type { AssistantMsg, RoleBrief } from "./assistant.ts";
 import { agentToolNamesFor, loadAgentTools } from "./agent-tool-registry.ts";
 import { appendLedger, readLedger, type ToolCaller } from "./agent-mcp.ts";
-import { dispatchTaskTool, ensureOrgMain, followTaskTool, listRolesTool, listTasksTool, orgDraftDefault, orgMainOutgoing, orgMainToolTimeoutMs, proposeRoleTool, useOrgMainDepsForTest, userMsgIdOf, type OrgMainDeps } from "./org-main.ts";
+import { dispatchTaskTool, ensureOrgMain, followTaskTool, listRolesTool, listTasksTool, orgCardThreadId, orgDraftDefault, orgMainOutgoing, orgMainToolTimeoutMs, proposeRoleTool, useOrgMainDepsForTest, userMsgIdOf, type OrgMainDeps } from "./org-main.ts";
 import { roleProposal } from "./role-proposals.ts";
 import { cfg } from "./util.ts";
 
@@ -61,8 +61,14 @@ describe("ensureOrgMain", () => {
   beforeEach(() => {
     const { assistant, activeEngine } = cfg;
     const defaults = cfg.dispatch.defaults;
-    restoreDefaults = () => { cfg.assistant = assistant; cfg.activeEngine = activeEngine; cfg.dispatch.defaults = defaults; };
+    const providers = structuredClone(cfg.providers);
+    restoreDefaults = () => { cfg.assistant = assistant; cfg.activeEngine = activeEngine; cfg.dispatch.defaults = defaults; cfg.providers = providers; };
     cfg.assistant = { ...assistant, provider: "", model: "" };
+    if (cfg.providers && typeof cfg.providers === "object") {
+      cfg.providers = Object.fromEntries(
+        Object.entries(cfg.providers).map(([k, v]) => [k, v && typeof v === "object" ? { ...v, defaultModel: "", defaultEffort: "" } : v]),
+      ) as typeof cfg.providers;
+    }
   });
   afterEach(() => restoreDefaults());
 
@@ -100,6 +106,24 @@ describe("ensureOrgMain", () => {
     cfg.dispatch.defaults.model = "haiku";
     expect(orgDraftDefault().engine).toEqual({ provider: "claude", model: "haiku", effort: "low" });
     expect(shared.model).toBe("sonnet");
+  });
+  test("独立会话默认档各自复用，跨日、换全局默认和显式切换后仍能找到自己的上下文", async () => {
+    world({ grant: async () => {}, createSession: async ({ taskId }) => ({ id: taskId }) });
+    const a = user("first-a", "甲", { isolated: true });
+    const b = user("first-b", "乙", { isolated: true });
+    const [ta, tb] = await Promise.all([ensureOrgMain(a), ensureOrgMain(b)]);
+    expect(new Set([ta.id, tb.id, (await ensureOrgMain()).id]).size).toBe(3);
+    ta.startedAt = "2020-01-01T12:00:00Z";
+    cfg.activeEngine = { provider: "claude", model: "opus", effort: "high" };
+    const next = user("next-a", "继续", { isolated: true, threadId: a.id });
+    expect(await ensureOrgMain(next)).toBe(ta);
+    const selected = await ensureOrgMain({ ...next, engine: { provider: "codex" } });
+    expect(selected.id).not.toBe(ta.id);
+    expect(await ensureOrgMain(next)).toBe(ta);
+    expect(orgCardThreadId(ta.orgCardKey)).toBe(a.id);
+    expect(orgCardThreadId(selected.orgCardKey)).toBe(a.id);
+    expect(orgCardThreadId(JSON.stringify(["default:2026-12-22", "claude", "", ""]))).toBeUndefined();
+    expect(orgCardThreadId(JSON.stringify(["older", "claude", "", ""]))).toBe("older");
   });
   test("卡内选择只传给本卡 Runner；其他卡与全局主会话各自复用原绑定", async () => {
     const sessions: Parameters<OrgMainDeps["createSession"]>[0][] = [];
@@ -391,6 +415,43 @@ describe("dispatch_task：派发、去重、台账、红线 4", () => {
 });
 
 describe("follow_task", () => {
+  test("独立派发在回执落盘前就受保护，其他并发会话不能追加；同话题换引擎可继续", async () => {
+    const a = task("org-a", { kind: "org-main", orgCardKey: "card:first|auto" });
+    const b = task("org-b", { kind: "org-main", orgCardKey: "card:other|auto" });
+    const next = task("org-next", { kind: "org-main", orgCardKey: 'card:first|["codex","",""]' });
+    const child = task("building", { mainRequestId: "req", status: "running" });
+    const w = world({
+      list: [ORG, a, b, next, child],
+      users: [user("legacy", "老会话"), user("other", "其他", { isolated: true }), user("second", "再查", { isolated: true, threadId: "first" })],
+      sessionOf: (id) => ({ id, nativeRef: null }),
+      commands: (id) => [turn("assistant:" + (id === b.id ? "other" : id === next.id ? "second" : "legacy"))],
+    });
+    // startWork 已建任务，尚未 appendLedger(task)，原轮也还未发布派发卡。
+    appendLedger({ ev: "requested", kind: "start", id: "req", mainTaskId: a.id, roleId: "", userMsgId: "first", text: "查进度", at: NOW }, w.root);
+    const args = { task_id: child.id, message: "再查" };
+    await Promise.all([
+      expect(followTaskTool(caller(), args)).rejects.toThrow("属于独立会话"),
+      expect(followTaskTool({ ...caller(), mainTask: b }, args)).rejects.toThrow("不属于当前会话"),
+    ]);
+    appendLedger({ ev: "task", id: "req", taskId: child.id, mutationId: "dispatch:building", at: NOW }, w.root);
+    await expect(followTaskTool(caller(), args)).rejects.toThrow("属于独立会话");
+    expect(readLedger(w.root)).toHaveLength(1);
+    expect(w.sent).toHaveLength(0);
+    expect(w.patches).toHaveLength(0);
+    await followTaskTool({ ...caller(), mainTask: next }, args);
+    expect(w.sent.map((s) => s.taskId)).toEqual([child.id]);
+    expect(readLedger(w.root)[1]).toMatchObject({ threadId: "first", userMsgId: "second" });
+  });
+  test("独立 Runner 无当轮用户或读到其他话题的发言时，不降级为共享会话", async () => {
+    const a = task("org-a", { kind: "org-main", orgCardKey: "card:first|auto" });
+    const w = world({ list: [a, task("unrelated")], users: [], current: "missing" });
+    const args = { task_id: "unrelated", message: "误发" };
+    await expect(followTaskTool({ ...caller(), mainTask: a }, args)).rejects.toThrow("无法确认当前独立会话");
+    expect([w.sent.length, w.patches.length, readLedger(w.root).length]).toEqual([0, 0, 0]);
+    const other = world({ list: [a, task("unrelated")], users: [user("wrong", "误发", { isolated: true })], current: "wrong" });
+    await expect(followTaskTool({ ...caller(), mainTask: a }, args)).rejects.toThrow("无法确认当前独立会话");
+    expect([other.sent.length, other.patches.length, readLedger(other.root).length]).toEqual([0, 0, 0]);
+  });
   test("追加：solo + main:<请求 id>，先打 modelInput 再发；台账 continue 带 userMsgId", async () => {
     const order: string[] = [];
     const w = world({ list: [ORG, task("t1", { roleId: "owner-internal" })], users: [user("u1", "刚才那个加个测试")], current: "u1",
@@ -473,6 +534,35 @@ describe("follow_task", () => {
 });
 
 describe("orgMainOutgoing：指令信封与未读结论", () => {
+  test("主动新建不继承近期卡片，模型归并提示和其他会话的追加都不能改变它的归属", async () => {
+    const old = user("old", "不应带入的旧主题");
+    const first = user("fresh", "检查进度", { isolated: true });
+    const w = world({ list: [ORG, task("past")], users: [old, first], current: first.id });
+    const rows = [old, { id: "d", role: "assistant", replyTo: old.id, text: "交付", ts: NOW, dispatch: { taskId: "past", mode: "new" } }, first];
+    mkdirSync(join(w.root, "assistant"));
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map(x => JSON.stringify(x)).join("\n") + "\n");
+    const out = await orgMainOutgoing(ORG, first.text, { nativeRef: null, busy: false }, w.root, () => "# 指令", first);
+    expect(out.text).not.toContain(old.text);
+    expect(out.text).not.toContain("threadId=old");
+    const { orgTurnReplies, readThread, resolveCurrentThreadRoot } = await import("./assistant.ts");
+    const all = readThread(w.root);
+    expect(resolveCurrentThreadRoot(all, old.id, first.id)).toBeUndefined();
+    const legacy = user("legacy", "继续老对话");
+    expect(resolveCurrentThreadRoot([...all, legacy], first.id, legacy.id)).toBeUndefined();
+    const shared = await orgMainOutgoing(ORG, legacy.text, { nativeRef: null, busy: false }, w.root, () => "# 指令", legacy);
+    expect(shared.text).toContain(old.text);
+    expect(shared.text).not.toContain(first.text);
+    await expect(followTaskTool(caller(), { task_id: "past", message: "危险追加" })).rejects.toThrow("不属于当前会话");
+    expect(w.sent).toHaveLength(0);
+    await dispatchTaskTool(caller(), { role: roles[0].id, thread_id: old.id, instruction: "检查" });
+    const requests = readLedger(w.root);
+    expect(requests[0].threadId).toBeUndefined();
+    const replies = orgTurnReplies(first.id, { outcome: "done", report: "已派发<!-- thread:old -->" }, requests, w.list, Date.now(), [], undefined, all);
+    expect(replies[0].threadId).toBeUndefined();
+    expect(replies[0].text).toBe("已派发");
+    await followTaskTool(caller(), { task_id: requests[0].taskId, message: "再核对" });
+    expect(w.sent[0].taskId).toBe(requests[0].taskId!);
+  });
   const instr = () => "# Ownward 主会话\n规则……";
   test("首轮带指令信封；commit 记指纹后同样的指令不再带；在忙不带", async () => {
     const w = world({ list: [{ ...ORG }] });

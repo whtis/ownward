@@ -116,10 +116,13 @@ fun DecisionCard(
                     )
                 }
                 else -> {
-                    when (kind) {
-                        "question" -> QuestionBody(perm, busy, onSubmit)
-                        "signoff" -> SignoffBody(perm, busy, onSubmit)
-                        else -> ToolBody(perm, busy, onSubmit)
+                    // 请求号相同也可能已换题。题干、选项、工具参数改变时清掉旧选择、理由和记住范围。
+                    androidx.compose.runtime.key(perm) {
+                        when (kind) {
+                            "question" -> QuestionBody(perm, busy, onSubmit)
+                            "signoff" -> SignoffBody(perm, busy, onSubmit)
+                            else -> ToolBody(perm, busy, onSubmit)
+                        }
                     }
                     if (phase is CardPhase.Error) {
                         Spacer(Modifier.height(6.dp))

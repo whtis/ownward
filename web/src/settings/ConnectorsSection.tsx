@@ -110,7 +110,7 @@ function LarkBotsBlock() {
             <button type="button" class="nx-btn sm" data-act="add-lark-bot" onClick={() => setModal({ editing: null })}>
               ＋ {t("绑定飞书机器人")}
             </button>
-            <span class="nx-dim">{t("也可在每个角色入口或主对话页直接快捷绑定")}</span>
+            <span class="nx-dim">{t("也可在每个角色入口或新建会话页直接绑定")}</span>
           </div>
         </>
       )}

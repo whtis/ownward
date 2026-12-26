@@ -30,6 +30,7 @@ import { BRAND_FAVICON_LINK_TAG, injectShareBrandHead } from "./brand-icon.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { getRole } from "./roles.ts";
 import { extractShareTokensFromText, type ShareContextBrief } from "./share-envelope.ts";
+import { privateShareBridge } from "./share-viewer.ts";
 import { cfg, DATA, ensureDir, expandHome, log, TZ, workbenchUrl } from "./util.ts";
 
 export type ShareVisibility = "private" | "passcode" | "link";
@@ -212,6 +213,7 @@ export interface UpdateShareInput {
 }
 
 export type ResolveShareResult =
+  | { kind: "private-viewer"; title: string }
   | { kind: "file"; bin: Uint8Array; mime: string; isHtml: boolean; entry: ShareEntry; csp?: string; allowFrame?: boolean; noStore?: boolean; etag?: string }
   | { kind: "redirect"; location: string; reason: "trailing-slash" | "visibility-mismatch" | "asset-html"; entry: ShareEntry }
   | { kind: "private-denied"; entry?: ShareEntry }
@@ -2142,6 +2144,8 @@ export function resolveShareRequest(
     ownerAuthed?: boolean;
     passcodeCookie?: string;
     previewMode?: boolean;
+    browserDocument?: boolean;
+    publicOrigin?: string;
     desktop?: boolean;
     assetGrant?: { kind: "a" | "p"; grant: string };
     now?: number;
@@ -2326,6 +2330,10 @@ export function resolveShareRequest(
       };
     }
 
+    // 路径、文件、权限、过期和规范地址全都核过，才给浏览器外层。预览和签名资源永远不套壳。
+    if (isHtml && realVisibility === "private" && ownerAuthed && opts.browserDocument && !previewAllowed && !isAssetReq) {
+      return { kind: "private-viewer", title: entry.title || "私密分享" };
+    }
     const origin = opts.requestOrigin ? opts.requestOrigin.replace(/\/+$/, "") : "";
     const needsAssetGrant = isHtml && isDir && (realVisibility !== "link" || previewAllowed);
     let csp: string | undefined;
@@ -2334,7 +2342,8 @@ export function resolveShareRequest(
     if (isHtml) {
       let html = injectShareBrandHead(readFileSync(realTarget, "utf8"), { title: entry.title, origin: opts.requestOrigin });
       if (needsAssetGrant) {
-        const grantKind: "a" | "p" = previewAllowed ? "p" : "a";
+        // 私密分享的子页另走可信外层和本人鉴权，资源签名不授予阅读子页的权限。
+        const grantKind: "a" | "p" = previewAllowed && realVisibility !== "private" ? "p" : "a";
         const grant = signShareAssetGrant(entry, grantKind, { dataRoot: opts.dataRoot, now });
         const grantRootPath = `${canonicalBasePath}/~${grantKind}/${grant}/`;
         const baseHref = `${grantRootPath}${targetDirSegs.length ? `${encodeSubPath(targetDirSegs)}/` : ""}`;
@@ -2353,6 +2362,9 @@ export function resolveShareRequest(
           allowFrame: previewAllowed,
           allowAssetConnect: isDir,
         });
+      }
+      if (realVisibility === "private" && previewAllowed && ownerAuthed && !isAssetReq) {
+        html += privateShareBridge(opts.publicOrigin);
       }
       bin = Buffer.from(opts.desktop ? html + DESKTOP_PRINT_HINT : html, "utf8");
     } else {

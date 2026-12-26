@@ -85,4 +85,32 @@ describe("Dev session candidate capability",()=>{
     expect(() => authority.consume(staleToken)).toThrow(/变化|驱动/);
     expect(() => authority.consume(staleToken)).toThrow(/已使用/);
   });
+
+  test("Antigravity App 只读会话在能力签发和权威签发双层均被明确拒绝接管", () => {
+    const appRoot = fresh(), cwd = join(appRoot, "repo");
+    mkdirSync(cwd, { recursive: true });
+    const convId = "conv-agy-app-ro";
+    const logDir = join(appRoot, "brain", convId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    const transcript = join(logDir, "transcript.jsonl");
+    writeFileSync(transcript, JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-20T08:00:00Z", content: "<USER_REQUEST>\nApp 桌面会话\n</USER_REQUEST>" }) + "\n");
+    idle(transcript);
+
+    const resolve = (id: string) => findAgySessionFresh(id, [["app", appRoot]]);
+    const authority = new DevSessionCandidateAuthority(undefined, undefined, undefined, resolve);
+    const service = new DevAdoptCapabilityService(authority, (id) => {
+      const found = resolve(id);
+      return found && { provider: "agy", ...found };
+    });
+
+    const found = resolve(`agy:app:${convId}`);
+    expect(found?.meta.readOnly).toBe(true);
+    expect(() => service.issue(`agy:app:${convId}`)).toThrow(/仅支持只读旁观与收割/);
+    try {
+      service.issue(`agy:app:${convId}`);
+    } catch (err: any) {
+      expect(err?.code).toBe("DEV_SESSION_ADOPT_UNSUPPORTED");
+    }
+    expect(() => authority.issueAgy(found!.meta, found!.path)).toThrow(/仅支持只读旁观与收割/);
+  });
 });

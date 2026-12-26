@@ -1,5 +1,17 @@
-import { describe, expect, test } from "bun:test";
-import { flightMaterial, harvestRetryDelay, harvestRetryEligible, selectHarvestBudget } from "./harvest.ts";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { clearAgyListCache } from "./agy-sessions.ts";
+import { extractObservedConversation, flightMaterial, harvestRetryDelay, harvestRetryEligible, selectHarvestBudget } from "./harvest.ts";
+
+const ORIGINAL_HOME = process.env.HOME;
+const tmpRoots: string[] = [];
+afterEach(() => {
+  process.env.HOME = ORIGINAL_HOME;
+  clearAgyListCache();
+  for (const d of tmpRoots.splice(0)) rmSync(d, { recursive: true, force: true });
+});
 
 describe("harvest retry fairness", () => {
   test("a failed task backs off so later tasks can consume the bounded budget", () => {
@@ -53,5 +65,26 @@ describe("flightMaterial 按段分预算", () => {
     expect(out).toContain("## 结论");
     expect(out).toContain("…(本段截断)…");
     expect(out.length).toBeLessThan(2_400);
+  });
+});
+
+describe("extractObservedConversation 支持 Antigravity App 会话收割素材提取", () => {
+  test("按 agy:app:<id> 提取无 cwd 的桌面会话正文并回退 project=antigravity-app", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ownward-harvest-app-"));
+    tmpRoots.push(home);
+    process.env.HOME = home;
+    const convId = "app-harvest-1";
+    const logDir = join(home, ".gemini", "antigravity", "brain", convId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(join(logDir, "transcript.jsonl"), [
+      JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>\n帮我整理坦克大战的碰撞检测思路\n</USER_REQUEST>" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "可以用 AABB 网格分桶来做子弹和墙体的碰撞检测。" }),
+    ].join("\n") + "\n");
+
+    const extracted = await extractObservedConversation(`agy:app:${convId}`);
+    expect(extracted.project).toBe("antigravity-app");
+    expect(extracted.cwd).toBe("");
+    expect(extracted.text).toContain("[USER] 帮我整理坦克大战的碰撞检测思路");
+    expect(extracted.text).toContain("[ASSISTANT] 可以用 AABB 网格分桶来做子弹和墙体的碰撞检测。");
   });
 });

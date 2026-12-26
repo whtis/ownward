@@ -333,7 +333,7 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
     for (const meta of sessions.values()) {
       const provider = meta.id.startsWith("cdx:") ? "codex" : meta.id.startsWith("agy:") ? "agy" : "claude";
       const native = provider === "claude" ? meta.id.split("/").pop() : meta.id.split(":").at(-1);
-      if (owned.has(provider + ":" + native)) continue;
+      if (meta.source !== "app" && owned.has(provider + ":" + native)) continue;
       const role = match(meta.cwd, byId.get(meta.id)?.projectDir);
       result.push({ ...devObservationDto(meta), ...(role ? { roleId: role.id, roleName: role.name } : {}) });
     }

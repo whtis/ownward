@@ -137,6 +137,14 @@ struct UsageLabelTests {
         #expect(usageSeverity(u.usage(for: "claude")) == 0)
     }
 
+    @Test func AGY按组显示已用与真实重置时间() throws {
+        let u = try usage(#"{"agy":{"status":"ok","windows":[{"group":"Gemini","label":"5h","seconds":18000},{"group":"Claude/GPT","label":"5h","seconds":18000,"percent":77,"resetsAt":"2020-01-01T01:00:00Z"},{"group":"Gemini","label":"5h","seconds":18000,"percent":46.4,"resetsAt":"2027-01-15T11:10:00.000Z"},{"group":"Claude/GPT","label":"周","seconds":604800,"percent":99.8}]}}"#)
+        #expect(agyUsageLabel(u.usage(for: "agy"), now: now) == "已用\nGemini · 5h 46%，3h10m 后重置\nClaude/GPT · 周 >99%")
+        #expect(u.usage(for: "claude") == nil)
+        #expect(agyUsageLabel(try usage(#"{"agy":{"status":"sign_in"}}"#).agy) == "请检查 agy 登录")
+        #expect(agyUsageLabel(nil) == "暂无额度数据")
+    }
+
     @Test func 过期或坏掉的重置时间不画括号() throws {
         #expect(usageEta("not-a-date", now: now) == "")
         #expect(usageEta("2027-01-15T07:59:00Z", now: now) == "")

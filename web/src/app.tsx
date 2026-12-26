@@ -1,21 +1,19 @@
 // V4 自适应单侧栏外壳：
-// - 会话现场（TIS.ME 主对话 / 具体事项会话）：左侧始终保持 248px 统一宽栏（品牌 + 5 个清晰一级入口 + 原地二级折叠事项分组与视角轻切换 + 底部引擎与设置），切换事项与翻找历史全程稳定双栏不横跳；
+// - 会话现场（新建会话 / 具体事项会话）：左侧始终保持 248px 统一宽栏（品牌 + 5 个清晰一级入口 + 原地二级折叠事项分组与视角轻切换 + 底部引擎与设置），切换事项与翻找历史全程稳定双栏不横跳；
 // - 自带目录页（今日 / 角色与记忆 / 笔记库 / 来源 / 设置）：左侧自动收窄为 56px 图标轨（可点 » 临时浮出宽栏），绝不双宽栏或左右复读列表；
 // - 手机（≤ 640）：底栏三项 + 右下 48px 新建浮钮 + 右上「⋯」菜单。
 import { pendingDecisions } from "./state/decision-sync.ts";
 import { effect } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { postResult } from "./api.ts";
 import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, preferredLibTab, route, TODAY_CALENDAR, whence, type Tab } from "./router.ts";
 import { daemonState, live, loadError } from "./state.ts";
-import { assistantName, DEFAULT_ASSISTANT_NAME, setAssistantName } from "./state/assistant-name.ts";
 import { visibleWorkItems } from "./state/labs.ts";
 import { t } from "./i18n.ts";
 import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, setSidebarScope, sidebarArchiveOpen, sidebarScope, toggleGroupMode, toggleList, togglePeek, workItems } from "./state/work.ts";
 import type { SidebarMattersProps } from "./work/SidebarMatters.tsx";
-import { isRep, needsYouCount, type WorkItemX } from "./work/needs-you.ts";
-import { toast, toastNow } from "./state/toast.ts";
+import { needsYouCount, type WorkItemX } from "./work/needs-you.ts";
+import { toastNow } from "./state/toast.ts";
 import { localFileModal, textDialog } from "./work/text-state.ts";
 import { MoreMenu } from "./MoreMenu.tsx";
 import { closePicker, openPicker, pickerOpen } from "./new/picker-state.ts";
@@ -80,23 +78,21 @@ const ICON: Record<Tab | "chat", JSX.Element> = {
 };
 
 const LABEL: Record<Tab, string> = {
-  work: "主对话", today: "今日", roles: "角色与记忆", notes: "资料库", plugins: "插件", settings: "系统设置",
+  work: "会话", today: "今日", roles: "角色与记忆", notes: "资料库", plugins: "插件", settings: "系统设置",
 };
 const SHORT_LABEL: Record<Tab, string> = {
-  work: "对话", today: "今日", roles: "角色", notes: "资料库", plugins: "插件", settings: "设置",
+  work: "会话", today: "今日", roles: "角色", notes: "资料库", plugins: "插件", settings: "设置",
 };
 const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "plugins"];
 const WIDE_NAV_TABS = PRIMARY_TABS.slice(1);
 const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", notes: "4", plugins: "5", settings: "6" };
 
 const needsYou = () => needsYouCount(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), pendingDecisions.value);
-const deskActiveCount = () =>
-  workItems.value?.deskActiveCount
-  ?? visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => it.kind !== "pr" && (!it.automated || it.column === "needs-you") && isRep(it) && (!it.collaboration || it.collaboration.rootTaskId === it.id)).length;
-
 function goTab(tab: Tab, after?: () => void) {
   after?.();
   if (tab === "work") {
+    sidebarArchiveOpen.value = false;
+    if (sidebarScope.value !== "all") setSidebarScope("all");
     if (route.value.tab === "work" && route.value.item === "assistant") {
       whence.value = null;
       history.replaceState(null, "", location.pathname + "?tab=work&item=assistant");
@@ -158,8 +154,8 @@ function BrandBar({ onClose, onCollapse }: { onClose?: () => void; onCollapse?: 
         <button type="button" class="nx-sb-icbtn" title={t("搜索与命令（{0}）", modKey("K"))} aria-label={t("搜索")} onClick={() => { onClose?.(); paletteOpen.value = true; }}>
           <NavIc><circle cx="8.8" cy="8.8" r="5.2" /><path d="m13 13 3.8 3.8" /></NavIc>
         </button>
-        <button type="button" class="nx-sb-icbtn nx-new-btn" title={t("新建（N）")} aria-label={t("新建")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={() => { onClose?.(); openPicker(); }}>
-          <NavIc><path d="M10 4.2v11.6M4.2 10h11.6" /></NavIc>
+        <button type="button" class="nx-sb-icbtn nx-new-btn" title={t("指定角色或目录（N）")} aria-label={t("指定角色或目录")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={() => { onClose?.(); openPicker(); }}>
+          <NavIc><circle cx="8" cy="6" r="3"/><path d="M2 16a6 5 0 0 1 11-3M15.5 10v6M12.5 13h6" /></NavIc>
         </button>
         {onCollapse && (
           <button type="button" class="nx-sb-icbtn" data-act="collapse-rail" title={t("收起侧栏（{0}）", modKey("1"))} aria-label={t("收起侧栏")} onClick={onCollapse}>
@@ -176,90 +172,20 @@ function BrandBar({ onClose, onCollapse }: { onClose?: () => void; onCollapse?: 
   );
 }
 
-function ButlerNavRow({ onNavigate }: { onNavigate?: () => void }) {
+function NewConversation({ onNavigate }: { onNavigate?: () => void }) {
   const r = route.value;
-  const on = r.tab === "work" && (r.item === "assistant" || !r.item);
-  const name = assistantName();
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  async function save() {
-    const next = draft.replace(/\s+/g, " ").trim().slice(0, 40);
-    if (!next || next === name) { setEditing(false); return; }
-    setBusy(true);
-    const res = await postResult<{ assistantName?: string; msg?: string }>("/api/assistant/name", { name: next });
-    setBusy(false);
-    if (!res.ok) { toast(t(res.msg || "改名失败"), "bad"); return; }
-    const finalName = res.assistantName || next;
-    setAssistantName(finalName);
-    if (daemonState.value) daemonState.value = { ...daemonState.value, assistantName: finalName };
-    setEditing(false);
-    toast(t("已改名为「{0}」", finalName));
-  }
-
-  if (editing) {
-    return (
-      <form class="nx-sb-butler-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
-        <input
-          type="text"
-          class="nx-sb-brand-in"
-          maxLength={40}
-          value={draft}
-          disabled={busy}
-          placeholder={t("输入管家称呼")}
-          aria-label={t("管家称呼")}
-          autoFocus
-          onInput={(e) => setDraft((e.currentTarget as HTMLInputElement).value)}
-          onBlur={() => { if (!busy) void save(); }}
-          onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setEditing(false); } }}
-        />
-      </form>
-    );
-  }
-
-  const deskTitle = t("{0} 主对话", name);
-  const butlerTitle = `${deskTitle} (${KEY_HINT.work})`;
-  const pendingCount = needsYou();
-  const activeCount = deskActiveCount();
   return (
-    <div class="nx-nav-butler nx-desk-entry-wrap">
-      <button
-        type="button"
-        class="nx-desk-entry"
-        data-nav-key="work"
-        data-on={on ? "true" : undefined}
-        aria-current={on ? "page" : undefined}
-        title={butlerTitle}
-        aria-keyshortcuts={KEY_HINT.work}
-        onClick={() => {
-          sidebarArchiveOpen.value = false;
-          if (sidebarScope.value === "observe") setSidebarScope("all");
-          goTab("work", onNavigate);
-        }}
-      >
-        <span class="nx-desk-entry-av">
-          <img src="/achai.png" alt="" width="24" height="24" aria-hidden="true" />
-          {pendingCount > 0 && <span class="nx-desk-entry-av-dot mono" aria-label={t("{0} 件待处理", pendingCount)}>{pendingCount > 99 ? "99+" : pendingCount}</span>}
-        </span>
-        <span class="nx-desk-entry-t">{deskTitle}</span>
-        {activeCount > 0 && <span class="nx-desk-entry-cnt mono">{t("{0} 事卡", activeCount)}</span>}
-      </button>
-      <button
-        type="button"
-        class="nx-nav-edit"
-        title={t("自定义管家称呼")}
-        aria-label={t("改名")}
-        onClick={(e) => { e.stopPropagation(); setDraft(name); setEditing(true); }}
-      >
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.3 2.7a1.4 1.4 0 0 1 2 2L5.6 12.4 2.5 13.5l1.1-3.1z" /></svg>
-      </button>
-    </div>
+    <button type="button" class="nx-start-chat" data-nav-key="work"
+      aria-current={r.tab === "work" && (r.item === "assistant" || r.item === "new:assistant") ? "page" : undefined}
+      title={t("新建会话")} aria-keyshortcuts="1" onClick={() => goTab("work", onNavigate)}>
+      <NavIc><path d="M10 3.5v13M3.5 10h13" /></NavIc>
+      {t("新建会话")}
+    </button>
   );
 }
 
 function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) {
-  if (tab === "work") return <ButlerNavRow onNavigate={onNavigate} />;
+  if (tab === "work") return <NewConversation onNavigate={onNavigate} />;
   const r = route.value;
   const on = r.tab === tab && !(tab === "plugins" && r.item && pinnedViews.value.some((v) => v.id === r.item));
   // 宽栏下方已直接常驻展开「需要你」工作区；「今日」不再错挂工作待办计数
@@ -302,7 +228,7 @@ function WideSidebar({ floating = false, onClose, onCollapse, scrollTopRef }: { 
           return <button key={v.id} type="button" class="nx-nav-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => { onClose?.(); navigate({ tab: "plugins", item: v.id }); }}><span class="nx-nav-l"><NavIc><path d={viewIconPath(v.icon)} /></NavIc><span class="nx-nav-label">{t(v.name)}</span></span></button>;
         })}
       </div>
-      <ButlerNavRow onNavigate={onClose} />
+      <NewConversation onNavigate={onClose} />
       <ImportProgress />
       <div class="nx-sb-matters-wrap" data-work-sidebar data-nav-list>
         <SidebarMatters onNavigate={onClose} scrollTopRef={scrollTopRef} />
@@ -320,12 +246,12 @@ function WideSidebar({ floating = false, onClose, onCollapse, scrollTopRef }: { 
 }
 
 function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle?: string }) {
-  const r = route.value, badge = needsYou(), custom = assistantName() !== DEFAULT_ASSISTANT_NAME;
+  const r = route.value, badge = needsYou();
   const activePinned = r.tab === "plugins" && !!r.item && pinnedViews.value.some((v) => v.id === r.item);
   const slimBtn = (tab: Tab) => {
     const on = r.tab === tab && !(tab === "plugins" && activePinned);
-    const lbl = tab === "work" && custom ? assistantName() : t(SHORT_LABEL[tab]);
-    const fullTitle = tab === "work" && custom ? `${assistantName()} · ${t("主对话")} (${KEY_HINT[tab]})` : `${t(LABEL[tab])} (${KEY_HINT[tab]})`;
+    const lbl = t(SHORT_LABEL[tab]);
+    const fullTitle = `${t(LABEL[tab])} (${KEY_HINT[tab]})`;
     const tabBadge = tab === "work" ? badge : 0;
     return (
       <button key={tab} type="button" class="nx-slim-item" data-nav-key={tab} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={fullTitle} aria-keyshortcuts={KEY_HINT[tab]} onClick={() => goTab(tab)}>
@@ -355,7 +281,7 @@ function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle
           );
         })}
       </div>
-      <button type="button" class="nx-slim-item nx-new-btn" title={t("新建（N）")} aria-label={t("新建")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={openPicker}>
+      <button type="button" class="nx-slim-item nx-new-btn" title={t("指定角色或目录（N）")} aria-label={t("指定角色或目录")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={openPicker}>
         <NavIc><path d="M10 4v12M4 10h12" /></NavIc><span>{t("新建")}</span>
       </button>
       <ActiveEnginePill slim />
@@ -369,7 +295,7 @@ function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle
 function MobileBar() {
   const r = route.value;
   const n = needsYou();
-  const onChat = r.tab === "work" && paneKind(r.item) === "assistant";
+  const onChat = r.tab === "work" && paneKind(r.item) === "assistant" && !r.item?.startsWith("as:");
   const onWork = r.tab === "work" && !onChat;
   const item = (key: Tab | "chat", on: boolean, label: string, go: () => void, badge = 0) => (
     <button type="button" class="nx-bar-item" data-nav-key={key} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} onClick={go}>
@@ -379,9 +305,9 @@ function MobileBar() {
   );
   return (
     <nav class="nx-bar" aria-label={t("主导航")}>
-      {item("work", onWork, "工作", () => navigate({ tab: "work", item: null }), n)}
+      {item("work", onWork, "会话", () => navigate({ tab: "work", item: null }), n)}
       {item("today", r.tab === "today", "今日", () => goTab("today"))}
-      {item("chat", onChat, "对话", () => navigate({ tab: "work", item: "assistant", drawer: null, turn: null }))}
+      {item("chat", onChat, "新会话", () => navigate({ tab: "work", item: "assistant", drawer: null, turn: null }))}
     </nav>
   );
 }
@@ -400,6 +326,7 @@ function Fab() {
   const r = route.value;
   // 手机文件列表右侧整列都是下载按钮，避免新建浮钮遮住原件操作。
   if (r.tab === "notes" && r.libraryTab === "files") return null;
+  if (r.tab === "today" && r.todayView === "board") return null;
   if (r.tab === "work" && r.item) return null;
   return (
     <button type="button" class="nx-fab" aria-label={t("新建")} aria-haspopup="dialog" onClick={openPicker}>
