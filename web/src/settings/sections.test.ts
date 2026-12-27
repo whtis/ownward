@@ -135,3 +135,13 @@ test("扩展开关按拼出来的标签也搜得到：中文「启用扩展 dev�
   expect(texts).toContain("启用扩展 dev");
   expect(texts).toContain("Enable extension dev");
 });
+
+test("设置搜索中分别按中文、英文和点分路径定位 Codex 分叉或加速", () => {
+  for (const [leaf, terms] of [
+    ["fork", ["会话分叉", "fork", "providers.codex.fork"]],
+    ["serviceTier", ["GPT 加速", "Fast", "providers.codex.serviceTier"]],
+  ] as const) for (const term of terms) {
+    const models = searchSettings(fields, term, k => k).find(section => section.id === "models");
+    expect(models?.pointers.has("/providers/codex/" + leaf)).toBe(true);
+  }
+});

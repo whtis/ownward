@@ -472,11 +472,14 @@ exit 0
 
     // 实际运行生成的 deferred-promote.sh（mock launchctl + mock install.sh）：
     // 应免等空闲直接跑完，且 log1 与 log2 都写上 INSTALL_EXIT 0！
-    const execReconciler = Bun.spawnSync(["bash", join(env.dev, "data", "staging", "deferred-promote.sh")], {
+    // 延迟脚本会重新设置 PATH，须用 shell 函数拦住最后一次 bootout，避免碰到本机 launchd。
+    const execReconciler = Bun.spawnSync(["bash", "-c", 'launchctl() { "$MOCK_LAUNCHCTL" "$@"; }; source "$1"',
+      "_", join(env.dev, "data", "staging", "deferred-promote.sh")], {
       cwd: env.prod,
-      env: { ...process.env, PATH: `${mockBin}:${process.env.PATH}` },
+      env: { ...process.env, MOCK_LAUNCHCTL: join(mockBin, "launchctl") },
     });
     expect(execReconciler.exitCode, execReconciler.stderr.toString()).toBe(0);
+    expect(readFileSync(launchLog, "utf8").split("\n").filter(l => l.startsWith("bootout "))).toHaveLength(2);
     expect(readFileSync(log1, "utf8")).toContain("INSTALL_EXIT 0");
     expect(readFileSync(log2, "utf8")).toContain("INSTALL_EXIT 0");
 

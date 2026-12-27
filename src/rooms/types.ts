@@ -38,6 +38,9 @@ export type RoomChannelBinding =
   | { kind: "lark-group"; chatId: string; rootMessageId?: string };
 
 export interface Room {
+  workflowId?: string;
+  workflowRevision?: number;
+  workflowTaskIds?: string[];
   id: string;
   title: string;
   goal: string;

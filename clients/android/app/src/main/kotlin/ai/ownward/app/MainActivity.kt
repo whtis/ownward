@@ -348,7 +348,7 @@ private fun MainShell(
         }
     }
 
-    CompositionLocalProvider(LocalHazeState provides hazeState) {
+    CompositionLocalProvider(LocalHazeState provides hazeState, ai.ownward.app.ui.LocalLibraryBase provides client.absUrl("")) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -550,7 +550,11 @@ private fun MainShell(
                                         client = client,
                                         taskId = curTaskId,
                                         onBack = { nav.popBackStack() },
-                                        onOpenTask = { nextId -> if (nextId.isNotEmpty() && nextId != curTaskId) nav.navigate(taskRoute(nextId)) },
+                                        onOpenTask = { nextId ->
+                                            if (nav.currentBackStackEntry == entry && nextId.isNotEmpty() && nextId != curTaskId) {
+                                                nav.navigate(taskRoute(nextId))
+                                            }
+                                        },
                                         onOpenAssistant = { key -> nav.navigate(assistantRoute(key)) },
                                         threadIndex = entry.arguments?.getString("thread")?.toIntOrNull(),
                                         initialView = entry.arguments?.getString("view"),

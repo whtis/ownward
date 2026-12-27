@@ -17,7 +17,7 @@ enum InlineRun: Equatable, Sendable {
     case bold(String)
     case italic(String)
     case code(String)
-    case link(text: String, url: String)
+    case link(text: String, url: String, bold: Bool = false, italic: Bool = false)
 }
 
 enum MarkdownParser {
@@ -26,7 +26,7 @@ enum MarkdownParser {
     private static let bulletRe = try! NSRegularExpression(pattern: "^\\s*[-*]\\s+")
     private static let orderedRe = try! NSRegularExpression(pattern: "^\\s*\\d+[.)]\\s+")
     private static let inlineRe = try! NSRegularExpression(
-        pattern: "(\\*\\*(.+?)\\*\\*)|(\\*(.+?)\\*)|(`([^`]+)`)|(\\[([^\\]]+)\\]\\((https?://[^)\\s]+)\\))")
+        pattern: #"(?i)\*\*(.+?)\*\*|\*(.+?)\*|`([^`]+)`|\[([^\[\]\n]+)\]\(((?:https?://|/share/|/library(?=[/?#]))(?:[^\s()<>]++|\([^\s()<>]*\))++)\)|(https?://[^\s<>`，。！？；、）]+)"#)
 
     private static func matches(_ re: NSRegularExpression, _ s: String) -> Bool {
         re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
@@ -129,8 +129,8 @@ enum MarkdownParser {
         return blocks
     }
 
-    /// 行内语法：**粗** *斜* `代码` [文字](https://链接)
-    static func inlineRuns(_ text: String) -> [InlineRun] {
+    /// 强调内再次识别链接，行内代码不参与。保留原始 URL，尤其是凭码直达的片段。
+    static func inlineRuns(_ text: String, plain: Bool = false, nested: Bool = false) -> [InlineRun] {
         var runs: [InlineRun] = []
         let ns = text as NSString
         var cursor = 0
@@ -142,11 +142,33 @@ enum MarkdownParser {
                 let r = m.range(at: i)
                 return r.location == NSNotFound || r.length == 0 ? nil : ns.substring(with: r)
             }
-            if let b = group(2) { runs.append(.bold(b)) }
-            else if let it = group(4) { runs.append(.italic(it)) }
-            else if let c = group(6) { runs.append(.code(c)) }
-            else if let t = group(8), let u = group(9) { runs.append(.link(text: t, url: u)) }
-            cursor = m.range.location + m.range.length
+            if let t = group(4), let u = group(5) {
+                let bold = t.hasPrefix("**") && t.hasSuffix("**") && t.count > 4
+                runs.append(.link(text: bold ? String(t.dropFirst(2).dropLast(2)) : t, url: u, bold: bold))
+            } else if let raw = group(6) {
+                var url = raw
+                while let last = url.last, ".,;!]}\"".contains(last) { url.removeLast() }
+                if url.last == ")", url.filter({ $0 == ")" }).count > url.filter({ $0 == "(" }).count { url.removeLast() }
+                runs.append(.link(text: url, url: url))
+                if url != raw { runs.append(.text(String(raw.dropFirst(url.count)))) }
+            } else if let c = group(3) {
+                runs.append(.code(plain ? ns.substring(with: m.range) : c))
+            } else if let inner = group(1) ?? group(2) {
+                if nested || (plain && !inner.contains("](") && !inner.contains("://")) {
+                    runs.append(.text(ns.substring(with: m.range)))
+                } else {
+                    let bold = group(1) != nil
+                    for run in inlineRuns(inner, plain: plain, nested: true) {
+                        switch run {
+                        case .link(let label, let url, let strong, _):
+                            runs.append(.link(text: label, url: url, bold: strong || bold, italic: !bold))
+                        case .text(let value): runs.append(bold ? .bold(value) : .italic(value))
+                        default: runs.append(run)
+                        }
+                    }
+                }
+            }
+            cursor = NSMaxRange(m.range)
         }
         if cursor < ns.length { runs.append(.text(ns.substring(from: cursor))) }
         return runs

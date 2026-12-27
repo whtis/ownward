@@ -67,6 +67,7 @@ import ai.ownward.app.data.ReadUploadResult
 import ai.ownward.app.data.RoleDetailResponse
 import ai.ownward.app.data.RoleSessionItem
 import ai.ownward.app.data.RoleSessionsResponse
+import ai.ownward.app.data.StateSnapshot
 import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.data.UploadReader
 import ai.ownward.app.ui.theme.ownwardColors
@@ -97,7 +98,7 @@ fun RoleHubScreen(
     var pendingUploads by remember(roleId) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
     var uploadingCount by remember(roleId) { mutableStateOf(0) }
     var newEngine by remember(roleId) { mutableStateOf<ActiveEngineSpec?>(null) }
-    var globalEngine by remember { mutableStateOf<ActiveEngineSpec?>(null) }
+    var engineState by remember(client) { mutableStateOf<StateSnapshot?>(null) }
     var sending by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -160,7 +161,6 @@ fun RoleHubScreen(
     suspend fun load() = coroutineScope {
         loading = true
         val dDef = async { runCatching { client.roleDetail(roleId) }.getOrNull() }
-        val aeDef = async { runCatching { client.activeEngine().activeEngine }.getOrNull() }
         try {
             sessions = client.roleSessions(roleId)
             error = null
@@ -169,7 +169,6 @@ fun RoleHubScreen(
             error = e.message
         }
         detail = dDef.await()
-        globalEngine = aeDef.await()
         loading = false
     }
 
@@ -190,18 +189,25 @@ fun RoleHubScreen(
         }
     }
     val effectiveCont = continuable != null && sendCont
-    val defaultEngineLabel = remember(globalEngine, detail) {
-        val ae = globalEngine
-        when {
-            ae != null && ae.provider.isNotEmpty() ->
-                listOf(ae.model.ifEmpty { ae.provider }, ae.effort).filter(String::isNotEmpty).joinToString(" · ")
-            !detail?.role?.engine.isNullOrEmpty() -> {
-                val r = detail!!.role!!
-                listOf(r.model?.takeIf { it.isNotEmpty() } ?: r.engine.orEmpty(), r.effort.orEmpty()).filter(String::isNotEmpty).joinToString(" · ")
-            }
-            else -> null
+    // 续聊按目标会话实际引擎和账号取数，不借用旁边新派的选项。
+    val continueId = continuable?.id?.takeIf { effectiveCont }
+    var bound by remember(client, continueId) { mutableStateOf<ActiveEngineSpec?>(null) }
+    Poller(key = client) {
+        engineState = runCatching { client.state() }.getOrNull()
+        60_000L
+    }
+    if (continueId != null) {
+        Poller(key = client to continueId) {
+            bound = runCatching { client.devMessages(continueId, tail = 0).quotaEngine() }.getOrNull()
+            60_000L
         }
     }
+    val defaultEngine = engineState?.roleDefault(detail?.role)
+    val defaultEngineLabel = defaultEngine?.pickerLabel
+    val quota = rememberQuota(
+        client, if (effectiveCont) bound else newEngine ?: defaultEngine, engineState?.timezone,
+        verifiedSession = effectiveCont,
+    )
     val liveSessions = remember(allItems) { allItems.filter { !it.archived && it.kind != "role-main" } }
     val archivedSessions = remember(allItems) { allItems.filter { it.archived && it.kind != "role-main" } }
     val activeBanner = remember(allItems, activeTaskId, mainTaskId) {
@@ -229,7 +235,7 @@ fun RoleHubScreen(
         sending = true
         scope.launch {
             try {
-                if (effectiveCont && continuable != null) {
+                if (effectiveCont) {
                     val r = client.devSend(continuable.id, trimmed, images = imgs, uploadScope = sc)
                     if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
                     else {
@@ -342,6 +348,7 @@ fun RoleHubScreen(
                     }
                 }
                 OwnwardComposer(
+                    quota = quota,
                     input = input,
                     onInput = { input = it },
                     pendingImages = pendingImages,

@@ -2,11 +2,28 @@
 
 以下文件路径均相对于仓库根目录。修改代码的开发流程、验证门禁与安全红线见 [AGENTS.md](../AGENTS.md)。
 
+## 工作台设置
+
+在「设置」里搜索中文名、英文名、点分键名或以斜线开头的字段路径。⌘K 也能按完整键名直达。旧版「引擎与安全」的分叉书签会定位到「模型」。值旁显示来自内置默认、本机或部署覆盖层。若存在部署覆盖，修改写到这一层，清除后回到下一层的值。浏览器语言只影响当前浏览器。
+
+**Codex 会话分叉与加速** 位于「设置 → 模型 → 各引擎默认模型 → Codex」。关闭分叉时，从会话点击「去开启」可直接定位。保存后，点「继续分叉」才会新建会话。原会话保持运行。
+
+- 「跟随 CLI」读取 Codex 配置的默认档位。可改为「标准」或「Fast」，只写 Ownward 的设置。Fast 可能增加用量，只有目录能确认目标模型支持时才可选。使用专用 Codex Home 的会话跟随自己的 CLI 环境。
+- 新分支默认使用**发送分支第一条消息时**的设置。若父线程档位可核实且模型可用，勾选「本次分叉沿用…档位」可覆盖本次分支首轮。之后续聊保留分支自己的线程档位。模型、思考深度和加速分别设置。
+- 输入框模型菜单分别显示会话档位和新会话默认档位。会话档位从该线程原生记录读取，缺失或读取未完成时显示未知。Fast 表示线程选择，无法证明实际调度、速度或计费。当前 CLI 的分支首轮使用兼容参数 `-c service_tier=…`，该用法已被标记弃用，升级 Codex 后需复测。
+
+**保存与加载**。常规改动进入草稿，经校验和审阅后应用。实验室开关和浏览器偏好即时保存。端口、授权目录、启动命令和工具等高风险修改需确认影响。模型探测或后台任务在保存后就可能执行新命令，会话引擎在 Runner 重载后使用新的启动配置。命令参数、MCP 环境值只显示保留标记。更换程序或服务名后需要重新填写相应参数。外部修改导致版本不一致时，保留草稿并停止写入，核对后放弃旧草稿再编辑。GitHub 指定仓库最多 20 个，恢复全部仓库需确认。
+
+分叉在下次操作时读取，默认模型和服务档位用于新线程，连接器配置在重连时生效。启动时读取的字段由 Runner 和 daemon 报告待加载路径。「引擎与安全」可查看已安装、已启用、实际加载状态和适配器版本。变更这些字段后，等待任务空闲再按运维流程配对升级服务。预发布隔离和飞书订阅类型数量在「部署信息」只读展示。
+
+**旧配置兼容**。用户画像的称呼在 `prompts/owner.md` 中维护，安装程序仅在初始化画像时读取旧 `owner.name`。默认配置已移除该字段及四个引擎的占位版号，保留已有安装的数据。协作室链接统一取工作台端口。Git 清理旧 `weekdaysOnly` 按层映射为工作日频率，编辑频率时移除同层旧键。
+
+研发工作流的模型选择、需求箱、版本验收和生产放行见[研发工作流与需求箱](development-workflow.md)。
+
 ## 配置键
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `owner.name` | `""` | 称呼。注入 AI 对话/日报/routine 草稿（「我是谁」）|
 | `timezone` | `auto` | 所有时间显示与定时判断（`auto` 自动检测系统 IANA 时区，`install.sh` 首次初始化也会把本机时区写入 `config.json`）|
 | `lang` | `auto` | 界面语言：`zh` \| `en` \| `auto`（`auto` 跟随浏览器）。`/api/state.lang` 回它，新前端壳 HTML 的 `<html lang>` 按它改写；浏览器里显式选过的语言（localStorage `ownward-lang`）仍优先 |
 | `quietHours` | `23:00–08:00` | 静默时段：通知降级为日志，早上心跳补提醒 |
@@ -44,7 +61,13 @@
 | `engine.compactAtTokens` | `180000` | 长会话自动压缩的默认绝对上限（`src/compact-policy.ts` + `src/session-compact.ts`）：生效阈值取 `min(模型实际窗口 × compactWindowPercent%, 引擎绝对上限)`，主会话 `org-main` 额外封顶 `100000`。Claude / Antigravity / CodeBuddy 后台会话在轮次之间空闲超阈值时自动发 `/compact`（agy 与 codebuddy 须在 `session-updated.commands` 里宣告了 `compact`），同一会话 15 分钟冷却、每轮巡检（120s）最多发 2 个且主会话优先，维护轮不改写 `endedAt` / `exitCode`；上下文只认 request 级**正值** usage（Magpie 等兼容网关会从 `message_delta` 补采）。Codex 走无状态 `codex exec`，由 Runner 启动时自动按同一套公式透传 `--config model_auto_compact_token_limit=<N>`（尊重 `~/.codex/config.toml` 里更严格的上限，支持配置热重载）。0 关闭未单独覆盖的引擎；`engine.autoCompact=false` 关闭全部引擎 |
 | `engine.compactWindowPercent` | `70` | 窗口比例上限（0–95 整数百分比，0 表示不按窗口百分比封顶，只看绝对上限）：自动适配 128k/200k 小窗口与 1M 大窗口（如 200k 窗口 70% = 140k，早于引擎原生线；1M 窗口受绝对上限封顶，不拖到 700k+）|
 | `engine.compactByProvider` | `{claude:0, agy:0, codex:220000, codebuddy:0}` | 按引擎覆盖绝对 token 上限（`0` 表示沿用 `engine.compactAtTokens`）。Codex 默认 `220000`，配合 70% 窗口比例可在 272k 模型下约 190k、在 500k/872k 扩展窗口下 220k 触发原生压缩，守住 >272k 长上下文计价阶梯 |
-| `providers.<id>.defaultModel` / `defaultEffort` | `""` | 各引擎（`claude-code` / `codex` / `agy` / `pi`）在 Ownward 内的默认真实模型与默认思考深度，可在「设置 → 模型 → 各引擎默认模型」直接下拉选择并热生效；切引擎、派发或未显式指定模型时优先采用（按实时目录软校验，退市时自动回退 CLI 自身配置或目录首项），选择器不再展示笼统的「默认模型」空项 |
+| `providers.codex.fork` | `false` | 允许从最后一个完整轮次分叉 |
+| `providers.codex.serviceTier` | `auto` | 跟随 CLI、标准（`default`）或 Fast（`priority`） |
+| `providers.codebuddy.enabled` / `command` | `false` / `["codebuddy"]` | 开启和配置 CodeBuddy 对话引擎 |
+| `llm.fallbackEngine` | `off` | 后台 AI 发生可重试错误时尝试已安装的备用引擎，兼容旧值 false |
+| `llm.agyBin` / `llm.codebuddyBin` / `llm.piBin` | `""` | 后台程序路径或探测路径。Antigravity 已自定义引擎命令时优先该程序。pi 此项只影响探测。Runner 启动以各引擎命令为准 |
+| `assistant.consultTimeoutSec` | `300` | 主助手工具等待秒数，调用方另留 30 秒返回时间 |
+| `providers.<id>.defaultModel` / `defaultEffort` | `""` | 各引擎（`claude-code` / `codex` / `codebuddy` / `agy` / `pi`）在 Ownward 内的默认真实模型与默认思考深度，可在「设置 → 模型 → 各引擎默认模型」直接下拉选择并热生效；切引擎、派发或未显式指定模型时优先采用（按实时目录软校验，退市时自动回退 CLI 自身配置或目录首项），选择器不再展示笼统的「默认模型」空项 |
 | `providers.agy.mcpServers` | `[]` | agy acp 在 `session/new` / `session/resume` 时**同步**预加载的额外 stdio MCP：`[{name, command, args, env}]`（`env` 可写对象或 `[{name,value}]`；保留名 `ownward` 不许占）。用途：agy 插件 MCP（如 agy-fast）在 ACP 冷启时异步加载、第一轮工具表里没有（2026-12-01 实测：首轮 NONE、第二轮才出现）。名字写成插件注册时的同名（agy-fast 是 `agy-fast_fast`，工具名才是 `mcp_agy-fast_fast_*`，插件随后加载也不会重复注册）；`command` 写绝对路径（launchd 的 PATH 不含 nvm）|
 | `providers.agy.idleTtlMs` | `1200000` | 空闲的 `agy acp` 常驻进程（连同它拉起的 MCP 子进程）多久没活动就回收，`nativeRef` 保留，下一句自动 `session/resume`（多 2–6 秒冷启）。0 = 不回收 |
 | `providers.pi.enabled` | `false` | 启用 pi（`@earendil-works/pi-coding-agent`）作为可派发引擎。opt-in 默认关闭；支持流式输出、续聊、中断、会话内 `set-options` 与 `--fork`，不支持沙箱/审批/额外目录/图片入参与主会话 MCP 编排 |
@@ -70,6 +93,7 @@
 | `assistant.provider` | `""` | Ownward 主会话专用引擎（`claude` / `codex` / `agy` / `codebuddy`，不含无 MCP 编排协议的 `pi`）；留空则跟随当前活跃引擎与派发默认 |
 | `assistant.model` | `""` | Ownward 主会话专用模型（需搭配 `assistant.provider` 使用；未指定引擎时仅作 Claude 兜底回退，留空跟随引擎默认）|
 | `assistant.lark.enabled` | `false` | 飞书私聊 → 主助手（`src/lark-assistant.ts`）：你本人私聊机器人的文字消息交给主助手按 `prompts/assistant.md` 分派，它的每条回话引用你那条原话回到同一个私聊（引用失败只记日志，不改成直接发——超时时请求多半已到，再发就是两条）——直接回答 / 失败是一行文字，派了 / 追加了是带「打开任务」的卡，拿不准交给谁是带候选按钮的选角色卡（点了和网页同一个入口），任务的结论原样整段回来（markdown 渲染，最多 6000 字，末尾一行落款写谁办的、任务链接），可以直接转发。只认你本人（`notify.larkUserId`）的私聊，别人的、群里的照旧走 triage；图片 / 文件回一句「只收文字」。接管的消息不再进 triage、不计飞书 tab 未读。需要 `connectors.lark.enabled` + 机器人订阅了 `im.message.receive_v1` 与 `card.action.trigger`。预发布的安全覆盖会把它关掉 |
+| `assistant.lark.workflowDraftBotId`、`assistant.lark.workflowDraftRoleId` | 均为空 | 仅当两个值都匹配已绑定的主助手机器人和目标项目 Owner 时，本人私聊 `/需求草稿 正文` 才可入箱。需已开启协作室。只保存，不派发，不回消息。详见[需求箱](development-workflow.md#飞书私聊收集)。 |
 | `connectors.*` | 全关 | 内置事件连接器（飞书、GitHub），见下节 |
 
 ## 模型目录与思考深度
@@ -78,19 +102,21 @@ Ownward 启动 Codex Provider 时为项目指令预留 128 KiB。本机 Codex �
 
 思考深度与模型目录统一由各家 CLI 动态拉取（`/api/providers/catalog`，支持 `?refresh=1` 强制刷新，默认缓存 6 小时，前后端不再硬编码写死具体模型清单）：
 - **Claude Code**：档位与别名解析 `claude --help`，自定义与账号扩展型号读取 `~/.claude.json`（`additionalModelOptionsCache`）及 `~/.claude/settings.json`（`modelPicker.options`、`availableModels`、`model`、`effortLevel`）；
-- **Codex**：优先实时执行 `codex debug models` 拉取当前完整模型清单与各模型思考深度，失败时回落 `$CODEX_HOME/config.toml` 的 `model_catalog_json` 与 `$CODEX_HOME/models_cache.json`；
+- **Codex**：优先实时执行 `codex debug models` 拉取当前完整模型清单与各模型思考深度，失败时回落 `$CODEX_HOME/config.toml` 的 `model_catalog_json` 与 `$CODEX_HOME/models_cache.json`。多个版本的 CLI 可能共用并覆盖这份缓存。Runner 遇到目录里没有的型号或档位组合时，会用会话对应的 Codex Home 向 CLI 复核。核实后保留原型号和档位，只提交一次请求。仍无法确认时拒绝执行，并显示待核实的组合；
 - **Antigravity (`agy`)**：实时执行 `agy models` 拉取模型族与思考深度，读取 `~/.gemini/antigravity-cli/settings.json` 的默认项（仅在 `providers.agy.enabled` 开启时探测）；
 - **CodeBuddy**：解析 `codebuddy --help` 的 `Currently supported` 与 `--effort` 档位，读取 `~/.codebuddy/settings.json`（仅在 `providers.codebuddy.enabled` 开启时探测）；
 - **pi**：实时执行 `pi --list-models` 解析 `provider/model` 型号、`thinking` / `images` 能力，读取 `~/.pi/agent/settings.json` 的默认项；支持 `off/minimal/low/medium/high/xhigh/max` 七档思考深度（`thinking=false` 的型号仅放行 `off`；仅在 `providers.pi.enabled` 开启时探测）。
-Codex 的「Fast」（`service_tier = "priority"`，更快但额度消耗更高）目前跟随你的 `~/.codex/config.toml`，Ownward 不单独下发。
+
+Codex 新会话默认跟随对应的 Codex CLI 配置。在[工作台设置](#工作台设置)中选择「标准」或「Fast」可覆盖这个默认值。Fast 对应 `service_tier = "priority"`，可能增加用量。已有会话续聊沿用该线程的档位。
+
 Claude Code 的 Fast mode 在 headless 下要 `--settings '{"fastMode":true}'` 才允许开启，且订阅未开 extra usage 的账号
 会被服务端拒（init 帧 `fast_mode_disabled_reason=extra_usage_disabled`），Ownward 暂不暴露开关。
 Claude 和 Codex 的订阅额度来自 `/api/usage`，均缓存 60 秒。Claude 优先读 OMC statusline 缓存，必要时用 Keychain 里的 OAuth token
 请求 `api.anthropic.com/api/oauth/usage`（5h 和可选的周窗口）。Codex 用 `$CODEX_HOME/auth.json` 的 ChatGPT token
 请求 `chatgpt.com/backend-api/wham/usage`，只取账号的主、次窗口，按模型单独计量的额度不计入这里。
-侧栏按派发默认引擎显示账号各窗口的已用比例，自动模式跟随角色，无读数时不展示百分比。任务抽屉按会话引擎取数，系统运行页列出各家。
+输入框按会话引擎或当前草稿展示已用比例，点击可查看重置和更新时间。前台约每分钟查询，Claude 的 OMC 快照最多沿用 15 分钟。切换账号后上游缓存可能暂未更新。Codex 会话绑定的目录与额度来源不同，或新建时额度源指向非默认账号，就不显示该账号的百分比。侧栏保留派发默认值选择器，任务抽屉按会话引擎取数，系统运行页列出各家。历史 token 和折算费用另见「用量统计」。
 
-AGY 额度通过 `GET /api/usage?provider=agy` 单独按需查询，要求开启 `providers.agy.enabled` 并使用原版 agy 1.5.22+（单个可执行文件，默认 `agy`）。请在本机 CLI 登录。Ownward 只运行 `agy --version` 和 `agy usage --json` 查询额度，由 CLI 管理认证。按 Gemini、Claude/GPT 分组显示返回的 5h 和周窗口已用比例，仅在有实际重置时间时展示。侧栏悬停窗口可查看重置时间，「系统状态 → 运行状态 → 订阅额度」和任务抽屉可查看详情。仅报次数、使用 API key 或账号不返回比例时，不估算剩余额度。
+AGY 额度通过 `GET /api/usage?provider=agy` 单独按需查询，要求开启 `providers.agy.enabled` 并使用原版 agy 1.5.22+（单个可执行文件，默认 `agy`）。请在本机 CLI 登录。Ownward 只运行 `agy --version` 和 `agy usage --json` 查询额度，由 CLI 管理认证。输入区按当前模型所属的 Gemini 或 Claude/GPT 组显示 5h 和周窗口已用比例。组别未知时可点开查看各组。仅在有实际重置时间时显示重置提示。「系统状态 → 运行状态 → 订阅额度」和任务抽屉也可查看详情。仅报次数、使用 API key 或账号不返回比例时，不估算剩余额度。
 
 查看时每分钟请求一次，daemon 合并并发查询，通常缓存 5 分钟，刷新失败清空并等待 1 分钟，遇到限频等待 15 分钟。切换本机 CLI 账号后请留意更新时间，缓存过期后才会重新读取。详见[额度来源、政策核查与上游风险](agy-quota-2026-12-26.md)。
 
@@ -134,7 +160,7 @@ AGY 额度通过 `GET /api/usage?provider=agy` 单独按需查询，要求开启
 
 ## 开启事件源
 
-每个源都是 `config.json` 里把 `connectors.<name>.enabled` 设 `true` + 装好对应 CLI/凭据，重启 daemon。
+在「设置 → 连接器」开启对应事件源，并准备对应的 CLI 或凭据。保存后检查连接器是否已重连。
 装好后 dashboard「系统」tab 的健康区能看到每个源最近一次心跳。
 
 ### 飞书（lark）
@@ -203,6 +229,10 @@ own skills unlink <name>         # 解除同步链接
 V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` / `at` / `dates`，持久化在 `data/shifts.json`，最近 30 条运行记录，连续失败 5 次自动暂停），旧 `role-automations` 与 `routines` 子系统已统一收口到 Shift。支持 Web 界面、MCP 工具（`shift_*`）及 `own shift <list|run|history|enable|disable>` 轻量运维。
 
 同一条规则每次只运行一轮。手动试跑与定时触发共用执行记录，试跑不会消耗一次性排期。运行中改期、修改角色或切换目录对后续执行生效，换角色或目录会解除原持久会话绑定。本轮结果沿用触发时的名称与投递设置。删除规则不会中断已经派发的任务。
+
+## BOSS 直聘投递管理
+
+入口在本机「设置 → 连接器」。[首次配置、历史导入、自动执行和异常恢复](boss-applications.md)说明了适用范围。个人投递数据和时间计划单独保存在本机，不进入通用角色排班。
 
 ## 运维
 

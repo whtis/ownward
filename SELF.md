@@ -343,7 +343,7 @@ web/                 前端（V3 起唯一的 web 工作台；V2 的纯静态旧
                      目录：role-workspace/ 角色工作区（桌面左侧列会话、中间原生聊天、右侧当前角色事项可整列关闭；点角色直达长期聊天、角标直达待处理事项；右栏默认关且单独记开合，按实际聊天空间 ≥480 占一列、否则右侧顶层 sheet（aria-modal/data-overlay，Escape 只关自己、Tab 不进背后聊天；手机列表页不渲染活动 sheet 只留偏好），窄屏错误提示独占一行，开合不进地址；左侧角色栏任意宽可开合；GET /api/work/role-sessions 按真实 roleId 分页，历史角色与无角色分开；过程面板为主区浮层，默认收起）；
                      work-library 旧入口重定向至新建会话。work/ 工作页（ListRows.tsx / SidebarGroups.tsx 按 DESIGN §6 画分组行、家族 ×n、peek 原地三键，
                      纯逻辑 list-model.ts；Peek.tsx = 列表 peek + 手机胶囊；壳状态（分组 / 组开合 / peek / 列表抽屉）在 state/work.ts 只进 localStorage；
-                     轨底额度条 meters.tsx QuotaBars；键盘表 shortcuts.ts 按 DESIGN §8：1–6 / j k ↑↓ / Space / ⌘G / ⌘1）、
+                     输入区 meters.tsx ComposerQuota 与详情共用 quota-store.ts，跟随会话或草稿引擎。侧栏只切换派发默认值。键盘表 shortcuts.ts 按 DESIGN §8：1–6 / j k ↑↓ / Space / ⌘G / ⌘1）、
                      new/ ＋ 新建与派发（含 catalog.ts 引擎能力表 = 旧 workDialogChoice 的纯函数移植）、
                      assistant/ 主助手（model.ts = 旧 asThreads）、observe/ 「全部」模式与旁观、roles/ 角色选择与名片；
                      today/ 今日页（DESIGN.md §7）。TodayPage.tsx 总览、SessionBoard.tsx 会话看板（todayView=board）、Calendar 定时排期。看板聚合工作项与待决策列表，保留各项请求，详情和追问回原会话。

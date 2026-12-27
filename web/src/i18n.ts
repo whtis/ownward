@@ -26,7 +26,8 @@ export function resolveLang(pref: LangPref, htmlLang: string, langs: readonly st
 
 export const langPref: LangPref = readPref();
 // 壳上的 lang 要在下面赋值之前读：赋完就是解析结果，不再是 daemon 写的配置
-export const lang: Lang = resolveLang(langPref, document.documentElement.lang, navigator.languages?.length ? navigator.languages : [navigator.language || ""]);
+export const shellLang = document.documentElement.lang;
+export const lang: Lang = resolveLang(langPref, shellLang, navigator.languages?.length ? navigator.languages : [navigator.language || ""]);
 export const locale = lang === "en" ? "en-US" : "zh-CN";
 document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
 

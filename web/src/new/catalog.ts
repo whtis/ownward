@@ -3,6 +3,9 @@
 import { signal } from "@preact/signals";
 import { getJSON } from "../api.ts";
 
+export type CodexTier = "priority" | "default";
+export type CodexTierInfo = { preference: "auto" | CodexTier; cli: CodexTier | null; effective: CodexTier | null; source: "cli" | "ownward" };
+const tier = (v: unknown): CodexTier | null => v === "priority" || v === "default" ? v : null;
 export type ModelInfo = { displayName: string; description?: string; defaultEffort?: string };
 export type Cap = {
   label: string;
@@ -15,6 +18,8 @@ export type Cap = {
   cliDefault?: { model?: string; effort?: string };
 };
 export type Caps = {
+  codexTier?: CodexTierInfo;
+  codexFast?: Record<string, boolean>;
   caps: Record<string, Cap>;
   codexEfforts: Record<string, string[]>;
   codexInfo: Record<string, { displayName: string; defaultEffort: string }>;
@@ -120,6 +125,8 @@ export function applyCatalog(catalog: any): Caps | null {
   const codexModels = Array.isArray(codexRaw?.models)
     ? (codexRaw.models as any[]).filter((m) => m && typeof m.slug === "string" && m.slug && Array.isArray(m.efforts) && m.efforts.every((x: unknown) => typeof x === "string" && x))
     : [];
+  const info = codexRaw?.serviceTier;
+  const codexFast = Object.fromEntries(codexModels.filter(m => m.fast !== undefined).map(m => [m.slug, !!m.fast]));
   const codexEfforts = Object.fromEntries(codexModels.map((m) => [m.slug, [...m.efforts]]));
   const codexInfo = Object.fromEntries(codexModels.map((m) => [m.slug, { displayName: m.displayName || m.slug, defaultEffort: m.defaultEffort || "" }]));
   if (codexRaw) {
@@ -159,6 +166,10 @@ export function applyCatalog(catalog: any): Caps | null {
 
   return {
     caps,
+    codexFast,
+    ...(info && (info.source === "cli" || info.source === "ownward") ? {
+      codexTier: { preference: tier(info.preference) ?? "auto", cli: tier(info.cli), effective: tier(info.effective), source: info.source },
+    } : {}),
     codexEfforts,
     codexInfo,
     agyEfforts,
@@ -251,7 +262,7 @@ export type DraftEngineTuple = { provider: string; model: string; effort: string
 export function resolveDraftEngineDefault(
   input: {
     activeEngine?: { provider?: string; model?: string; effort?: string } | null;
-    role?: { engine?: string; model?: string; effort?: string } | null;
+    role?: { engine?: string; model?: string; effort?: string; draftEngine?: Partial<DraftEngineTuple> } | null;
     dispatchDefaults?: { provider?: string; codex?: boolean; model?: string; effort?: string } | null;
   },
   c: Caps = caps.value,
@@ -265,6 +276,8 @@ export function resolveDraftEngineDefault(
       effort: clean(input.activeEngine?.effort),
     };
   }
+  const draft = input.role?.draftEngine;
+  if (draft?.provider) return { provider: draft.provider, model: clean(draft.model), effort: clean(draft.effort) };
   const roleEngine = clean(input.role?.engine);
   const roleModel = clean(input.role?.model);
   const roleEffort = clean(input.role?.effort);

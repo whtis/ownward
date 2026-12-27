@@ -321,6 +321,8 @@ async function projectOne(event: OwnwardEvent, deps: ProjectDeps) {
     await (await import("./lark-policy.ts")).projectDailyLarkFacts(p);
     return;
   }
+  // 明确的需求草稿命令只入箱，不能作为普通聊天触发派工。
+  if (p?.chat_type === "p2p" && await (await import("../workflows/lark.ts")).handleWorkflowDraft(p)) return;
   // 角色专属机器人私聊：直接路由到该角色的 V4 会话，不走主助手与未读投影
   if (p?.chat_type === "p2p") {
     const { handleRoleLarkIntake } = await import("../lark-role-chat.ts");

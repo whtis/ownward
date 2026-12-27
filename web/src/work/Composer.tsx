@@ -2,11 +2,13 @@
 // textarea 是非受控的（值不进 Preact 状态）：会话每 2s 轮询一次会重渲染，受控输入框会在组字时被重置，中文就没法打。
 // 运行中照样能写——忙时服务端入队（规则 11），这里给「排队」语义和 ■ 中断；队列条按 queueId 撤回，绝不按下标。
 // 只旁观（输入权不在 Ownward）时禁用并给「接管输入」。草稿按一件事的 id 存 localStorage。
-// W6（DESIGN.md §6）：面 2 底 1px 边圆角 10，textarea 13.5；底栏 附件 · 模型芯片 · 权限芯片 · 右「上下文 40k · 4%」· 发送 ⏎；额度读数挪去了轨。
+// W6（DESIGN.md §6）：面 2 底 1px 边圆角 10，textarea 13.5；底栏 附件 · 模型芯片 · 权限芯片 · 右「上下文 40k · 4%」· 发送 ⏎；账号额度跟随当前会话或本次草稿。
 // 这件事有待处理的请求（坞里有东西，work/Dock.tsx dockBusy）时输入框降级：禁用、占位「先处理上面的请求，再追问…」、透明度 .7。
 // 发给谁：任务 / 线程 → 那个会话（/api/dev/send）；ask 卡 → 主助手（/api/assistant/send）；PR 卡没有输入框（list-model composeTarget）。
 import type { ComponentChildren } from "preact";
 import { signal } from "@preact/signals";
+import type { MessageQuote } from "../conversation/reply.ts";
+import { QuotePreview, useReplyDraft } from "./ReplyQuote.tsx";
 import { BreakerNotice } from "./BreakerNotice.tsx";
 import { refreshSession } from "../state/session.ts";
 import type { BreakerIncident } from "../types.ts";
@@ -21,6 +23,7 @@ import type { DevMessages, WorkItem } from "../types.ts";
 import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
+import { threadTierLabel } from "../new/codex-tier.ts";
 import { caps, modelDisplayName, refreshCatalog } from "../new/catalog.ts";
 import { addUploads, clearUploads, isImageFile, kb, removeUpload, uploadsFor, type Upload } from "../new/uploads.ts";
 import { control, interrupt, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
@@ -30,7 +33,7 @@ import { ApprovalModeSwitch } from "./gaps.tsx";
 import { getDraft, historyList, historyPush, setDraft, slashMatches } from "./drafts.ts";
 import { imageFits, prepareImage, type ComposerImage, type Said } from "./images.ts";
 import type { ComposeTarget } from "./list-model.ts";
-import { ctxInfo } from "./meters.tsx";
+import { ComposerQuota, ctxInfo } from "./meters.tsx";
 import { LazyHandoff } from "../new/relay-entry.tsx";
 import { assistantName } from "../state/assistant-name.ts";
 
@@ -95,12 +98,12 @@ function takeStranded(key: string): ComposerImage[] { const v = stranded.get(key
 /** onSend / placeholder（W2）：草稿态（＋ 新建选了对象、还没有会话）、主助手视图、随便问借这个输入框，发到哪由调用方定；
  *  返回 true = 发出去了（清草稿、记历史），false = 没发出去（原样放回）。不给就按 target 走原来的路。
  *  above：输入框上方的附加行（角色工作区的「当前上下文快捷切换」/ 已归档说明），跟着同一列宽走。 */
-export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string, engine?: EngineTuple, uploadScope?: string) => Promise<boolean>;
-export function Composer({ item, target, dev, onSend, placeholder: ph, busy, above, notices, breaker = dev?.breaker, onBreakerReset = refreshSession, defaultEngine, emptyEngineLabel }: {
+export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string, engine?: EngineTuple, uploadScope?: string, quote?: MessageQuote) => Promise<boolean>;
+export function Composer({ item, target, dev, onSend, placeholder: ph, busy, above, notices, breaker = dev?.breaker, onBreakerReset = refreshSession, defaultEngine, emptyEngineLabel, startPage }: {
   item: WorkItem; target: ComposeTarget; dev: DevMessages | null;
   onSend?: ComposerSend; placeholder?: string; busy?: boolean;
   above?: ComponentChildren; notices?: ComponentChildren; breaker?: BreakerIncident; onBreakerReset?: () => void;
-  defaultEngine?: EngineTuple; emptyEngineLabel?: string;
+  defaultEngine?: Partial<EngineTuple>; emptyEngineLabel?: string; startPage?: boolean;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [images, setImages] = useState<ComposerImage[]>([]);
@@ -109,6 +112,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
   const chipRef = useRef<HTMLButtonElement>(null), approvalPopRef = useRef<HTMLSpanElement>(null);
   const hist = useRef({ i: -1, stash: "", mute: false });
   const draftKey = item.id;
+  const reply = useReplyDraft(), draft = reply?.draft, quote = draft?.quote;
   const up = useMemo(() => uploadsFor(draftKey), [draftKey]);
   const uploads = up.files.value;
   const uploading = up.uploading.value;
@@ -124,7 +128,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
   const grow = () => { const el = ref.current; if (el) { el.style.height = "auto"; el.style.height = `${Math.min(el.scrollHeight, 220)}px`; } };
   const fileRef = useRef<HTMLInputElement>(null);
   // 登记成「现在挂着的输入框」（汇报卡追问 / 改动页评论要找它）；卸载就注销
-  useEffect(() => { const el = ref.current; if (!el) return; active = { el, key: draftKey, grow }; return () => { if (active?.el === el) active = null; }; }, [draftKey]);
+  useLayoutEffect(() => { const el = ref.current; if (!el) return; active = { el, key: draftKey, grow }; return () => { if (active?.el === el) active = null; }; }, [draftKey]);
   // 现在挂着的是哪件事：send / 图片准备跨 await 回来时拿它比对（评审 H1）。卸载（换一件事就是新实例）记成空
   const liveKey = useRef(draftKey);
   liveKey.current = draftKey;
@@ -204,23 +208,28 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
     const snapshot = el.value, text = snapshot.trim();
     const curFiles = up.files.value;
     const uploadScope = curFiles.length && up.scope ? up.scope : undefined;
+    if (quote && !text) { toast(t("请先写下回复"), "bad"); return; }
+    if (quote && /^\/\S/.test(text)) { toast(t("发送命令前请取消引用"), "bad"); return; }
+    if (quote && (!reply?.enabled || agyPendingAsk)) { toast(t("当前无法引用，请先处理请求或取消引用"), "bad"); return; }
     if (!text && !images.length && !uploadScope) return;
+    if (docked) return;
     if (!canInput) { toast(t("输入权不在 Ownward，先点「接管输入」"), "bad"); return; }
     if (agyPendingAsk && images.length) {
       toast(t("当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片"), "bad");
       return;
     }
     const pics = images, key = draftKey, upTarget = up;
-    const sig = sendSig(text, pics, uploadScope || "", curFiles) + (engine ? JSON.stringify(engine) : "");
+    const sig = sendSig(text, pics, uploadScope || "", curFiles) + (engine ? JSON.stringify(engine) : "") + (quote ? JSON.stringify(quote) : "");
     const prev = retryIds.get(key), cmid = prev && prev.sig === sig ? prev.cmid : mutationId();
     // 发送途中就登记：回包前人又原样发一遍（切走再切回来）也带同一个 id
     retryIds.set(key, { sig, cmid });
     // 先清再发：网慢时连按两下 Enter 不能发出两条；没发出去再原样放回（只在输入框还空着时放，发送途中又写的字不能被盖掉）。
     // 存着的草稿也先清：发送途中切走再切回来，不能又看见这句、再按一次 Enter 发第二遍
     el.value = ""; grow(); commit([]); setMenu([]); setSending(true); setDraft(key, "");
+    if (draft) reply.clear();
     let ok = false;
     try {
-      if (onSend) ok = await onSend(text, pics, cmid, engine, uploadScope);
+      if (onSend) ok = await onSend(text, pics, cmid, engine, uploadScope, quote);
       else if (target.kind === "assistant") ok = (await sendToAssistant(text, cmid, pics, undefined, engine, uploadScope)).ok;
       else {
         const local = text.match(/^\/(model|effort)(?:\s+(\S+))?$/);
@@ -234,26 +243,28 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
         } else {
           // 归档/已结束会话默认停在最后一条答复开头（atBottom=false）：发送前显式滚到底部，确保刚发出的话立即可见
           el.closest(".nx-item")?.querySelector("[data-follow]")?.dispatchEvent(new CustomEvent(JUMP_EVENT, { detail: "bottom" }));
-          ok = (await sendToSession(target.sessionId, text, pics, cmid, uploadScope)).ok;
+          ok = (await sendToSession(target.sessionId, text, pics, cmid, uploadScope, quote)).ok;
         }
       }
     } finally { setSending(false); }
     if (ok) { if (uploadScope) clearUploads(upTarget); if (choice) setChoice((current) => current === choice ? null : current); if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
     // 没发出去：原话只回到它自己那件事（评审 H1）。等回包的这段时间人可能已经切到别的事——这个输入框（或它的 DOM）
     // 已经属于另一件事，往里写就是把 A 的话塞进 B、再按 Enter 就发错会话。那时只写回 A 的草稿存储，图片暂存等 A 再打开时领回
-    if (liveKey.current === key && ref.current === el) {
-      if (!el.value) { el.value = snapshot; setDraft(key, snapshot); grow(); }
-      commit([...pics, ...picsRef.current]);
-    } else {
-      if (!getDraft(key)) setDraft(key, snapshot);
-      if (pics.length) strand(key, pics);
+    // 同一会话若已经重新挂载，文字和引文要一起恢复。新写的草稿或新选的引用优先。
+    const current = active?.key === key ? active : null;
+    if (!(current?.el.value || getDraft(key)) && !reply?.hasDraft()) {
+      setDraft(key, snapshot);
+      if (current) { current.el.value = snapshot; current.grow(); }
+      if (draft) reply.restore(draft);
     }
+    if (liveKey.current === key && ref.current === el) commit([...pics, ...picsRef.current]);
+    else if (pics.length) strand(key, pics);
   };
 
   const onKey = (e: KeyboardEvent) => {
     if (e.isComposing || e.keyCode === 229) return;   // 输入法组字中：Enter 是上屏，不是发送
-    // 按住选角色的 Enter，焦点转入草稿后的按键连发不能把旧草稿发出去。
-    if (e.key === "Enter" && e.repeat && !e.shiftKey && draftKey.startsWith("new:")) { e.preventDefault(); return; }
+    // 键盘选角色或引用消息后会聚焦草稿，长按 Enter 的重复事件不能把原有草稿发出去。
+    if (e.key === "Enter" && e.repeat && !e.shiftKey && (quote || draftKey.startsWith("new:"))) { e.preventDefault(); return; }
     if (menu.length) {
       if (e.key === "ArrowDown") { e.preventDefault(); setMenuSel((menuSel + 1) % menu.length); return; }
       if (e.key === "ArrowUp") { e.preventDefault(); setMenuSel((menuSel - 1 + menu.length) % menu.length); return; }
@@ -292,9 +303,20 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
     document.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
   }, [pop]);
+  // 预览默认值只用于显示，发送时仍只传本人显式选择的 engine。
+  const ae = engine || defaultEngine || daemonState.value?.assistantEngine || {};
+  const quota = target.kind === "assistant" ? ae : target.kind === "session" && dev && !dev.quotaUnavailable && !dev.stale
+    ? { provider: dev.providerId || dev.backend, model: dev.model } : null;
   const ctx = dev && target.kind === "session" ? ctxInfo(dev) : null;
   const approvalMode = dev && target.kind === "session" && (dev.backend || dev.providerId) !== "codex" ? (dev.approvalMode || (dev.fullAccess ? "all-access" : "ask")) : "";
   const mode = approvalMode ? modeLabel(approvalMode) : "";
+  const sendButton = (
+    <button type="button" class="nx-btn sm primary nx-send" aria-keyshortcuts="Enter"
+      disabled={!usable || sending || busy || !!breaker || uploading > 0} onClick={() => void send()}>
+      {t(running ? "排队" : "发送")}
+      <kbd>{startPage ? <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 4v5a3 3 0 0 1-3 3H3m5-5-5 5 5 5" /></svg> : "⏎"}</kbd>
+    </button>
+  );
   return (
     <div class="nx-composer" data-docked={docked ? "true" : undefined}>
       {above}
@@ -334,6 +356,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
         onDragOver={(e) => { if (usable && e.dataTransfer?.types.includes("Files")) { e.preventDefault(); setDrag(true); } }}
         onDragLeave={() => setDrag(false)}
         onDrop={(e) => { e.preventDefault(); setDrag(false); if (!usable) return; void addFiles([...(e.dataTransfer?.files || [])]); }}>
+        {draft && <QuotePreview {...draft} cancel={() => { reply.clear(); ref.current?.focus(); }} />}
         {menu.length > 0 && (
           <div class="nx-slash" role="listbox">
             {menu.map((c, i) => <button key={c.name} type="button" role="option" aria-selected={i === menuSel} data-on={i === menuSel ? "true" : undefined}
@@ -357,7 +380,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
             if (!files.length) return;
             e.preventDefault(); void addFiles(files);
           }} />
-        <div class="nx-composer-bar">
+        <div class="nx-composer-bar" data-target={target.kind}>
           <input ref={fileRef} type="file" multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => { const inp = e.currentTarget; void addFiles([...(inp.files || [])]); inp.value = ""; }} />
           <button type="button" class="nx-btn sm ghost nx-attach" disabled={!usable} title={t("添加图片或文件（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
@@ -371,11 +394,17 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
               <span class="nx-pop-anchor">
                 <button ref={chipRef} type="button" class="nx-chip nx-eng-chip" disabled={!!blocked} title={t(blocked || "仅修改当前会话的模型与思考深度")} onClick={() => setPop(pop === "config" ? "" : "config")}>
                   <span>{chipText}</span>
+                  {p === "codex" && dev.codexServiceTier === "priority" && (
+                    c.codexFast?.[dev.model || ""] === true
+                      ? <b class="nx-tier-badge" title={t("当前线程已选择 Fast")}>Fast</b>
+                      : <span class="nx-dim" title={threadTierLabel(c, dev.model, dev.codexServiceTier)}>{c.codexFast?.[dev.model || ""] === false ? t("不支持 Fast") : t("已选 Fast")}</span>
+                  )}
                   <span class="nx-eng-chev" aria-hidden="true">▾</span>
                 </button>
                 {pop === "config" && (
                   <EngineTuplePicker
                     mode="session"
+                    codexServiceTier={dev.codexServiceTier}
                     anchor={chipRef.current}
                     ariaLabel={t("模型与思考深度")}
                     value={{ provider: p, model: dev.model || "", effort: dev.effort || "" }}
@@ -412,18 +441,31 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
             </>;
           })()}
           {target.kind === "assistant" && (() => {
-            const ae = engine || defaultEngine || (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
             const p = ae.provider || "";
             const c = caps.value;
             const mName = p && ae.model ? modelDisplayName(c, p, ae.model) : (ae.model || "");
             const label = p
               ? [ENGINE_SHORT[p] || p, mName, ae.effort].filter(Boolean).join(" · ")
               : (mName || emptyEngineLabel || t("跟随角色"));
+            const fast = p === "codex" && c.codexTier?.effective === "priority" && c.codexFast?.[ae.model || c.caps.codex?.defaultModel || ""] === true;
+            const fullLabel = fast ? label + " · " + t("默认 Fast") : label;
+            const hint = t("选择本次发送的模型与思考深度");
             return (
               <span class="nx-pop-anchor">
-                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" data-override={engine ? "true" : undefined} disabled={sending} title={t("选择本次发送的模型与思考深度")} onClick={() => setPop(pop === "draft" ? "" : "draft")}>
-                  <span>{label}</span>
-                  <span class="nx-eng-chev" aria-hidden="true">▾</span>
+                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" data-override={engine ? "true" : undefined}
+                  disabled={sending} title={startPage ? fullLabel + "\n" + hint : hint} aria-label={startPage ? fullLabel : undefined}
+                  aria-haspopup="dialog" aria-expanded={pop === "draft"} onClick={() => setPop(pop === "draft" ? "" : "draft")}>
+                  {startPage ? <>
+                    <span class="nx-start-model">{mName || ENGINE_SHORT[p] || p || label}</span>
+                    {ae.effort && <span class="nx-start-effort">{ae.effort}</span>}
+                    {fast && <span class="nx-start-fast">
+                      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m11.5 2-8 9h6l-1 7 8-10h-6z" /></svg>Fast
+                    </span>}
+                  </> : <>
+                    <span>{label}</span>
+                    {fast && <b class="nx-tier-badge">{t("默认 Fast")}</b>}
+                    <span class="nx-eng-chev" aria-hidden="true">▾</span>
+                  </>}
                 </button>
                 {pop === "draft" && (
                   <EngineTuplePicker
@@ -441,11 +483,15 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
               </span>
             );
           })()}
-          <span class="nx-spacer" />
-          {ctx && <span class="nx-ctx mono" data-tone={ctx.tone || undefined} title={t(ctx.title)}>{t("上下文")} {ctx.text.replace(/^ctx\s*/, "")}</span>}
+          {!startPage && <span class="nx-spacer" />}
+          <span class={startPage ? "nx-start-actions" : "nx-composer-readings"}>
+            {quota?.provider && <ComposerQuota key={quota.provider} startPage={startPage} session={target.kind === "session"} provider={quota.provider} model={quota.model} />}
+            {ctx && <span class="nx-ctx mono" data-tone={ctx.tone || undefined} title={t(ctx.title)}>{t("上下文")} {ctx.text.replace(/^ctx\s*/, "")}</span>}
+            {startPage && sendButton}
+          </span>
           {!canInput && target.kind === "session" && <button type="button" class="nx-btn sm" onClick={() => void control(sessionId, "take")}>{t("接管输入")}</button>}
           {running && target.kind === "session" && <button type="button" class="nx-btn sm danger nx-stop" title={t("中断本轮（正在生成的这轮停下，会话不结束）")} aria-label={t("中断本轮")} onClick={() => void interrupt(sessionId)}>■</button>}
-          <button type="button" class="nx-btn sm primary nx-send" disabled={!usable || sending || busy || !!breaker || uploading > 0} onClick={() => void send()}>{t(running ? "排队" : "发送")} <kbd>⏎</kbd></button>
+          {!startPage && sendButton}
         </div>
       </div>
     </div>

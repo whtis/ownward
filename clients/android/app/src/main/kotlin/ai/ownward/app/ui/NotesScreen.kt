@@ -781,8 +781,8 @@ private fun ShareDetailDialog(
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedButton(onClick = {
-                        val target = if (item.previewPath.isNotBlank()) client.absUrl(item.previewPath) else shareDirectUrl(item)
-                        runCatching { uriHandler.openUri(target) }
+                        val target = sharePreviewUrl(item, client.absUrl(""))
+                        runCatching { uriHandler.openUri(target) }.onFailure { feedback = tr("无法打开链接", "Could not open link") }
                     }) { Text(tr("预览", "Preview"), style = MaterialTheme.typography.labelSmall) }
                     OutlinedButton(onClick = {
                         clipboard.setText(AnnotatedString(shareDirectUrl(item)))

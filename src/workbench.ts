@@ -88,6 +88,7 @@ export function sessionError(error: any): Response {
     ok: false,
     msg: code ? (known[code] ?? safe) : safe,
     ...(code ? { errorCode: code } : {}),
+    ...(code === "SESSION_FORK_UNSUPPORTED" ? { setting: "/providers/codex/fork" } : {}),
     ...(typeof error?.commandId === "string" ? { commandId: error.commandId } : {}),
     ...(typeof error?.runId === "string" ? { runId: error.runId } : {}),
     ...(error?.outcomeUnknown === true ? { outcomeUnknown: true } : {}),
@@ -232,6 +233,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const res = await route(req, url);
     if (res) return res;
   }
+
+  if (p === "/api/workflows") return (await import("./workflows/runtime.ts")).workflowRoute(req);
 
   // 协作室（Room）与统一一键交付路由
   if (p === "/api/rooms" || p.startsWith("/api/rooms/") || p === "/api/dev/deliver" || /^\/api\/tasks\/[^/]+\/upgrade-room$/.test(p)) {

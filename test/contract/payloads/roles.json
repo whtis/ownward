@@ -3,6 +3,7 @@
   "roles": [
     {
       "id": "fixture",
+      "draftEngine": { "provider": "codex", "model": "gpt-6", "effort": "high" },
       "name": "fixture",
       "description": "契约快照预置角色",
       "icon": "star",

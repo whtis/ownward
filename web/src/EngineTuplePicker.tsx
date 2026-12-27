@@ -4,6 +4,8 @@ import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "./api.ts";
 import { t } from "./i18n.ts";
+import { navigate } from "./router.ts";
+import { threadTierLabel, tierLabel, TIER_FIELD } from "./new/codex-tier.ts";
 import { caps, capOf, knownDefaultEffort, modelDisplayName, preferredDefaultModel, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
 
 export interface EngineTuple {
@@ -18,6 +20,7 @@ export interface EngineTuplePickerProps {
   portal?: boolean;
   ariaLabel: string;
   scopeLabel?: string;
+  codexServiceTier?: "priority" | "default";
   value: EngineTuple;
   saving?: boolean;
   onApply: (next: EngineTuple, opts?: { keepOpen?: boolean }) => void | Promise<void>;
@@ -58,7 +61,7 @@ function clampPopoverPos(anchor: HTMLElement | null, popW: number): PopPos {
 }
 
 export function EngineTuplePicker({
-  mode, anchor, portal = false, ariaLabel, value, saving = false, onApply, onClose, onRelay,
+  mode, anchor, portal = false, ariaLabel, codexServiceTier, value, saving = false, onApply, onClose, onRelay,
 }: EngineTuplePickerProps) {
   const c = caps.value;
   const [provider, setProvider] = useState(value.provider || "");
@@ -98,7 +101,7 @@ export function EngineTuplePicker({
       setPos(clampPopoverPos(anchor, w));
     };
     sync();
-    // 切换派发引擎后，异步返回的账号窗口可能让侧栏额度行增高，菜单须随之让位。
+    // 侧栏展开或收起时，菜单跟随整行锚点。
     const observer = mode === "global" && typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
     if (anchor) observer?.observe(anchor);
     window.addEventListener("resize", sync);
@@ -152,6 +155,7 @@ export function EngineTuplePicker({
       aria-label={ariaLabel}
       style={{
         left: `${pos.left}px`,
+        "--nx-etp-offset": `${pos.bottom ?? pos.top ?? 64}px`,
         ...(pos.bottom !== undefined ? { bottom: `${pos.bottom}px` } : { top: `${pos.top ?? 64}px` }),
       }}
     >
@@ -164,7 +168,7 @@ export function EngineTuplePicker({
             class="nx-etp-seg-btn"
             data-on={provider === "" ? "true" : undefined}
             disabled={saving}
-            title={t(mode === "draft" ? "跟随侧栏活跃引擎" : "跟随各角色配置的默认引擎")}
+            title={t(mode === "draft" ? "使用当前会话默认引擎" : "跟随各角色配置的默认引擎")}
             onClick={() => {
               setProvider(""); setModel(""); setEffort("");
               void onApply({ provider: "", model: "", effort: "" }, { keepOpen: false });
@@ -261,6 +265,18 @@ export function EngineTuplePicker({
               </button>
             ))}
           </div>
+        </div>
+      )}
+
+      {activeProvider === "codex" && (
+        <div class="nx-etp-tier">
+          {mode === "session" && <span>{t("本会话档位 · {0}", threadTierLabel(c, model, codexServiceTier))}</span>}
+          <button type="button" class="nx-etp-relay-btn" data-act="open-codex-tier"
+            title={t("调整新会话与分叉的默认档位")}
+            onClick={() => { onClose(); navigate({ tab: "settings", item: "models", field: TIER_FIELD }); }}>
+            <span>{t("默认加速 · {0}", tierLabel(c.codexTier?.effective))}</span><span>{t("设置")} ›</span>
+          </button>
+          {mode !== "session" && c.codexFast?.[model || cap?.defaultModel || ""] === false && <span>{t("所选模型不支持 Fast")}</span>}
         </div>
       )}
 

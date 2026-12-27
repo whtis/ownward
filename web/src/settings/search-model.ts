@@ -31,7 +31,14 @@ export function fieldTexts(f: Pick<Field, "pointer">, tr: Tr, en: Record<string,
   // 扩展开关这类按 pointer 拼出来的标签（「启用扩展 dev」）查不到整串译文：用带占位的词条各拼一份中 / 英
   const fill = (k: string, ...a: Array<string | number>) => a.reduce<string>((s, v, i) => s.replace(`{${i}}`, String(v)), k);
   const dyn = [fieldLabel(f.pointer, (k, ...a) => fill(tr(k), ...a)), fieldLabel(f.pointer, (k, ...a) => fill(en[k] ?? k, ...a))];
-  return [f.pointer, ...dyn, ...forms(leafLabel(f.pointer), tr, en), ...forms(groupLabel(groupKeyOf(f.pointer)), tr, en), ...(block ? forms(block, tr, en) : []), ...opts];
+  const alias: Record<string, string> = {
+    "/providers/codex/fork": "分叉续聊 会话分叉 会话分支 fork branch",
+    "/providers/codex/serviceTier": "GPT Fast 服务档位 快速模式 加速模式 priority service_tier",
+    "/providers/agy/mcpServers": "AGY 工具服务 MCP servers",
+    "/llm/fallbackEngine": "备用 兜底 降级 failover",
+    "/connectors/github/repositories": "GitHub 白名单 范围",
+  };
+  return [f.pointer, f.pointer.slice(1).replaceAll("/", "."), alias[f.pointer], ...dyn, ...forms(leafLabel(f.pointer), tr, en), ...forms(groupLabel(groupKeyOf(f.pointer)), tr, en), ...(block ? forms(block, tr, en) : []), ...opts];
 }
 
 export function searchSettings(fields: readonly Field[], q: string, tr: Tr, en: Record<string, string> = {}): SearchGroup[] {

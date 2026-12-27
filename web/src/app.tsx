@@ -369,7 +369,6 @@ export function App() {
     addEventListener("resize", syncWin);
     afterFirstScreen(() => {
       void refreshPinnedViews();
-      void import("./work/meters.tsx").then((m) => m.startUsage());
     });
     bindShortcuts({
       go: (tab) => goTab(tab), goCalendar: () => navigate(TODAY_CALENDAR), back: escBack, openNew: openPicker, openSearch: () => { paletteOpen.value = true; },

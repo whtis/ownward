@@ -8,19 +8,30 @@ import { t } from "../i18n.ts";
 import { navigate, route } from "../router.ts";
 import { formatTime } from "../time.ts";
 import { caps, refreshCatalog } from "../new/catalog.ts";
+import { FORK_FIELD, TIER_FIELD, tierLabel } from "../new/codex-tier.ts";
+import { forkSession, pendingFork } from "../new/relay-entry.tsx";
+import { effectLabel, reloadStatus } from "./effects.ts";
 import { Panel } from "./bits.tsx";
 import { BLOCKS, placeOf } from "./placement.ts";
 import type { SettingsSection } from "./sections.ts";
 import { addChips, confirmationLabel, diffValue, fieldLabel, fieldsUnder, groupFields, groupLabel, isChipField, MULTI_OPTIONS, parseInput, pointerParts, SELECT_OPTIONS, shownValue, splitChips, toggleMulti, TZ_LIST, withoutPointer, type Field } from "./control-model.ts";
 import {
-  approveAndApply, bannerVisible, closeReview, discardDraft, draft, fields, footer, frozen, loadControl, loadErr, openReview, operation, resetField, review,
+  approveAndApply, bannerVisible, closeReview, discardDraft, draft, fields, footer, localIssues, frozen, loadControl, loadErr, openReview, operation, resetField, review,
   schema, setDraft, setField, shownAt, snap, toggleConfirmation, validation,
 } from "./control-store.ts";
-import { modelOptionsFor, visibleLlmField, type OptionItem, type SelectSpec } from "./model-options.ts";
+import { DurationInput, ListInput } from "./StructuredInputs.tsx";
+import { codexSettingsModel, MCP_PROVIDERS, PROVIDER_LABELS, modelOptionsFor, visibleLlmField, type OptionItem, type SelectSpec } from "./model-options.ts";
 
 function optionsFor(f: Field, currentValue: string): SelectSpec | null {
   const modelSpec = modelOptionsFor(f.pointer, currentValue, caps.value, shownAt, t);
   if (modelSpec) return modelSpec;
+  if (f.pointer === "/llm/fallbackEngine") {
+    const primary = shownAt("/llm/engine");
+    return { options: [
+      { value: "off", label: "关闭备用引擎" },
+      ...MCP_PROVIDERS.map((id) => ({ value: id, label: PROVIDER_LABELS[id], raw: true, disabled: id === primary })),
+    ] };
+  }
   if (f.pointer === "/timezone") {
     return {
       options: [
@@ -41,7 +52,6 @@ function optionsFor(f: Field, currentValue: string): SelectSpec | null {
 }
 
 /** 输入解析不了的错（还没到服务端校验那一步）：只在本页记着，改对了就清 */
-const localIssues = new Map<string, string>();
 function setLocalIssue(pointer: string, msg: string) { localIssues.set(pointer, msg); setDraft(new Map(draft.value)); }
 function put(pointer: string, value: unknown) { localIssues.delete(pointer); setField(pointer, value); }
 
@@ -50,7 +60,11 @@ function Control({ f, id }: { f: Field; id: string }) {
   if (f.type === "boolean") {
     return <label class="nx-set-switch"><input id={id} type="checkbox" checked={!!v} disabled={off} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLInputElement).checked)} /><span>{v ? t("已开启") : t("已关闭")}</span></label>;
   }
-  const cur = String(v ?? "");
+  if (f.pointer === "/providers/agy/idleTtlMs" || f.pointer === "/assistant/consultTimeoutSec") {
+    return <DurationInput id={id} milliseconds={f.pointer.endsWith("/idleTtlMs")} value={v} disabled={off} change={(value) => put(f.pointer, value)} />;
+  }
+  const isFallback = f.pointer === "/llm/fallbackEngine";
+  const cur = isFallback && !v ? "off" : String(v ?? "");
   const spec = f.type !== "number" ? optionsFor(f, cur) : null;
   if (spec) {
     const allItems: OptionItem[] = [...spec.options, ...(spec.groups || []).flatMap((g) => g.items)];
@@ -60,7 +74,7 @@ function Control({ f, id }: { f: Field; id: string }) {
     const fallback = !known && cur !== ""
       ? (spec.unknownLabel ? spec.unknownLabel(cur) : { text: t("{0}（当前引擎不支持）", cur), raw: true })
       : null;
-    return (
+    return (<>
       <select id={id} class="nx-select" disabled={disabled} value={cur} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLSelectElement).value)}>
         {!known && (cur === ""
           ? <option value="" disabled>{t(spec.emptyDisabledLabel || "未指定")}</option>
@@ -72,7 +86,8 @@ function Control({ f, id }: { f: Field; id: string }) {
           </optgroup>
         ))}
       </select>
-    );
+      {isFallback && <small class="nx-set-help">{cur === shownAt("/llm/engine") ? t("与主引擎相同，无法切换。") : t("主引擎遇到可重试的错误时，才会尝试已安装的备用引擎。")}</small>}
+    </>);
   }
   const multi = MULTI_OPTIONS[f.pointer];
   if (f.type === "array" && multi) {
@@ -83,11 +98,11 @@ function Control({ f, id }: { f: Field; id: string }) {
       </div>
     );
   }
-  if (f.type === "array") return isChipField(f, v) ? <ChipsInput f={f} id={id} value={(v as string[] | undefined) || []} /> : <ArrayInput f={f} id={id} value={v} />;
-  if (f.type === "object") return <ArrayInput f={f} id={id} value={v} />;
+  if (isChipField(f, v)) return <ChipsInput f={f} id={id} value={(v as string[] | undefined) || []} />;
+  if (f.type === "array" || f.type === "object") return <ListInput id={id} pointer={f.pointer} value={v} disabled={off || (!!f.metadata?.sensitive && draft.value.get(f.pointer)?.op === "remove")} change={(value) => put(f.pointer, value)} />;
   return (
     <input id={id} class="nx-set-input" type="text" inputMode={f.type === "number" ? "decimal" : undefined} disabled={off} spellcheck={false} value={v === undefined || v === null ? "" : String(v)}
-      onChange={(e) => { const r = parseInput(f.type, (e.currentTarget as HTMLInputElement).value); if (r.ok) put(f.pointer, r.value); else setLocalIssue(f.pointer, r.error); }} />
+      onChange={(e) => { const r = parseInput(f.type === "number" ? "number" : "string", (e.currentTarget as HTMLInputElement).value); if (r.ok) put(f.pointer, r.value); else setLocalIssue(f.pointer, r.error); }} />
   );
 }
 /** 字符串数组：芯片编辑器（W8-B3）。回车 / 失焦把输入框里的字加成一项，粘贴多行整段按行拆开；不按逗号拆（glob、带逗号的值是一项），不去重。
@@ -115,35 +130,77 @@ function ChipsInput({ f, id, value }: { f: Field; id: string; value: string[] })
     </div>
   );
 }
-/** 对象 / 嵌套数组：JSON 文本框，失焦才解析（打字中途的半截 JSON 不报错） */
-function ArrayInput({ f, id, value }: { f: Field; id: string; value: unknown }) {
-  const obj = f.type === "object";
-  return <textarea id={id} class="nx-set-input mono" rows={obj ? 4 : 2} spellcheck={false} disabled={frozen.value} value={obj ? JSON.stringify(value ?? {}, null, 2) : JSON.stringify(value ?? [])}
-    onChange={(e) => { const r = parseInput(obj ? "object" : "array", (e.currentTarget as HTMLTextAreaElement).value); if (r.ok) put(f.pointer, r.value); else setLocalIssue(f.pointer, r.error); }} />;
-}
-
 const fid = (p: string) => `nx-set-f-${p.replace(/[^A-Za-z0-9]/g, "_")}`;
 
+function CodexHint({ pointer }: { pointer: string }) {
+  const [busy, setBusy] = useState(false);
+  if (pointer === FORK_FIELD) {
+    const from = pendingFork.value;
+    const ready = shownAt(FORK_FIELD) === true && !draft.value.has(FORK_FIELD);
+    return <div class="nx-set-help">
+      {t("从最后一轮完整对话创建分支，原会话继续运行。")}
+      {from && <div>{t("新会话会沿用上下文，等你发消息后才开始。两个会话共用工作目录，修改同一文件时可能冲突。")}</div>}
+      {from?.availableTier && <label class="nx-fork-tier">
+        <input type="checkbox" disabled={busy} checked={!!from.tier}
+          onChange={e => { pendingFork.value = { ...from, tier: e.currentTarget.checked ? from.availableTier : undefined }; }} />
+        {t("本次分叉沿用 {0} 档位", tierLabel(from.availableTier))}
+        <span class="nx-dim">{from.tier === "priority" ? t("Fast 可能增加用量") : t("未勾选时跟随分支首轮的默认设置")}</span>
+      </label>}
+      {from && <div class="nx-set-inline">
+        <button type="button" class="nx-btn sm" disabled={busy}
+          onClick={() => { pendingFork.value = null; navigate({ tab: "work", item: from.id, view: "chat", drawer: "task" }); }}>{t("返回原会话")}</button>
+        {ready && <button type="button" class="nx-btn sm" disabled={busy}
+          onClick={async () => { setBusy(true); try { await forkSession(from.id, from.tier); } finally { setBusy(false); } }}>
+          {from.tier ? t("沿用 {0} 并分叉", tierLabel(from.tier)) : t("继续分叉")}</button>}
+      </div>}
+    </div>;
+  }
+  if (pointer !== TIER_FIELD) return null;
+  const c = caps.value, model = codexSettingsModel(c, shownAt);
+  const capability = c.codexFast?.[model];
+  const setting = shownAt(TIER_FIELD);
+  const selected = setting === "priority" || setting === "default" ? setting : c.codexTier?.cli;
+  return <div class="nx-set-help" data-codex-tier={selected || "unknown"}>
+    <b>{setting === "auto" ? t("跟随 CLI · {0}", tierLabel(selected)) : t("Ownward 默认 · {0}", tierLabel(selected))}</b>
+    <div>{capability === true ? t("{0} 支持 Fast，可能增加用量。", model) : capability === false ? t("{0} 不支持 Fast。", model) : t("模型的 Fast 支持情况未知，请刷新目录。")}</div>
+    {t("用于新会话和分叉首轮。续聊保留原档位。")}
+  </div>;
+}
+
+function Badges({ f }: { f: Field }) {
+  const source = snap.value?.provenance?.[f.pointer], effect = f.metadata?.effect;
+  return <span class="nx-set-badges">
+    <span>{source === "overlay" ? t("部署覆盖") : source === "override" ? t("本机覆盖") : t("沿用默认")}</span>
+    {effect && <span>{effect === "restart" && !draft.value.has(f.pointer) ? reloadStatus(f.pointer) : effectLabel(effect)}</span>}
+    {draft.value.has(f.pointer) && <b>{t("待应用")}</b>}
+    <span class="mono nx-set-ptr">{f.pointer}</span>
+  </span>;
+}
+
+function FieldActions({ f }: { f: Field }) {
+  const dirty = draft.value.has(f.pointer) || localIssues.has(f.pointer), overlay = snap.value?.writeLayer === "overlay";
+  const overridden = snap.value?.provenance?.[f.pointer] === (overlay ? "overlay" : "override");
+  if (!dirty && (!overridden || f.pointer === "/approval/precheck/engine")) return null;
+  return <span class="nx-set-field-acts">
+    {dirty ? <button type="button" class="nx-btn sm ghost" onClick={() => { localIssues.delete(f.pointer); setDraft(withoutPointer(draft.value, f.pointer)); }}>{t("撤销")}</button>
+      : <button type="button" class="nx-btn sm ghost" disabled={frozen.value} onClick={() => resetField(f.pointer)}>{overlay ? t("清除部署覆盖") : t("沿用默认值")}</button>}
+  </span>;
+}
+
 function FieldRow({ f }: { f: Field }) {
-  const dirty = draft.value.has(f.pointer), overridden = snap.value?.provenance?.[f.pointer] === "override";
+  const dirty = draft.value.has(f.pointer);
   const issue = localIssues.get(f.pointer) || validation.value?.issues?.find((x) => x.path === f.pointer)?.message;
   return (
     <div class="nx-set-field" data-field={f.pointer} data-dirty={dirty ? "true" : undefined}>
       <div class="nx-set-field-l">
         {/* 人话标签在前；pointer 退成次级 mono，只在 hover / 键盘聚焦这一行时出现（W8-B3） */}
         <label id={`${fid(f.pointer)}-l`} for={fid(f.pointer)}>{fieldLabel(f.pointer, t)}{f.metadata?.risk && f.metadata.risk !== "low" && <span class="nx-set-risk" data-risk={f.metadata.risk}>{t("高风险")}</span>}</label>
-        <span class="nx-set-badges">
-          <span>{overridden ? t("本机覆盖") : t("沿用默认")}</span>
-          {dirty && <b>{t("待应用")}</b>}
-          <span class="mono nx-set-ptr">{f.pointer}</span>
-        </span>
+        <Badges f={f} />
       </div>
       <div class="nx-set-field-r">
         <Control f={f} id={fid(f.pointer)} />
-        <span class="nx-set-field-acts">
-          {overridden && !dirty && <button type="button" class="nx-btn sm ghost" disabled={frozen.value} onClick={() => resetField(f.pointer)}>{t("沿用默认值")}</button>}
-          {dirty && <button type="button" class="nx-btn sm ghost" onClick={() => { localIssues.delete(f.pointer); setDraft(withoutPointer(draft.value, f.pointer)); }}>{t("撤销")}</button>}
-        </span>
+        <FieldActions f={f} />
+        {(f.pointer === FORK_FIELD || f.pointer === TIER_FIELD) && <CodexHint pointer={f.pointer} />}
         {issue && <div class="nx-set-issue" role="alert">{t(issue)}</div>}
       </div>
     </div>
@@ -157,7 +214,11 @@ function Group({ k, list }: { k: string; list: Field[] }) {
   const on = en ? !!shownValue(en, draft.value, snap.value) : true;
   return (
     <section class="nx-set-group" data-enabled={on ? "true" : "false"}>
-      <header class="nx-set-group-head" data-field={en?.pointer}><b>{t(groupLabel(k))}</b>{en && <Control f={en} id={fid(en.pointer)} />}</header>
+      <header class="nx-set-group-head" data-field={en?.pointer}>
+        <div><b>{t(groupLabel(k))}</b>{en?.metadata?.risk === "high" && <span class="nx-set-risk">{t("高风险")}</span>}
+          {en && <Badges f={en} />}</div>
+        {en && <div class="nx-set-inline"><Control f={en} id={fid(en.pointer)} /><FieldActions f={en} /></div>}
+      </header>
       {rest.map((f) => <FieldRow key={f.pointer} f={f} />)}
     </section>
   );
@@ -166,6 +227,9 @@ function Group({ k, list }: { k: string; list: Field[] }) {
 /** 一块里的可编辑字段：place = [节, 块]（placement.ts 归到这一块的）；或者 roots = 某几个顶层根下的全部；两个都不给 = 全部可编辑字段（搜索结果用 filter 收窄） */
 export function ControlFields({ place, roots, filter, empty }: { place?: readonly [SettingsSection, string]; roots?: readonly string[]; filter?: (f: Field) => boolean; empty?: string }) {
   useEffect(() => { void loadControl(); void refreshCatalog(); }, []);
+  // 路由定位后会清空 field，保留当前分节的目标直到离开。
+  const pinned = useRef<string | null>(null);
+  if (place?.[1] === "llm" && route.value.field?.startsWith("/llm/")) pinned.current = route.value.field;
   if (loadErr.value) return <div class="nx-state" data-state="error">{t(loadErr.value)} <button type="button" class="nx-btn sm" onClick={() => void loadControl(true)}>{t("重试")}</button></div>;
   if (!schema.value || !snap.value) return <div class="nx-state" data-state="loading">{t("正在读取设置…")}</div>;
   const base = place ? fields.value.filter((f) => { const at = f.metadata?.editable && placeOf(f.pointer); return !!at && at[0] === place[0] && at[1] === place[1]; })
@@ -175,7 +239,7 @@ export function ControlFields({ place, roots, filter, empty }: { place?: readonl
       ...draft.value.keys(),
       ...localIssues.keys(),
       ...(validation.value?.issues || []).map((x) => x.path),
-      ...(route.value.field ? [route.value.field] : []),
+      ...(pinned.current ? [pinned.current] : []),
     ])
     : null;
   const llmEngine = keepVisible ? String(shownAt("/llm/engine") || "claude") : "";
@@ -224,11 +288,11 @@ export function Blocks({ sec, slots = {} }: { sec: SettingsSection; slots?: Reco
 /** 底部条：草稿状态 + 全部放弃 + 审阅并应用。整页只放一个（SettingsPage 挂），所有分节的草稿合在一起提交 */
 export function ApplyBar() {
   const s = footer.value;
-  if (!draft.value.size && !(operation.value && bannerVisible(operation.value))) return null;
+  if (!draft.value.size && !localIssues.size && !(operation.value && bannerVisible(operation.value))) return null;
   return (
     <div class="nx-set-apply" data-tone={s.tone} role="status">
       <OpBanner />
-      {draft.value.size > 0 && <div class="nx-set-apply-row">
+      {(draft.value.size > 0 || localIssues.size > 0) && <div class="nx-set-apply-row">
         <span>{t(s.text)}</span><span class="nx-set-flex" />
         <button type="button" class="nx-btn sm ghost" onClick={discardDraft}>{t("全部放弃")}</button>
         <button type="button" class="nx-btn sm primary" disabled={!s.canReview} onClick={openReview}>{t("审阅并应用")}</button>
@@ -261,6 +325,8 @@ function ReviewDialog() {
   }, [r.open]);
   useEffect(() => { const d = ref.current; return () => { if (d) closeModalDialog(d); }; }, []);
   const diff = v?.redactedDiff || [], need = v?.risk?.confirmations || [];
+  const mayExecute = diff.some(d => /^\/providers\/[^/]+\/(enabled|command)$/.test(d.path) || d.path.endsWith("Bin"));
+  const effects = v?.effects?.length ? v.effects : diff.map(d => fields.value.find(f => f.pointer === d.path)?.metadata?.effect ?? "hot");
   return (
     <dialog
       ref={ref}
@@ -303,13 +369,18 @@ function ReviewDialog() {
           ))}</div>}
         </div>
         <div class="nx-set-review-meta">
-          <p class="nx-set-review-note">{v?.restartRequired ? t("保存后将写入 config.json；监听范围或端口变更需重启 daemon 后生效（开启远程监听会自动生成 data/secrets/api-token.txt）。") : t("保存后将原子写入 config.json 并实时生效，无需重启服务。")}</p>
+          <p class="nx-set-review-note">
+            {snap.value?.writeLayer === "overlay" ? t("写入部署覆盖层") : t("写入本机配置")}
+            {" · "}{[...new Set(effects)].map(effectLabel).join(" · ")}
+            {mayExecute && <><br />{t("保存后，模型探测或后台任务可能立即运行新命令。会话引擎需重载后才使用新启动配置。")}</>}
+            {v?.restartRequired && <> · {t("保存不会中断任务。请在空闲时配对重载服务。")}</>}
+          </p>
           {r.error && <div class="nx-set-issue" role="alert">{r.error}</div>}
         </div>
         <div class="nx-dialog-foot nx-set-confirm-acts">
           <button type="button" class="nx-btn ghost" disabled={!!r.busy} onClick={closeReview}>{t("取消")}</button>
           <button type="button" class="nx-btn primary" disabled={!!r.busy || frozen.value} onClick={() => void approveAndApply()}>
-            {r.busy ? t("正在保存…") : v?.restartRequired ? t("保存配置") : t("保存并热生效")}
+            {r.busy ? t("正在保存…") : t("保存配置")}
           </button>
         </div>
       </>}

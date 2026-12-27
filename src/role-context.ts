@@ -11,6 +11,7 @@
 //
 // 本文件零依赖：kernel 投影器、会话扫描、派发三处都要用，不能把角色层的重依赖带进去。
 // （notice-envelope.ts 同样零依赖：首条消息前面可能叠着两层信封——角色记忆、用户的决定，顺序不定）
+import { splitMessageQuote, type MessageQuote } from "./message-quote.ts";
 import { splitDecisions } from "./kernel/approval/notice-envelope.ts";
 import { stripShareContextEnvelope } from "./share-envelope.ts";
 import { stripRoleSkillEnvelope } from "./skills/role-envelope.ts";
@@ -80,9 +81,11 @@ export function stripRoleContext(text: string): string {
 
 /** 首条消息前面叠着的信封逐层拆开：派发时角色记忆在最前，流水线 / 续聊时「用户的决定」可能在它前面或后面。
  *  「了解情况」（ownward-consult）与子任务唤醒回执（ownward-worker-wakeup）也一并剥离并标记，避免泄露成普通用户消息。 */
-export function splitEnvelopes(text: string): { role?: RoleContextMeta; decisions?: string[]; consult?: ConsultMeta; wakeup?: boolean; rest: string } {
-  const out: { role?: RoleContextMeta; decisions?: string[]; consult?: ConsultMeta; wakeup?: boolean; rest: string } = { rest: text };
+export function splitEnvelopes(text: string) {
+  const out: { role?: RoleContextMeta; decisions?: string[]; quote?: MessageQuote; consult?: ConsultMeta; wakeup?: boolean; rest: string } = { rest: text };
   for (let i = 0; i < 8; i++) {
+    const q = out.quote ? undefined : splitMessageQuote(out.rest);
+    if (q) { out.quote = q.quote; out.rest = q.rest; continue; }
     const d = splitDecisions(out.rest);
     if (d) { out.decisions = [...(out.decisions ?? []), ...d.lines]; out.rest = d.rest; continue; }
     const r = out.role ? null : splitRoleContext(out.rest);

@@ -102,6 +102,8 @@ struct DraftView: View {
     @State private var fileImporterPresented = false
     @State private var sending = false
     @State private var newEngine: ActiveEngineSpec?
+    @State private var defaultEngine: ActiveEngineSpec?
+    @State private var timezone: String?
     @State private var error: String?
     @State private var retry = AssistantDraftRetry()
     @State private var notice: String?
@@ -125,11 +127,7 @@ struct DraftView: View {
         .onDisappear { visit += 1 }
         .safeAreaBar(edge: .bottom) {
             VStack(spacing: 4) {
-                HStack {
-                    DraftEnginePicker(client: client, selection: $newEngine)
-                    Spacer()
-                }
-                .padding(.horizontal, 16).padding(.top, 6)
+                DraftEngineBar(client: client, selection: $newEngine, defaultEngine: defaultEngine, timezone: timezone)
                 ComposerBar(
                     text: $text,
                     pendingImages: $pendingImages,
@@ -178,6 +176,19 @@ struct DraftView: View {
         .navigationTitle(tr("新建会话", "New chat")).navigationBarTitleDisplayMode(.inline)
         .toast($notice)
         .onAppear { focused = true }
+        .poll(id: "draft-engine") {
+            let state = try? await client.state()
+            guard !Task.isCancelled else { return .seconds(60) }
+            timezone = state?.timezone
+            switch target {
+            case .assistant:
+                defaultEngine = state?.assistantEngine
+            case .role(let id, _, _, _):
+                let role = state?.activeEngine?.provider.isEmpty == false ? nil : try? await client.roleDetail(id: id).role
+                if !Task.isCancelled { defaultEngine = .roleDefault(state: state, role: role) }
+            }
+            return .seconds(60)
+        }
     }
 
     private var hint: String {

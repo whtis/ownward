@@ -14,7 +14,6 @@ import { legacyRules, outcomeText, ruleScopeKind } from "../work/decision-model.
 import { askConfirm } from "./Confirm.tsx";
 import { auditTail } from "./run-model.ts";
 import { Failed, Loading, Panel } from "./bits.tsx";
-import { ModelRef } from "./ControlFields.tsx";
 import { draft, fields, frozen, loadControl, loadErr, schema, setField, shownAt, snap } from "./control-store.ts";
 
 const tr = (k: string, ...a: (string | number)[]) => t(k, ...a);
@@ -41,9 +40,9 @@ function Gates() {
 }
 
 /** 策略：四个配置键（config.approval，AGENTS.md 配置表）。和其它设置同一条路：改了进草稿 → 校验 → 底部「审阅并应用」→ 批准 → 事务化重启生效。
- *  高危只有两档：只许本任务 / 每次都问——没有比「本任务」更宽的高危档位（红线）。预审引擎是「用哪个引擎」，2026-11-09 起只在「模型」节改，这里一行只读跳转。
+ *  高危只有两档：只许本任务 / 每次都问——没有比「本任务」更宽的高危档位（红线）。预审引擎固定使用 Codex。
  *  每行带 data-field（空格分隔的 pointer）：?field= 定位到这一行 */
-const P = { defaultPermission: "/dispatch/defaults/permission", highRisk: "/approval/highRisk", precheck: "/approval/precheck/enabled", engine: "/approval/precheck/engine", timeout: "/approval/precheck/timeoutSec", quick: "/approval/mobileQuickAllow", one: "/approval/oneAtATime" } as const;
+const P = { defaultPermission: "/dispatch/defaults/permission", highRisk: "/approval/highRisk", precheck: "/approval/precheck/enabled", timeout: "/approval/precheck/timeoutSec", quick: "/approval/mobileQuickAllow", one: "/approval/oneAtATime" } as const;
 const DEFAULT_PERM: [string, string][] = [["", "全部放行（默认）"], ["safe", "需要审批（safe）"]];
 const HIGH_RISK: [string, string][] = [["session", "只许记到本任务"], ["always-ask", "每次都问"]];
 
@@ -91,7 +90,7 @@ function Policy() {
             <input class="nx-set-input" type="text" inputMode="numeric" data-ptr={P.timeout} disabled={frozen.value} value={String(timeout)} spellcheck={false}
               onChange={(e) => { const el = e.currentTarget as HTMLInputElement, n = Number(el.value.trim()); if (el.value.trim() !== "" && Number.isFinite(n)) setField(P.timeout, n); else el.value = String(timeout); }} />
           </label>
-          <ModelRef pointers={[P.engine]} what="用的引擎" />
+          <span class="nx-dim">{t("预审引擎固定为 Codex")}</span>
         </Row>
         <Row title="手机胶囊一键放行" pointers={[P.quick]} desc="开着时，手机工作列表底部的胶囊对策略判「问」且非高危的请求给「允许一次」；关掉后胶囊只给「看」，进卡片再批。高危永远只给「看」">
           <Switch pointer={P.quick} label="手机胶囊一键放行" />

@@ -8,7 +8,7 @@ import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
 import { CodexRunnerProvider } from "./adapter.ts";
-import { buildCodexArgs, CODEX_EFFORTS, CODEX_MODEL_EFFORTS, CODEX_PROVIDER_CAPABILITIES, DEFAULT_CODEX_MODEL, parseCodexOptions } from "./protocol.ts";
+import { buildCodexArgs, CODEX_EFFORTS, CODEX_MODEL_EFFORTS, CODEX_PROVIDER_CAPABILITIES, DEFAULT_CODEX_MODEL, parseCodexOptions, parseCodexStartInput } from "./protocol.ts";
 import { codexAgentToolArgs } from "../../agent-tools.ts";
 import { compactConfig, type CompactConf } from "../../compact-policy.ts";
 import { forkRolloutText } from "./fork.ts";
@@ -63,6 +63,37 @@ describe("Codex session fork", () => {
       const copy = rollouts(home).find((f) => f.includes(ref)); expect(copy).toBeDefined();
       expect(JSON.parse(readFileSync(join(home, "sessions", copy!), "utf8").split("\n")[0]!).payload.id).toBe(ref);
       expect(JSON.stringify(payloads(data, events))).toContain("after fork");
+    } finally { client.close(); server.stop(); }
+  });
+  test("档位覆盖只用于新线程或分叉首轮，跟随 CLI 和原线程恢复不下发。父档优先于全局", async () => {
+    const { home } = seedHome();
+    let tier = "auto";
+    const { data, client, server } = await fixture({ serviceTier: () => tier });
+    const run = async (request: ReturnType<typeof body>) => {
+      await client.request("submit", request);
+      const events = await terminal(client, request.commandId);
+      expect(events.at(-1)?.type).toBe("completed");
+      const rows = payloads(data, events);
+      expect(JSON.stringify(rows)).not.toContain("service_tier is deprecated");
+      return rows.map((row) => row.text || "").join("");
+    };
+    try {
+      const auto = await run(body("auto", "auto"));
+      expect(auto).not.toMatch(/service[_-]tier/);
+      tier = "priority";
+      expect(await run(body("fast", "fast"))).toContain("--service-tier|priority");
+      tier = "default";
+      const resume = { ...body("resume-tier", "hi", "session-fast"), kind: "send-input", input: JSON.stringify({ text: "again", images: [] }) };
+      expect(await run(resume)).not.toMatch(/service[_-]tier/);
+      expect(await run(body("standard", "standard"))).toContain("--service-tier|default");
+      const ordinary = await run(forkBody("normal-fork", "fork", home));
+      expect(ordinary).toContain('service_tier="default"');
+      expect(ordinary).not.toContain("--service-tier");
+      const request = forkBody("inherited-fork", "fork", home);
+      const input = { ...JSON.parse(request.input), forkServiceTier: "priority" };
+      expect(await run({ ...request, input: JSON.stringify(input) })).toContain('service_tier="priority"');
+      expect(() => parseCodexStartInput(JSON.stringify({ ...input, forkFrom: undefined }))).toThrow("forkServiceTier");
+      expect(() => parseCodexStartInput(JSON.stringify({ ...input, forkServiceTier: "other" }))).toThrow("forkServiceTier");
     } finally { client.close(); server.stop(); }
   });
   test("分叉件没被 codex 认领（首轮没起来）就删掉，不留孤儿 rollout", async () => {
@@ -188,6 +219,50 @@ describe("Codex Runner Provider contract", () => {
       expect(reply).not.toContain("--dangerously-bypass");
       expect(reply).not.toContain("--add-dir");
     } finally { client.close(); server.stop(); }
+  });
+  test("旧 CLI 覆盖缓存后，首轮、恢复续聊和就地换档按会话 Home 向 CLI 核实；不猜测未声明组合", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-runner-catalog-")); roots.push(root);
+    const defaultHome = join(root, ".codex"), account = join(root, "account"), probes = join(root, "probes");
+    for (const dir of [defaultHome, account]) {
+      mkdirSync(dir);
+      writeFileSync(join(dir, "models_cache.json"), JSON.stringify({ models: [
+        { slug: "old-model", visibility: "list", supported_reasoning_levels: [{ effort: "high" }] },
+      ] }));
+    }
+    const live = { ...opts, model: "gpt-test-live", effort: "xhigh" };
+    for (const kind of ["start-run", "resume-run", "send-input", "set-options"]) {
+      // 两个账号交替首次探测，后续各自复用，不能借用另一个账号的目录。
+      const home = kind === "start-run" || kind === "send-input" ? defaultHome : account;
+      const options = { ...live, home: home === defaultHome ? opts.home : { kind: "path", path: home } };
+      const { client, server, data } = await fixture({}, false, {
+        HOME: root, CODEX_HOME: join(root, "inherited"), FAKE_CODEX_CATALOG: probes, FAKE_CODEX_CATALOG_HOME: home,
+      });
+      try {
+        const submit = async (id: string, op: string, value: object) => {
+          await client.request("submit", { ...body(id, "", "shared"), kind: op, input: JSON.stringify(value) });
+          return terminal(client, id);
+        };
+        const start = { text: "one", cwd: tmpdir(), images: [], options };
+        if (kind === "set-options") {
+          const before = await submit("before", "start-run", { ...start, options: { ...opts, home: options.home } });
+          expect(before.at(-1).type).toBe("completed");
+          expect((await submit("switch", kind, { model: live.model, effort: live.effort })).at(-1).type).toBe("completed");
+        }
+        const events = kind === "set-options"
+          ? await submit("after", "send-input", { text: "two", images: [] })
+          : await submit("live", kind, kind === "start-run" ? start : { ...start, nativeRef: NATIVE });
+        expect(events.at(-1).type).toBe("completed");
+        const result = JSON.stringify(payloads(data, events));
+        expect(result).toContain("--model|gpt-test-live");
+        expect(result).toContain('model_reasoning_effort=\\"xhigh\\"');
+        for (const invalid of [{ effort: "max" }, { model: "gpt-absent" }]) {
+          const rejected = await submit("reject-" + (invalid.model ?? invalid.effort), "start-run", { ...start, options: { ...options, ...invalid } });
+          expect(rejected.some(e => e.type === "started")).toBeFalse();
+          expect(rejected.at(-1)).toMatchObject({ type: "failed", reason: "provider_input_invalid" });
+        }
+      } finally { client.close(); server.stop(); }
+    }
+    expect(readFileSync(probes, "utf8")).toBe("probe\n".repeat(2));
   });
   test("model/effort matrix 与合法值 contract", () => {
     expect(DEFAULT_CODEX_MODEL).toBe("gpt-5.6-sol");

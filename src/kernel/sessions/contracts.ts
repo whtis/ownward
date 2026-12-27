@@ -3,7 +3,7 @@ import type { SessionProviderId } from "../../sessions/repository.ts";
 
 export type SessionCapability = "stream" | "resume" | "interrupt" | "approval" | "images" | "tools" | "add-dir" | "set-access" | "set-options" | "new-session" | "fork";
 export type KernelGrantedAccess = "workspace" | "full-access" | "bypass";
-export interface SessionInput { text: string; images?: DevImage[]; clientMutationId?: string; /** 独占一帧、不接走挂起的回合：要能按 clientMutationId 查到它对应的那条命令 */ solo?: boolean; }
+export interface SessionInput { text: string; quote?: import("../../message-quote.ts").MessageQuote; images?: DevImage[]; clientMutationId?: string; /** 独占一帧、不接走挂起的回合：要能按 clientMutationId 查到它对应的那条命令 */ solo?: boolean; }
 export interface KernelSessionGrants { roots: string[]; access: KernelGrantedAccess; }
 export interface KernelSessionDto {
   id: string; providerId: SessionProviderId; nativeRef: string | null; cwd: string;
@@ -25,6 +25,8 @@ export interface KernelSessionState {
   backend: SessionProviderId; providerId: SessionProviderId; control: AgentControl;
   resume: { id: string; tool: string; cmd: string } | null;
   queued?: unknown[]; plan?: unknown[]; tokens?: unknown; model?: string; effort?: string; commands?: string[];
+  /** 当前原生线程最近一次明确应用的设置。与模型是否支持加速、服务端如何计费分开。 */
+  codexServiceTier?: "priority" | "default";
   ctxTokens?: number; ctxWindow?: number; lastActivityAt?: number;
   /** 当前活跃轮次的实际启动时刻（epoch ms，由 Runner started 事件投影，轮次结束后清空） */
   turnStartedAt?: number;
@@ -61,5 +63,5 @@ export interface SessionService {
   /** 同 Provider 就地改模型/思考深度：沿用原生会话（claude --resume / codex exec resume 都认新参数），不接力、不重放历史 */
   reconfigure(id:string,input:{model?:string;effort?:string}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;model?:string;effort?:string}>;
   /** 分叉：新建一条独立 Session 继承原会话的完整上下文与配置；原会话一个字节都不碰（不打断、不抢输入权、不动队列） */
-  fork(id:string,input:{taskId:string},grants:KernelSessionGrants):Promise<KernelSessionDto>;
+  fork(id:string,input:{taskId:string;inheritCodexServiceTier?:"priority"|"default"},grants:KernelSessionGrants):Promise<KernelSessionDto>;
 }

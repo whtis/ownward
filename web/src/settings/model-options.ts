@@ -44,6 +44,8 @@ export const PROVIDER_DEFAULT_META: Readonly<Record<string, ProviderDefaultField
   "/providers/codex/defaultEffort": { provider: "codex", kind: "effort", modelPointer: "/providers/codex/defaultModel", effortPointer: "/providers/codex/defaultEffort" },
   "/providers/agy/defaultModel": { provider: "agy", kind: "model", modelPointer: "/providers/agy/defaultModel", effortPointer: "/providers/agy/defaultEffort" },
   "/providers/agy/defaultEffort": { provider: "agy", kind: "effort", modelPointer: "/providers/agy/defaultModel", effortPointer: "/providers/agy/defaultEffort" },
+  "/providers/codebuddy/defaultModel": { provider: "codebuddy", kind: "model", modelPointer: "/providers/codebuddy/defaultModel", effortPointer: "/providers/codebuddy/defaultEffort" },
+  "/providers/codebuddy/defaultEffort": { provider: "codebuddy", kind: "effort", modelPointer: "/providers/codebuddy/defaultModel", effortPointer: "/providers/codebuddy/defaultEffort" },
   "/providers/pi/defaultModel": { provider: "pi", kind: "model", modelPointer: "/providers/pi/defaultModel", effortPointer: "/providers/pi/defaultEffort" },
   "/providers/pi/defaultEffort": { provider: "pi", kind: "effort", modelPointer: "/providers/pi/defaultModel", effortPointer: "/providers/pi/defaultEffort" },
 };
@@ -147,6 +149,11 @@ export function visibleLlmField(pointer: string, llmEngine: string, keepVisible:
   return pointer === activePointer || keepVisible.has(pointer);
 }
 
+export function codexSettingsModel(c: Caps, shownAt: (pointer: string) => unknown): string {
+  const cap = capOf(c, "codex");
+  return String(shownAt("/providers/codex/defaultModel") || cap.cliDefault?.model || cap.models[0] || "");
+}
+
 /** 统一计算「模型 / 引擎 / 思考深度」相关设置项的下拉规格；非此类字段返回 null 交给通用逻辑 */
 export function modelOptionsFor(
   pointer: string,
@@ -155,6 +162,18 @@ export function modelOptionsFor(
   shownAt: (pointer: string) => unknown,
   tr: Translate,
 ): SelectSpec | null {
+  if (pointer === "/lang") return { options: [
+    { value: "auto", label: "跟随浏览器" }, { value: "zh", label: "中文", raw: true }, { value: "en", label: "English", raw: true },
+  ] };
+  if (pointer === "/providers/codex/serviceTier") {
+    const model = codexSettingsModel(c, shownAt);
+    const cli = c.codexTier?.cli;
+    return { options: [
+      { value: "auto", label: cli === "priority" ? "跟随 CLI（当前为 Fast）" : cli === "default" ? "跟随 CLI（当前为标准）" : "跟随 CLI 默认" },
+      { value: "default", label: "标准" },
+      { value: "priority", label: "Fast", raw: true, disabled: c.codexFast?.[model] !== true },
+    ] };
+  }
   if (pointer === "/activeEngine/provider") {
     return { options: providerOptions(c, ALL_PROVIDERS, currentValue, { value: "", label: "跟随角色与派发默认" }) };
   }
@@ -250,7 +269,7 @@ export function modelOptionsFor(
     return modelSelectSpec(c, llmEngine, { emptyLabel: "跟随后台默认模型", emptyHint: bgHint, tr });
   }
   if (pointer === "/approval/precheck/engine") {
-    return { options: [{ value: "codex", label: "Codex", raw: true }] };
+    return { disabled: true, options: [{ value: "codex", label: "Codex", raw: true }] };
   }
   const provDefault = PROVIDER_DEFAULT_META[pointer];
   if (provDefault) {

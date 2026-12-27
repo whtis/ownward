@@ -1,3 +1,4 @@
+import { workflowStartFields } from "../../agent-tools.ts";
 import { isAbsolute } from "path";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
 import { CLAUDE_PROTOCOL_EFFORTS, MODEL_ID_RE, type ClaudeEffort } from "../../session-options.ts";
@@ -16,7 +17,7 @@ export type ClaudeMaterializedImage = { mediaType: string; data: string };
 export type ClaudeSessionOptions = { model?: string; effort?: ClaudeEffort; access: ClaudeAccess; extraDirs: string[] };
 /** forkFrom：分叉首轮的原会话 ref。放在 options 外面——options 的键序是 Session 身份（resume 时按 JSON 比对），
  *  分叉来源只在拿到新 ref 之前有意义，不能混进身份里 */
-export type ClaudeStartInput = { text: string; cwd: string; images: ClaudeImage[]; options: ClaudeSessionOptions; forkFrom?: string };
+export type ClaudeStartInput = { workflowAttemptId?: string; text: string; cwd: string; images: ClaudeImage[]; options: ClaudeSessionOptions; forkFrom?: string };
 export type ClaudeSendInput = { text: string; images: ClaudeImage[]; cwd?: string; options?: ClaudeSessionOptions; nativeRef?: string };
 export type ClaudeApprovalInput = { targetRunId: string; response: "allow" | "deny"; updatedInput?: Record<string, unknown>; message?: string; remember?: "session" | "global" | null };
 
@@ -61,10 +62,10 @@ export function parseClaudeOptions(raw: unknown): ClaudeSessionOptions {
 }
 export function parseClaudeStartInput(input: string): ClaudeStartInput {
   const raw = JSON.parse(input) as unknown;
-  if (!plain(raw)) throw new Error("Claude start input 非法"); exact(raw, ["text", "cwd", "images", "options", "forkFrom"], "Claude start input");
+  if (!plain(raw)) throw new Error("Claude start input 非法"); exact(raw, ["text", "cwd", "images", "options", "forkFrom", "workflowAttemptId"], "Claude start input");
   const forkFrom = raw.forkFrom === undefined ? undefined : text(raw.forkFrom, "forkFrom", 512);
   if (forkFrom !== undefined && !forkFrom.trim()) throw new Error("forkFrom 非法");
-  return { text: text(raw.text, "text"), cwd: absolute(raw.cwd, "cwd"), images: parseImages(raw.images), options: parseClaudeOptions(raw.options), ...(forkFrom === undefined ? {} : { forkFrom }) };
+  return { ...workflowStartFields(raw), text: text(raw.text, "text"), cwd: absolute(raw.cwd, "cwd"), images: parseImages(raw.images), options: parseClaudeOptions(raw.options), ...(forkFrom === undefined ? {} : { forkFrom }) };
 }
 export function parseClaudeSendInput(input: string): ClaudeSendInput {
   const raw = JSON.parse(input) as unknown;

@@ -15,6 +15,7 @@ import { closeSync, openSync, readSync, realpathSync, statSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { basename, dirname, extname, isAbsolute, join, normalize, parse, resolve, sep } from "path";
 import { canonicalRealpathSync, isWithin } from "./path-within.ts";
+import { CONFIGURED_VAULT_ROOT } from "./paths.ts";
 import { cfg, CONFIG_ROOT, DATA, expandHome, SOURCE_ROOT } from "./util.ts";
 
 export const LOCAL_FILE_PREVIEW_MAX_BYTES = 512 * 1024;          // 文本/MD/JSON 预览上限 512 KB
@@ -106,7 +107,7 @@ const TEXT_EXTS = new Set([
   ".py", ".rb", ".go", ".rs", ".java", ".kt", ".kts", ".swift",
   ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".php", ".lua", ".r", ".m", ".mm", ".dart",
   ".ex", ".exs", ".erl", ".zig", ".nim", ".vue", ".svelte", ".astro",
-  ".sh", ".bash", ".zsh", ".fish", ".sql", ".graphql", ".gql", ".proto",
+  ".sh", ".bash", ".zsh", ".fish", ".command", ".sql", ".graphql", ".gql", ".proto",
   ".diff", ".patch", ".rst", ".tex", ".org", ".plist", ".gradle", ".cmake", ".mk",
 ]);
 
@@ -272,9 +273,7 @@ export function resolveAllowedLocalRoots(opts: LocalFileResolveOptions = {}): st
     } else {
       candidates.push(join(home, ".ownward-worktrees"));
     }
-    if (typeof cfg.vault?.root === "string" && cfg.vault.root.trim()) {
-      candidates.push(cfg.vault.root);
-    }
+    if (CONFIGURED_VAULT_ROOT) candidates.push(CONFIGURED_VAULT_ROOT);
     if (typeof cfg.share?.root === "string" && cfg.share.root.trim()) {
       candidates.push(cfg.share.root);
     } else {

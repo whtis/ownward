@@ -25,7 +25,6 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -282,11 +281,11 @@ private fun ConsultRow(a: AssistantActivity) {
             }
         }
         if (open) Column(Modifier.fillMaxWidth().padding(start = 16.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(tr("问：", "Asked: ") + a.question, style = MaterialTheme.typography.bodySmall)
+            MessageBody(a.question) { Text(tr("问：", "Asked: ") + a.question, style = MaterialTheme.typography.bodySmall) }
             val ans = a.answer
             when {
                 // 答复长按可选字：答上了的（含超时后迟到的）按 markdown 画，超时 / 失败的一句原因是纯文本
-                !ans.isNullOrEmpty() -> SelectionContainer {
+                !ans.isNullOrEmpty() -> MessageBody(ans) {
                     if (consultAnswerIsMd(a)) MarkdownText(ans) else Text(ans, style = MaterialTheme.typography.bodySmall, color = toneColor(s.tone))
                 }
                 a.state == "running" -> Text(tr("还没答", "No answer yet"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

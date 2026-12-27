@@ -576,14 +576,14 @@ test("通知跳入主助手事卡（itemId=as:<子轮消息或新卡ID>）：支
   }
 });
 
-test("新卡和专注卡内选模型只随本轮发送，下一份草稿跟随侧栏", async () => {
+test("新卡和专注卡内选模型只随本轮发送，下一份草稿恢复主助手引擎，侧栏独立", async () => {
   const { ActiveEnginePill } = await import("../ActiveEnginePill.tsx");
   const { daemonState } = await import("../state.ts");
   const { AssistantView } = await import("./AssistantView.tsx");
   const { pollAssistant } = await import("./store.ts");
   const previous = daemonState.value;
   const global = { provider: "agy", model: "gemini-4-carbon", effort: "high" };
-  daemonState.value = { ...previous, activeEngine: global } as typeof previous;
+  daemonState.value = { ...previous, activeEngine: global, assistantEngine: { provider: "codex", model: "gpt-6", effort: "high" } } as typeof previous;
   const root = document.createElement("div"); document.body.appendChild(root);
   const mount = async (itemId: string) => {
     await act(() => render(h("div", {}, h(ActiveEnginePill, {}), h(AssistantView, { key: itemId, itemId })), root));
@@ -611,7 +611,12 @@ test("新卡和专注卡内选模型只随本轮发送，下一份草稿跟随�
       });
       expect(daemonState.value?.activeEngine).toEqual(global);
       if (!threadId) {
-        expect(root.querySelector(".nx-etp-trigger")?.textContent).toContain("AGY");
+        const trigger = root.querySelector(".nx-etp-trigger")!;
+        expect(trigger.querySelector(".nx-start-model")?.textContent).toBe("gpt-6");
+        expect(trigger.querySelector(".nx-start-effort")?.textContent).toBe("high");
+        expect(trigger.getAttribute("aria-label")).toBe("Codex · gpt-6 · high");
+        expect(trigger.getAttribute("data-override")).toBeNull();
+        expect(root.querySelector(".nx-sb-engine")?.textContent).toContain("AGY");
       }
     }
     expect(posts.some(p => p.url === "/api/engine/active")).toBe(false);
@@ -1034,4 +1039,123 @@ test("无首问的主动提醒也能续聊，保留提醒标题，较早内容�
     root.remove();
     CUR = ST;
   }
+});
+
+test("引用只附在所选话题，不能单发或触发新建命令，失败重试沿用引用和幂等键", async () => {
+  const { root, input, type, send, navigate, route, close } = await conversation("as:u1");
+  const hit = (id: string) => act(() => root.querySelector<HTMLButtonElement>(`[data-quote-id="${id}"]`)!.click());
+  const preview = () => root.querySelector(".nx-composer .nx-quote");
+  const submissions = () => posts.filter(p => p.url === "/api/assistant/send");
+  try {
+    type("这个判断依据是什么？");
+    await hit("u1");
+    expect(preview()?.textContent).toContain(ST.messages[0].text);
+    expect(input().value).toBe("这个判断依据是什么？");
+    await hit("a1");
+    expect(root.querySelectorAll(".nx-composer .nx-quote")).toHaveLength(1);
+    expect(preview()?.textContent).toContain(ST.messages[1].text);
+    await act(() => navigate({ item: "as:u2" }));
+    await until(() => input());
+    expect(preview()).toBeNull();
+    expect(input().value).toBe("");
+    await act(() => navigate({ item: "as:u1" }));
+    await until(() => input());
+    expect(preview()?.textContent).toContain(ST.messages[1].text);
+    expect(input().value).toBe("这个判断依据是什么？");
+    await act(() => root.querySelector<HTMLButtonElement>('[data-act="cancel-quote"]')!.click());
+    expect(preview()).toBeNull();
+    expect(input().value).toBe("这个判断依据是什么？");
+    await hit("a1");
+    await send("  ");
+    await send("/new");
+    expect(route.value.item).toBe("as:u1");
+    expect(submissions()).toHaveLength(0);
+    onPost = () => jsonRes({ ok: false, msg: "稍后重试" }, 409);
+    await send("这是什么意思？");
+    expect(input().value).toBe("这是什么意思？");
+    expect(preview()?.textContent).toContain(ST.messages[1].text);
+    const first = submissions()[0].body;
+    expect(first).toMatchObject({ threadId: "u1", text: "这是什么意思？", quote: { messageId: "a1", role: "assistant", text: ST.messages[1].text } });
+    expect(first.newThread).toBeUndefined();
+    expect(first.resendOf).toBeUndefined();
+    onPost = () => jsonRes({ ok: true });
+    await send();
+    expect(submissions()[1].body).toEqual(first);
+    expect(preview()).toBeNull();
+    expect(input().value).toBe("");
+  } finally { close(); }
+});
+
+test("发送途中离开又返回，迟到的失败恢复同一份文字和引用", async () => {
+  const { root, input, send, navigate, close } = await conversation("as:u1");
+  const { setDraft } = await import("../work/drafts.ts");
+  let finish!: (result: Response) => void;
+  try {
+    await act(() => root.querySelector<HTMLButtonElement>('[data-quote-id="u1"]')!.click());
+    onPost = () => new Promise<Response>(resolve => { finish = resolve; });
+    await send("具体哪里？");
+    await act(() => navigate({ item: "as:u2" }));
+    await until(() => input());
+    expect(root.querySelector(".nx-composer .nx-quote")).toBeNull();
+    await act(() => navigate({ item: "as:u1" }));
+    await until(() => input());
+    expect(input().value).toBe("");
+    await act(async () => { finish(jsonRes({ ok: false }, 409)); await sleep(20); });
+    expect(input().value).toBe("具体哪里？");
+    expect(root.querySelector(".nx-composer .nx-quote")?.textContent).toContain(ST.messages[0].text);
+    await act(() => root.querySelector<HTMLButtonElement>('[data-act="cancel-quote"]')!.click());
+  } finally { close(); setDraft("assistant:u1", ""); }
+});
+
+test("选中后即使取消引用也终止旧交接，发送引用后即使单派也不跳转", async () => {
+  const { root, send, refresh, route, close } = await conversation();
+  const quote = () => act(() => root.querySelector<HTMLButtonElement>('[data-quote-id="a1"]')!.click());
+  try {
+    onPost = () => {
+      CUR = { messages: ST.messages.slice(0, 2), busy: ["u1"] };
+      return jsonRes({ ok: true, id: "u1" });
+    };
+    await send("查一下");
+    await until(() => root.querySelector(".nx-as-card"));
+    await quote();
+    await act(() => root.querySelector<HTMLButtonElement>('[data-act="cancel-quote"]')!.click());
+    CUR = ST;
+    await refresh();
+    expect(route.value.item).toBe("as:u1");
+    onPost = (_url, body) => {
+      // 即使刷新时还没投影出 quote，发送端也知道本轮带引用。
+      CUR = { messages: [...ST.messages,
+        { ...ST.messages[0], id: "u3", threadId: "u1", text: body.text },
+        { ...ST.messages[1], id: "d3", replyTo: "u3", text: "已转交核对" },
+      ] };
+      return jsonRes({ ok: true, id: "u3" });
+    };
+    await quote();
+    await send("请确认这项变更");
+    await refresh();
+    expect(posts.at(-1)?.body.quote.messageId).toBe("a1");
+    expect(route.value.item).toBe("as:u1");
+    expect(root.textContent).toContain("已转交核对");
+  } finally { close(); }
+});
+
+test("搜索命中的汇报原文支持引用，正常浏览保留跳入详情入口", async () => {
+  const { searchFocus } = await import("../palette/focus.ts");
+  const { root, route, send, close } = await conversation("as:u1");
+  try {
+    expect(root.querySelector(".nx-role-report [data-act=quote-message]")).toBeNull();
+    expect(root.querySelector(".nx-role-report button")?.textContent).toContain("查看结果并继续");
+    await act(() => {
+      searchFocus.value = {
+        query: "revision",
+        hit: { taskId: "as:u1", messageId: "r1", field: "message", snippet: "revision", project: "", title: "", archived: false, roleName: "", at: 1 },
+      };
+    });
+    const quote = root.querySelector<HTMLButtonElement>('.nx-role-report[data-share-report][data-role=assistant] [data-quote-id="r1"]')!;
+    await act(() => quote.click());
+    expect(root.querySelector(".nx-composer .nx-quote")?.textContent).toContain(ST.messages[2].text);
+    await send("这两个版本的差别是什么？");
+    expect(posts.at(-1)?.body).toMatchObject({ threadId: "u1", quote: { messageId: "r1", role: "assistant", text: ST.messages[2].text } });
+    expect(route.value.item).toBe("as:u1");
+  } finally { close(); searchFocus.value = null; }
 });

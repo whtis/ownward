@@ -171,6 +171,7 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     await act(() => render(h("div", {}, h(AssistantView, { itemId: "assistant" }), h(SidebarMatters, {})), asRoot));
     await until(() => asRoot.querySelector('[data-act="choose-role"]') && asRoot.querySelector('[data-id="20261206-norm01"]'));
     expect(asRoot.querySelector('[data-act="new-room"]')).toBeNull();
+    expect(asRoot.querySelector('[data-act="new-workflow"]')).toBeNull();
     expect(asRoot.querySelector('[data-room="true"]')).toBeNull();
 
     // 1c. 常规任务 ReportCard：正常展示常规交付按钮，隐藏「升为协作室」按钮
@@ -221,6 +222,7 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
 
     // 2a. 新建页恢复入口，已有记录只出现在侧栏。
     await until(() => asRoot.querySelector('[data-act="new-room"]'));
+    expect(asRoot.querySelector('[data-act="new-workflow"]')?.textContent).toContain("需求箱");
     await until(() => asRoot.querySelector('[data-id="room:rm-20261206-kept01"]'));
     expect(asRoot.querySelector('[data-room="true"]')?.textContent).toContain("历史保留的协作室");
     expect(asRoot.querySelector(".nx-rm-wall-card")).toBeNull();
@@ -259,6 +261,7 @@ describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
     expect(roomsEnabled).toBe(false);
     expect(daemonState.value?.labs?.rooms).toBe(false);
     await until(() => !asRoot.querySelector('[data-act="new-room"]'));
+    expect(asRoot.querySelector('[data-act="new-workflow"]')).toBeNull();
     expect(asRoot.querySelector('[data-room="true"]')).toBeNull();
     expect(rcRoot.querySelector('[data-act="upgrade-room"]')).toBeNull();
     await until(() => rmRoot.querySelector('[data-lab-disabled="rooms"]'));

@@ -260,6 +260,7 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 .nx-drawer-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .nx-pane { display: flex; flex-direction: column; gap: 12px; padding: 16px; }
 .nx-pane-sec { font-size: 12px; font-weight: 600; color: var(--text-tertiary); letter-spacing: .02em; margin-top: 4px; }
+.nx-fork-confirm { display: grid; gap: 8px; padding: 12px; border-radius: var(--radius-row); background: var(--surface-3); font-size: 12.5px; line-height: 1.55; }
 .nx-pane-acts { display: flex; flex-wrap: wrap; gap: 6px; }
 .nx-kvlist { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px 12px; margin: 0; font-size: 13px; }
 .nx-kvlist dt { color: var(--text-tertiary); font-size: 12px; padding-top: 1px; }

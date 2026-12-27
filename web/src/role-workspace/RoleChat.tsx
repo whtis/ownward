@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
-import { mutationId, postResult } from "../api.ts";
+import { getJSON, mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { botForRole, ensureLarkBotsLoaded, larkBots } from "../lark/bots-store.ts";
 import { LazyLarkBotModal } from "../lark/LarkBotModalHost.tsx";
@@ -13,10 +13,12 @@ import { roleUsable } from "../roles/model.ts";
 import { roleById } from "../roles/store.ts";
 import { closeRoleHistory, navigate, route } from "../router.ts";
 import { daemonState } from "../state.ts";
+import type { DevMessages } from "../types.ts";
 import { boostSessionPoll } from "../work/session-optimistic.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork, workItems } from "../state/work.ts";
 import { RoleObservations } from "../observe/ObserveSidebar.tsx";
+import { ComposerQuota } from "../work/meters.tsx";
 import { BackButton } from "../work/BackButton.tsx";
 import { imageFits, prepareImage, type ComposerImage } from "../work/images.ts";
 import { avatarChar, headlineOf, recentAsItem } from "../work/list-model.ts";
@@ -26,6 +28,35 @@ import { loadRoleEntry, nextRoleTab } from "./store.ts";
 import type { RoleSession, RoleSessionsResponse } from "./types.ts";
 
 const InlineRolePage = lazyPage<Parameters<typeof RolePageType>[0]>(() => import("../roles/RolePage.tsx").then((m) => m.RolePage));
+
+/** 续聊可能已接力，也可能接管了另一个账号。只查目标任务，不沿用新派草稿的选择。 */
+function ContinuationQuota({ id }: { id: string }) {
+  const [engine, setEngine] = useState<Pick<DevMessages, "providerId" | "model"> | null>(null);
+  useEffect(() => {
+    let request: AbortController | undefined;
+    const load = async () => {
+      request?.abort();
+      if (document.hidden) { setEngine(null); return; }
+      const active = request = new AbortController();
+      try {
+        const dev = await getJSON<DevMessages>(`/api/dev/messages?id=${encodeURIComponent(id)}&tail=0`, { signal: active.signal });
+        if (!active.signal.aborted) setEngine(dev.stale || dev.quotaUnavailable ? null
+          : { providerId: dev.providerId || dev.backend, model: dev.model });
+      } catch {
+        if (!active.signal.aborted) setEngine(null);
+      }
+    };
+    void load();
+    const timer = setInterval(load, 60_000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      clearInterval(timer);
+      request?.abort();
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [id]);
+  return engine?.providerId ? <ComposerQuota provider={engine.providerId} model={engine.model} session showProvider /> : null;
+}
 
 export function RoleChat({ itemId, initial, name, onOpen }: {
   itemId: string; initial?: RoleSessionsResponse; name?: string; onOpen?: (id: string) => void;
@@ -422,6 +453,9 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
                   </span>
                 )}
                 <span class="nx-spacer" />
+                {effMode === "continue" && continuable
+                  ? <ContinuationQuota key={continuable.id} id={continuable.id} />
+                  : <ComposerQuota provider={effectiveEngine.provider} model={effectiveEngine.model} />}
                 <button type="submit" class={hasQuickPayload && !sending && quickUploading === 0 ? "nx-btn sm primary nx-rc-send-btn" : "nx-btn sm nx-rc-send-btn"} disabled={sending || quickUploading > 0 || !hasQuickPayload}>
                   {sending ? t("发送中…") : t(effMode === "continue" ? "续聊发送" : "新派任务")}
                 </button>

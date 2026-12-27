@@ -14,6 +14,7 @@ import { t } from "../i18n.ts";
 import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { loadEnglishDictionary } from "../english-dictionary.ts";
 import { navigate, route } from "../router.ts";
+import { pendingFork } from "../new/relay-entry.tsx";
 import { effectivePaneWidth } from "../state/panes.ts";
 import { lazyPage, type LazyComp } from "../lazy.tsx";
 import { daemonState } from "../state.ts";
@@ -22,6 +23,7 @@ import { ConfirmHost } from "./Confirm.tsx";
 import { ApplyBar, Blocks, ControlFields } from "./ControlFields.tsx";
 import { fieldLabel } from "./control-model.ts";
 import { draft, fields, guardUnload, loadControl, loadErr, schema } from "./control-store.ts";
+import { placeOf } from "./placement.ts";
 import { searchSettings } from "./search-model.ts";
 import { SETTINGS_GROUPS, SETTINGS_SECTIONS, sectionOf, type SettingsSection } from "./sections.ts";
 import { statusSubTab } from "./status-tab.ts";
@@ -57,7 +59,7 @@ function flash(el: Element) {
 }
 function useLocate(sec: SettingsSection, field: string | null | undefined, off: boolean) {
   useEffect(() => {
-    if (!field || off) return;
+    if (!field || off || !/^\/[a-zA-Z0-9_~.\/-]+$/.test(field)) return;
     let timer: ReturnType<typeof setTimeout> | undefined, n = 0;
     const tick = () => {
       const el = document.querySelector(`.nx-set-body [data-field~="${field}"]`);
@@ -121,16 +123,20 @@ function SearchResults({ q, go }: { q: string; go: (id: SettingsSection, field?:
 
 export function SettingsPage() {
   const item = route.value.item, field = route.value.field;
-  const sec = sectionOf(item), meta = SETTINGS_SECTIONS.find((s) => s.id === sec)!;
+  const sec = (field && placeOf(field)?.[0]) || sectionOf(item), meta = SETTINGS_SECTIONS.find((s) => s.id === sec)!;
   const Body = BODY[sec];
   const [q, setQ] = useState(""), box = useRef<HTMLInputElement>(null), nav = useRef<HTMLElement>(null), wrapRef = useRef<HTMLDivElement>(null), searching = q.trim() !== "";
-  useEffect(() => { void loadControl(); guardUnload(); }, []);
+  useEffect(() => {
+    void loadControl(!draft.value.size);
+    guardUnload();
+    return () => { pendingFork.value = null; };
+  }, []);
   // 旧节 id（应用里别处还写着 item=run / usage 之类；首屏的旧地址 legacy-route.ts 已经换过）/ 认不得的 id：地址就地换成实际显示的那一节，不新增历史
   useEffect(() => {
     if (item === "usage") statusSubTab.value = "usage";
     else if (item === "run") statusSubTab.value = "runtime";
-    if (item && item !== sec) navigate({ item: sec, field }, { replace: true });
-  }, [item, sec]);
+    if ((item || field) && item !== sec) navigate({ item: sec, field }, { replace: true });
+  }, [item, sec, field]);
   // 带着 field 进来（⌘K、「在『模型』里改」）：搜索框里有字也先清掉，不然正文被搜索结果挡着
   useEffect(() => { if (field) setQ(""); }, [field]);
   useLocate(sec, field, searching);

@@ -338,13 +338,57 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-composer-box { border-radius: var(--radius-panel); }
 .nx-composer[data-docked="true"] .nx-composer-box { opacity: .7; background: var(--surface-1); }
 .nx-input { min-height: 52px; padding: 10px 12px 4px; font-size: 13.5px; line-height: 1.5; }
-.nx-composer-bar { gap: 6px; padding: 6px 8px 8px 10px; }
+.nx-composer-bar { container: composer / inline-size; gap: 6px; padding: 6px 8px 8px 10px; }
 .nx-attach { width: 28px; padding: 0; }
 .nx-attach svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .nx-ctx { font-size: 11px; color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .nx-ctx[data-tone="warn"] { color: var(--attention-ink); }
 .nx-ctx[data-tone="bad"] { color: var(--danger); }
 .nx-send kbd { font: 10px var(--font-mono); opacity: .8; }
+
+/* 账号额度和上下文同层，面板挤窄时整行移到工具栏上方，保留发送键的位置。 */
+.nx-composer-readings { display: inline-flex; align-items: center; gap: 12px; max-width: 100%; }
+.nx-composer-readings:empty { display: none; }
+.nx-composer-quota {
+  display: inline-flex; gap: 5px; align-items: center; min-width: 0; max-width: 100%; min-height: 24px;
+  padding: 2px 5px; background: transparent; border: 0; border-radius: var(--radius-control);
+  color: var(--text-secondary); font: 400 11.5px/1.4 var(--font-ui); font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.nx-composer-quota:hover, .nx-composer-quota[aria-expanded="true"] { color: var(--text-primary); background: var(--surface-hover); }
+.nx-composer-quota svg { flex: none; width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.5; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.nx-composer-quota + .nx-ctx { border-left: 1px solid var(--border-default); padding-left: 12px; }
+.nx-quota-pop {
+  position: fixed; z-index: 260; width: min(284px, calc(100vw - 20px)); max-height: calc(100dvh - 20px); overflow: auto;
+  display: grid; gap: 10px; padding: 14px; color: var(--text-primary); font-size: 13px;
+  border: 1px solid var(--border-default); border-radius: var(--radius-panel);
+  background: var(--surface-popover); box-shadow: var(--shadow-popover);
+}
+.nx-quota-detail, .nx-quota-group { display: grid; gap: 10px; width: 100%; color: var(--text-secondary); font: 400 12px/1.4 var(--font-ui); font-variant-numeric: tabular-nums; }
+.nx-quota-group { gap: 6px; }
+.nx-quota-window { display: flex; flex-wrap: wrap; gap: 4px 6px; justify-content: space-between; }
+.nx-quota-window b { color: var(--text-primary); font-weight: 600; }
+.nx-quota-bar { flex: 1 0 100%; height: 3px; border-radius: 2px; background: var(--border-default); overflow: hidden; }
+.nx-quota-bar i { display: block; height: 100%; background: var(--text-secondary); border-radius: inherit; }
+.nx-composer-bar .nx-pop-anchor:has(.nx-eng-chip) { min-width: 0; max-width: 100%; }
+@container composer (max-width: 870px) {
+  .nx-composer-bar[data-target="session"] .nx-composer-readings:has(.nx-composer-quota) {
+    order: -1; flex-basis: 100%; justify-content: space-between; gap: 4px;
+  }
+  .nx-composer-quota + .nx-ctx { border: 0; padding-left: 0; }
+}
+@container composer (max-width: 600px) {
+  .nx-composer-readings:has(.nx-composer-quota) { order: -1; flex-basis: 100%; }
+  .nx-composer-bar .nx-pop-anchor:has(.nx-eng-chip) { flex: 1 1 0; }
+  .nx-composer-bar:has(.nx-eng-chip) > .nx-spacer { display: none; }
+  .nx-composer-bar .nx-eng-chip { max-width: min(260px, 100%); }
+}
+@container composer (max-width: 420px) {
+  .nx-composer-bar .nx-ctx { display: none; }
+  .nx-composer-bar .nx-send kbd { display: none; }
+}
+@media (max-width: 759px), (pointer: coarse) {
+  .nx-composer-quota { min-height: 44px; font-size: 12px; }
+}
 
 /* ============ 结论（ask / PR 卡与没有会话时的兜底） ============ */
 .nx-concl { display: flex; flex-direction: column; gap: 14px; width: 100%; }
@@ -377,3 +421,17 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-jump:hover { color: var(--text-primary); }
 @media (hover: none) { .nx-jump .nx-kbd { display: none; } }
 @media (max-width: 759px) { .nx-jump { height: 32px; padding: 0 12px; } }
+
+/* 引用与正文分开。保留原有时间行高度，避免一长串历史消息被按钮撑开。 */
+.nx-cv-who .nx-quote-action { color: var(--text-tertiary); margin-block: -2px; }
+.nx-quote-action:hover, .nx-quote-action:focus-visible { color: var(--accent); }
+.nx-as-shift-alert .nx-quote-action { float: right; }
+.nx-role-report[data-share-report] .nx-rr-head { flex-wrap: wrap; }
+.nx-quote { display: flex; align-items: center; min-width: 0; gap: 8px; margin: 4px 0 8px;
+  padding: 4px 8px; background: var(--surface-3); border-radius: var(--radius-control); color: var(--text-secondary); font-size: 12.5px; }
+.nx-quote > b, .nx-quote > small, .nx-quote > button { flex: none; }
+.nx-quote > span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-composer-box > .nx-quote { margin: 8px 8px 0; }
+@media (pointer: coarse), (max-width: 760px) {
+  .nx-quote-action, .nx-quote > button { min-height: 44px; min-width: 44px; }
+}

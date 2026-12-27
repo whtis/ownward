@@ -184,7 +184,7 @@ export function listRooms(opts: { includeArchived?: boolean; dataRoot?: string }
 export function findRoomByTaskId(taskId: string, dataRoot = DATA): Room | null {
   if (!taskId) return null;
   for (const r of listRooms({ includeArchived: true, dataRoot })) {
-    if (r.activeTaskId === taskId || r.sourceTaskId === taskId || r.participants.some((p) => p.taskId === taskId)) {
+    if (r.workflowTaskIds?.includes(taskId) || r.activeTaskId === taskId || r.sourceTaskId === taskId || r.participants.some((p) => p.taskId === taskId)) {
       return r;
     }
   }
@@ -201,7 +201,7 @@ export function findRoomBySourceTaskId(taskId: string, dataRoot = DATA): Room | 
 
 /** 协作室专属拍板卡的 actionId 前缀判定。 */
 export function isRoomSignoffActionId(actionId: unknown): boolean {
-  return /^room-(?:plan|qa|halt):/.test(String(actionId ?? ""));
+  return /^(?:room-(?:plan|qa|halt)|workflow-release):/.test(String(actionId ?? ""));
 }
 
 /** 关闭实验室「协作室」时，需要从常规列表 / 历史 / 搜索 / 审批中隐藏的内部席位任务 id（保留由普通任务升级而来的 sourceTaskId）。 */
@@ -210,6 +210,7 @@ export function hiddenRoomTaskIds(dataRoot = DATA, roomsEnabled?: boolean): Set<
   const enabled = roomsEnabled ?? false;
   if (enabled) return out;
   for (const r of listRooms({ includeArchived: true, dataRoot })) {
+    for (const id of r.workflowTaskIds ?? []) out.add(id);
     for (const p of r.participants) {
       if (p.taskId && p.taskId !== r.sourceTaskId) out.add(p.taskId);
     }
@@ -225,6 +226,7 @@ export function foldedRoomTaskIds(dataRoot = DATA, roomsEnabled?: boolean): Set<
   if (!enabled) return hiddenRoomTaskIds(dataRoot, false);
   const out = new Set<string>();
   for (const r of listRooms({ includeArchived: true, dataRoot })) {
+    for (const id of r.workflowTaskIds ?? []) out.add(id);
     for (const p of r.participants) {
       if (p.taskId) out.add(p.taskId);
     }

@@ -598,6 +598,8 @@ function authorizeRoots(identities: ProjectIdentity[], opts: ImportOptions) {
   if (!missing.length) return;
   applyConfigPatches({
     sourceDigest: snapshot.sourceDigest,
+    // 此路径仅追加用户在引导页确认导入的目录，其余授权修改须在设置页逐项审阅。
+    confirmations: ["high-risk-setting"],
     patches: [{ op: "set", path: "/architecture/allowedRoots", value: [...new Set([...base, ...missing])] }],
   }, opts.files);
   opts.onConfigApplied?.();

@@ -15,9 +15,12 @@ import type { RememberChoice } from "../../approval.ts";
 import { approveAllGranted } from "./approval-sweep.ts";
 import { releaseIdleAgyPresence, type AgyLockReleaseOptions } from "../../agy-sessions.ts";
 import { SessionInputAuthority, assertOperable, taskIdFor } from "./input-authority.ts";
+import { matchesQuote, taskQuoteId, wrapMessageQuote, QUOTE_MISMATCH, type MessageQuote } from "../../message-quote.ts";
 import { TurnSubmission } from "./turn-submission.ts";
 import { QueueRecovery } from "./queue-recovery.ts";
 import { SessionHistory } from "./session-history.ts";
+import { readCodexThreadTier } from "../../codex-thread-tier.ts";
+import { currentCodexLiveCatalog, readCodexCliDefaults } from "../../codex-catalog.ts";
 import { readStableRunnerSnapshot, type RunnerSnapshot } from "./runner-snapshot.ts";
 
 export { readStableRunnerSnapshot, clearStableRunnerSnapshotCache, type RunnerSnapshot } from "./runner-snapshot.ts";
@@ -85,8 +88,21 @@ export class KernelSessionService implements SessionService {
   projectForIndex(id: string, snapshot?: RunnerSnapshot, record?: SessionRecord) {
     return this.history.projectForIndex(id, snapshot, record);
   }
-  send(id: string, input: SessionInput): Promise<SessionMutationResult> {
-    return this.turns.send(id, input);
+  send(id: string, input: SessionInput, workflowAttemptId?: string): Promise<SessionMutationResult> {
+    if (input.quote) {
+      // 在最后一次异步准备（附件/协作回报）之后复核。与 TurnSubmission 的首次租约检查之间不让出执行权。
+      const { quote, ...rest } = input;
+      this.checkQuote(id, quote);
+      return this.turns.send(id, { ...rest, text: wrapMessageQuote(quote) + rest.text, solo: true }, workflowAttemptId);
+    }
+    return this.turns.send(id, input, workflowAttemptId);
+  }
+  checkQuote(id: string, quote: MessageQuote): void {
+    const session = this.authority.open(id);
+    const state = this.history.conversation(session, readStableRunnerSnapshot(this.dataRoot));
+    if (state.pending.length) throw new KernelSessionPolicyError("SESSION_QUOTE_PENDING", "请先处理待办请求，再引用回复");
+    const source = state.messages.findLast(m => m.role === quote.role && taskQuoteId(id, m) === quote.messageId);
+    if (!source || !matchesQuote(source, quote)) throw new KernelSessionPolicyError("SESSION_QUOTE_INVALID", QUOTE_MISMATCH);
   }
   private session(id: string): SessionRecord {
     const s = this.repo.getByTaskId(id) ?? this.repo.getById(id); if (!s) throw new KernelSessionPolicyError("SESSION_NOT_FOUND", `Session 不存在: ${id}`);
@@ -107,7 +123,7 @@ export class KernelSessionService implements SessionService {
     this.providerOptions(providerId,effectiveModel,effectiveEffort);
     return{...(effectiveModel?{model:effectiveModel}:{}),...(effectiveEffort?{effort:effectiveEffort}:{})};
   }
-  async create(input: { taskId: string; providerId: SessionProviderId; cwd: string; control?: "ownward" | "observing" | "external"; providerHome?: string; extraDirs?: string[]; model?: string; effort?: string }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
+  async create(input: { taskId: string; workflowAttemptId?: string; providerId: SessionProviderId; cwd: string; control?: "ownward" | "observing" | "external"; providerHome?: string; extraDirs?: string[]; model?: string; effort?: string }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
     this.validateAccessGrant(grants.access);const options=this.effectiveOptions(input.providerId,input.model,input.effort),cwd = validateDirectoryGrant(input.cwd, grants.roots), extraDirs = (input.extraDirs ?? []).map((dir) => validateDirectoryGrant(dir, grants.roots)),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);
     const created = this.repo.reserve({ ...input, ...options, ...(providerHome?{providerHome}:{}), cwd, extraDirs, access: grants.access }); return this.dto(this.session(created.id));
   }
@@ -211,7 +227,7 @@ export class KernelSessionService implements SessionService {
     const command = pending();
     if (!command) throw new KernelSessionPolicyError("SESSION_DRAIN_NOT_PENDING", "指定 command 不是 pending");
     const s = this.session(input.sessionId);
-    assertOperable(s);
+    assertOperable(s, "stop");
     const terminalTypes = ["completed", "failed", "interrupted", "unknown-outcome"];
     const evidence = () => {
       const record = new RunnerCommandJournal(this.dataRoot).find(command.commandId);
@@ -267,7 +283,13 @@ export class KernelSessionService implements SessionService {
     if (batch?.commandId === command.commandId) this.queue.settleBatch(s.id, command.commandId, false);
     return { commandId: command.commandId, runId: command.runId, outcome };
   }
-  async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.history.archivedState(s));continue;}if(s.isolated){out.set(id,this.history.isolatedState(s));continue;}await this.history.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(taskIdFor(s,s.taskIds.find(id=>ids.includes(id))??s.id),this.history.conversation(s, snapshot));return out;}
+  private async conversationState(s: SessionRecord, snapshot: RunnerSnapshot, batch = false): Promise<KernelSessionState> {
+    const state = this.history.conversation(s, snapshot);
+    if (s.providerId !== "codex" || !s.nativeRef) return state;
+    const tier = await readCodexThreadTier(expandCodexHome(s.providerHome || "codex"), s.nativeRef, batch ? "peek" : "read");
+    return tier ? { ...state, codexServiceTier: tier } : state;
+  }
+  async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.history.archivedState(s));continue;}if(s.isolated){out.set(id,this.history.isolatedState(s));continue;}await this.history.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(taskIdFor(s,s.taskIds.find(id=>ids.includes(id))??s.id),await this.conversationState(s, snapshot, true));return out;}
   async state(id:string):Promise<KernelSessionState>{
     const existing = this.inflightStates.get(id);
     if (existing) return structuredClone(await existing);
@@ -277,10 +299,11 @@ export class KernelSessionService implements SessionService {
     this.inflightStates.set(id, pending);
     return await pending;
   }
-  private async loadState(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.history.archivedState(persisted);if(persisted?.isolated)return this.history.isolatedState(persisted);let s=this.recoverHistoryReset(this.session(id));try{await this.history.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));const snapshot=readStableRunnerSnapshot(this.dataRoot);return this.history.conversation(s, snapshot);}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);const snapshot=readStableRunnerSnapshot(this.dataRoot);return{...this.history.conversation(s, snapshot),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
-  async refreshHistory(id:string):Promise<KernelSessionState>{let s=this.session(id);if(s.archive)throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY","归档 Session 不得调用 Provider 刷新历史");await this.history.ensureInitialHistory(s,true);if(s.providerId==="agy"&&s.nativeRef){try{await this.history.syncExternalHistory(s);}catch(error){log(`session [${s.id}] syncExternalHistory failed: ${error instanceof Error?error.message:String(error)}`);}}this.history.invalidate(s.id);s=this.session(id);const snapshot=readStableRunnerSnapshot(this.dataRoot);return this.history.conversation(s, snapshot);}
+  private async loadState(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.history.archivedState(persisted);if(persisted?.isolated)return this.history.isolatedState(persisted);let s=this.recoverHistoryReset(this.session(id));try{await this.history.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));const snapshot=readStableRunnerSnapshot(this.dataRoot);return await this.conversationState(s, snapshot);}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);const snapshot=readStableRunnerSnapshot(this.dataRoot);return{...await this.conversationState(s, snapshot),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
+  async refreshHistory(id:string):Promise<KernelSessionState>{let s=this.session(id);if(s.archive)throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY","归档 Session 不得调用 Provider 刷新历史");await this.history.ensureInitialHistory(s,true);if(s.providerId==="agy"&&s.nativeRef){try{await this.history.syncExternalHistory(s);}catch(error){log(`session [${s.id}] syncExternalHistory failed: ${error instanceof Error?error.message:String(error)}`);}}this.history.invalidate(s.id);s=this.session(id);const snapshot=readStableRunnerSnapshot(this.dataRoot);return await this.conversationState(s, snapshot);}
   async handoff(id:string,input:{providerId:SessionProviderId;model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;inPlace?:true}>{
     const old = this.authority.open(id), taskId = taskIdFor(old, id);
+    assertOperable(old);
     const options = this.effectiveOptions(input.providerId, input.model, input.effort, old);
     if(old.providerId===input.providerId&&(input.model===undefined||old.model===input.model)&&(input.effort===undefined||old.effort===input.effort))throw new KernelSessionPolicyError("SESSION_HANDOFF_SAME_PROVIDER","Provider、模型和思考深度均未变化");
     // 同 Provider 只是换模型/深度：就地改，不接力。接力会新建 Session 并只带 40 条截断快照——原生上下文全丢，
@@ -334,22 +357,39 @@ export class KernelSessionService implements SessionService {
    *  原生上下文的分叉推迟到新会话首轮（inputForRunner 带 forkFrom）：claude 用 --resume <ref> --fork-session，
    *  原会话本轮在跑时 adapter 先等它这一轮结束，免得把半截工具调用分叉过去；codex 复制 rollout 截到最后一个完整轮次。
    *  界面历史这里当场拷一份（初始历史快照），新会话打开就能看到分叉前聊过什么。 */
-  async fork(id:string,input:{taskId:string},grants:KernelSessionGrants):Promise<KernelSessionDto>{
+  async fork(id:string,input:{taskId:string;inheritCodexServiceTier?:"priority"|"default"},grants:KernelSessionGrants):Promise<KernelSessionDto>{
     const origin=this.recoverHistoryReset(this.session(id));assertOperable(origin);
     if(origin.pendingHistoryReset)throw new KernelSessionPolicyError("SESSION_HISTORY_RESET_PENDING","原会话正在切换新会话，稍后再分叉");
     if(!origin.nativeRef)throw new KernelSessionPolicyError("SESSION_FORK_NATIVE_REF_REQUIRED","原会话还没有可分叉的原生会话（至少要跑完一轮）");
     this.runner.require(origin.providerId,"fork");
-    // codex 没有原生分叉：复制 rollout 依赖 `codex exec resume` 仍按文件找线程，未在真 CLI 上验证前默认关
-    if(origin.providerId==="codex"&&cfg.providers?.codex?.fork!==true)throw new KernelSessionPolicyError("SESSION_FORK_UNSUPPORTED","Codex 会话分叉尚未启用（config.json 设 providers.codex.fork=true 开启）");
+    // Ownward 的分叉依赖 exec resume 识别复制件，保留独立开关。
+    if(origin.providerId==="codex"&&cfg.providers?.codex?.fork!==true)throw new KernelSessionPolicyError("SESSION_FORK_UNSUPPORTED","Codex 会话分叉已关闭，请在设置的模型页开启");
     const access=origin.access??"workspace";this.validateAccessGrant(access);
     // 新会话同样过目录授权：原会话的目录可能已经不在允许范围里了
     validateDirectoryGrant(origin.cwd,grants.roots);for(const dir of origin.extraDirs??[])validateDirectoryGrant(dir,grants.roots);
     if(origin.providerHome)this.providerHome(origin.providerId,origin.providerHome,grants.roots);
+    const forkServiceTier = input.inheritCodexServiceTier;
+    if (forkServiceTier !== undefined) {
+      const home = expandCodexHome(origin.providerHome || "codex");
+      if (origin.providerId !== "codex" || await readCodexThreadTier(home, origin.nativeRef, "verify") !== forkServiceTier) {
+        throw new KernelSessionPolicyError("SESSION_FORK_TIER_CHANGED", "原会话的服务档位已变化或无法确认，请刷新后重试");
+      }
+      const current = this.session(id);
+      if (current.id !== origin.id || current.updatedAt !== origin.updatedAt || current.nativeRef !== origin.nativeRef) {
+        throw new KernelSessionPolicyError("SESSION_FORK_TIER_CHANGED", "原会话已更新，请刷新后重试");
+      }
+      if (forkServiceTier === "priority") {
+        const model = origin.model || readCodexCliDefaults({ home }).model;
+        if (!currentCodexLiveCatalog(home)?.models.some(m => m.slug === model && m.fast)) {
+          throw new KernelSessionPolicyError("SESSION_FORK_TIER_UNAVAILABLE", "无法确认当前模型支持 Fast，请使用默认档位分叉");
+        }
+      }
+    }
     const history=this.history.conversation(origin).messages,kept=history.slice(-FORK_HISTORY_LIMIT),at=new Date().toISOString();
     let created:SessionRecord;
     try{created=this.repo.fork({taskId:input.taskId,originId:origin.id});}
     catch(error){if(error instanceof SessionRepositoryError&&/^SESSION_FORK_/.test(error.message))throw new KernelSessionPolicyError(error.message,error.message==="SESSION_FORK_TASK_EXISTS"?"分叉目标任务已存在":"原会话还没有可分叉的原生会话");throw error;}
-    writeInitialHistory(this.dataRoot,{sessionId:created.id,providerId:created.providerId,nativeRef:origin.nativeRef,messages:[
+    writeInitialHistory(this.dataRoot,{sessionId:created.id,providerId:created.providerId,nativeRef:origin.nativeRef,...(forkServiceTier ? { forkServiceTier } : {}),messages:[
       ...(history.length>kept.length?[{role:"system" as const,name:"history",text:`（更早的 ${history.length-kept.length} 条历史未拷贝显示，分叉后的上下文仍是完整的）`,ts:kept[0]?.ts??at}]:[]),
       ...kept,{role:"system",name:"fork",text:"已从原会话分叉：以上是分叉时的历史，之后的对话与原会话互不影响",ts:at}]});
     return this.dto(this.session(created.id));
@@ -360,6 +400,7 @@ export class KernelSessionService implements SessionService {
    *  排队消息不挡：它们是对同一个会话说的，换个模型照样该发；待处理审批要挡：claude 侧要重启 CLI，审批会随进程一起没。 */
   async reconfigure(id:string,input:{model?:string;effort?:string}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;model?:string;effort?:string}>{
     let s = this.authority.open(id);
+    assertOperable(s);
     const taskId = taskIdFor(s, id), options = this.effectiveOptions(s.providerId, input.model, input.effort, s);
     const effortCleared=s.effort!==undefined&&options.effort===undefined;
     const patch:{model?:string;effort?:string|null}={...(options.model!==undefined&&options.model!==s.model?{model:options.model}:{}),...(effortCleared?{effort:null}:options.effort!==undefined&&options.effort!==s.effort?{effort:options.effort}:{})};
@@ -393,7 +434,7 @@ export class KernelSessionService implements SessionService {
   async resume(id: string, input: SessionInput) { const s = this.session(id);assertOperable(s);this.runner.require(s.providerId,"resume");if(!s.nativeRef)throw new KernelSessionPolicyError("SESSION_NATIVE_REF_REQUIRED","Session 缺少 Provider ref");return this.send(id,input); }
   async interrupt(id: string, expectedActiveId?: string): Promise<SessionMutationResult | void> {
     const s = this.session(id);
-    assertOperable(s);
+    assertOperable(s, "stop");
     const taskId = taskIdFor(s, id);
     await this.reconcile(s);
     const runId = this.activeRun(s, expectedActiveId);
@@ -412,7 +453,7 @@ export class KernelSessionService implements SessionService {
       throw error;
     }
   }
-  async respondApproval(id:string,requestId:string,response:{allow:boolean;message?:string;remember?:RememberChoice|null}):Promise<SessionMutationResult|void>{const s=this.session(id);assertOperable(s);const taskId=taskIdFor(s,id);this.runner.require(s.providerId,"approval");await this.reconcile(s);const runId=this.activeRun(s);const requested=this.pendingApproval(s,requestId,runId);const toRunner={...response,remember:response.remember==="window"?null:response.remember},command=this.reserveControl(s,taskId,"approval-response",{requestId,response:toRunner},{targetRunId:runId}),receipt=await this.runner.approval(s,runId,requestId,toRunner,command);await this.finishControl(taskId,command);void requested;/* 「记住」的规则由 ApprovalService.decide 写（唯一入口）。remember 透传给 Runner 协议只作记录：Claude adapter 的 control_response 不带 updatedPermissions、Codex 没有审批协议，CLI 侧不会记「总是允许」（protocol.ts claudeApprovalResponse，评审第 12 条） */return{queued:false,...receipt};}
+  async respondApproval(id:string,requestId:string,response:{allow:boolean;message?:string;remember?:RememberChoice|null}):Promise<SessionMutationResult|void>{const s=this.session(id);assertOperable(s,"approval");const taskId=taskIdFor(s,id);this.runner.require(s.providerId,"approval");await this.reconcile(s);const runId=this.activeRun(s);const requested=this.pendingApproval(s,requestId,runId);const toRunner={...response,remember:response.remember==="window"?null:response.remember},command=this.reserveControl(s,taskId,"approval-response",{requestId,response:toRunner},{targetRunId:runId}),receipt=await this.runner.approval(s,runId,requestId,toRunner,command);await this.finishControl(taskId,command);void requested;/* 「记住」的规则由 ApprovalService.decide 写（唯一入口）。remember 透传给 Runner 协议只作记录：Claude adapter 的 control_response 不带 updatedPermissions、Codex 没有审批协议，CLI 侧不会记「总是允许」（protocol.ts claudeApprovalResponse，评审第 12 条） */return{queued:false,...receipt};}
   async addDirectory(id:string,dir:string):Promise<SessionMutationResult|void>{const s=this.session(id);assertOperable(s);const taskId=taskIdFor(s,id);this.runner.require(s.providerId,"add-dir");const actual=validateDirectoryGrant(dir,this.roots),command=this.reserveControl(s,taskId,"add-dir",{dir:actual},{authorizedRoots:this.roots}),receipt=await this.runner.submit(taskId,s,"add-dir",{dir:actual},command);await this.finishControl(taskId,command);this.repo.updateGrants(s.id,{addDirectory:actual});this.history.invalidate(s.id);return{queued:false,...receipt};}
   async acquireControl(id:string,owner:"ownward"|"observing"):Promise<{sessionId:string;control:"ownward"|"observing"|"external";released?:boolean;deferred?:boolean}>{
     const s=this.session(id);assertOperable(s);

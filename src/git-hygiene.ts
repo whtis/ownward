@@ -15,7 +15,7 @@ import { notify } from "./notify.ts";
 import { isWithin } from "./path-within.ts";
 import { listRoles, type Role } from "./roles.ts";
 import { normalizeShareVisibility, publishShare, shareVisibilityLabel, type ShareVisibility } from "./share.ts";
-import { cfg, DATA, ensureDir, expandHome, fmt, localCfg, log, run, TZ, workbenchUrl } from "./util.ts";
+import { cfg, DATA, ensureDir, expandHome, fmt, log, run, TZ, workbenchUrl } from "./util.ts";
 import { listWorktrees, worktreeRoot, type WorktreeEntry } from "./worktrees.ts";
 
 export type GitHygieneFrequency = "weekly" | "weekdays" | "daily";
@@ -233,8 +233,8 @@ export function resolveGitHygieneConfig(
 
 export function gitHygieneConfig(override?: Partial<GitHygieneConfig>): GitHygieneConfig {
   const raw = (cfg.gitHygiene && typeof cfg.gitHygiene === "object" ? cfg.gitHygiene : {}) as Partial<GitHygieneConfig>;
-  const localRaw = (localCfg.gitHygiene && typeof localCfg.gitHygiene === "object" ? localCfg.gitHygiene : {}) as Partial<GitHygieneConfig>;
-  return resolveGitHygieneConfig(raw, override, localRaw);
+  // 加载时已按层解析 weekdaysOnly，这里回读本机文件会遮住部署覆盖层。
+  return resolveGitHygieneConfig(raw, override);
 }
 
 export function gitHygieneCronExpr(config: Pick<GitHygieneConfig, "frequency" | "weekday" | "schedule">): string {

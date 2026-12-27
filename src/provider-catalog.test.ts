@@ -29,6 +29,8 @@ describe("provider catalog capability defaults", () => {
       mkdirSync(fakeHome, { recursive: true });
       process.env.HOME = fakeHome;
       process.env.CODEX_HOME = join(fakeHome, ".codex");
+      mkdirSync(process.env.CODEX_HOME);
+      writeFileSync(join(process.env.CODEX_HOME, "config.toml"), 'service_tier="priority"\n');
       process.env.CLAUDE_CONFIG_DIR = join(fakeHome, ".claude");
       process.env.PI_CODING_AGENT_DIR = join(fakeHome, ".pi", "agent");
 
@@ -82,6 +84,7 @@ describe("provider catalog capability defaults", () => {
       expect(cat.claude.defaultEffort).toBe("xhigh");
       expect(cat.claude.handoffModel).toBe("opus");
       expect(cat.claude.handoffEffort).toBe("xhigh");
+      expect(cat.codex.serviceTier).toEqual({ preference: "auto", cli: "priority", effective: "priority", source: "cli" });
       expect(cat.codex.defaultModel).toBe("gpt-6.3-astra");
       expect(cat.codex.defaultEffort).toBe("xhigh");
       expect(cat.agy.defaultModel).toBe("gemini-4-neon");
@@ -90,11 +93,12 @@ describe("provider catalog capability defaults", () => {
       // 配置指向已退市模型时自动回退实时目录；无档模型不应用非法 effort
       cfg.providers = {
         ...cfg.providers,
-        codex: { enabled: true, command: [process.execPath, fakeCodex], defaultModel: "gpt-retired-9", defaultEffort: "ultra" },
+        codex: { enabled: true, command: [process.execPath, fakeCodex], defaultModel: "gpt-retired-9", defaultEffort: "ultra", serviceTier: "default" },
         agy: { enabled: true, command: [process.execPath, fakeAgy], defaultModel: "gemini-pro-orchestrator", defaultEffort: "xhigh" },
       } as any;
       resetAllProviderCatalogCaches();
       const fallback = await providerCatalog({ force: true });
+      expect(fallback.codex.serviceTier).toEqual({ preference: "default", cli: "priority", effective: "default", source: "ownward" });
       expect(fallback.codex.source).toBe("cli-models");
       expect(fallback.codex.models).toHaveLength(2);
       expect(fallback.agy.source).toBe("cli-models");
@@ -103,6 +107,13 @@ describe("provider catalog capability defaults", () => {
       expect(fallback.codex.models.map((m) => m.slug)).toContain(fallback.codex.defaultModel);
       expect(fallback.agy.defaultModel).toBe("gemini-pro-orchestrator");
       expect(fallback.agy.defaultEffort).toBe("");
+
+      const secret = "MOCK_CREDENTIAL_do_not_echo";
+      const command = [process.execPath, "-e", "console.error(process.argv.join(' '));process.exit(17)", secret];
+      cfg.providers = Object.fromEntries(["claude-code", "codex", "codebuddy", "agy", "pi"].map(k => [k, { enabled: true, command }])) as any;
+      const failed = await providerCatalog({ force: true });
+      expect(JSON.stringify(failed)).not.toContain(secret);
+      expect(failed.codex.reason).toContain("退出码 17");
     } finally {
       for (const [key, value] of Object.entries(prevEnv)) {
         if (value === undefined) delete process.env[key];

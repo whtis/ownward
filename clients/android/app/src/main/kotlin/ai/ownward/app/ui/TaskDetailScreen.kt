@@ -7,13 +7,13 @@ import ai.ownward.app.data.Decision
 import ai.ownward.app.data.DevMessagesResult
 import ai.ownward.app.data.DevMsg
 import ai.ownward.app.data.ImageEncoder
+import ai.ownward.app.data.MessageQuote
 import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.WorkItemsPayload
 import ai.ownward.app.data.WorkSnapshotOrder
 import ai.ownward.app.data.PendingPerm
 import ai.ownward.app.data.ProviderUsage
-import ai.ownward.app.data.ProvidersUsage
 import ai.ownward.app.data.ReadUploadResult
 import ai.ownward.app.data.SessionReceipt
 import ai.ownward.app.data.UploadLimits
@@ -57,6 +57,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.RemoveCircleOutline
 import androidx.compose.material.icons.filled.Warning
@@ -67,6 +69,8 @@ import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,6 +90,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -97,6 +102,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -121,6 +128,15 @@ private sealed class StreamRow(val key: String) {
         val summary: SegmentSummary,
         val alert: TurnAlert? = null,
     ) : StreamRow(segKey)
+}
+
+// 绑到导航栈的这一页。返回时保留原草稿，避免把大图的 base64 放进 SavedState。
+internal class TaskDraft : ViewModel() {
+    val input = mutableStateOf("")
+    val quote = mutableStateOf<QuoteDraft?>(null)
+    val images = mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList())
+    val uploads = mutableStateOf<List<AssistantUpload>>(emptyList())
+    val uploadScope = mutableStateOf<String?>(null)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -148,8 +164,7 @@ fun TaskDetailScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var phases by remember(taskId) { mutableStateOf(mapOf<String, CardPhase>()) }
     var localSignoffs by remember(taskId) { mutableStateOf<List<Decision>>(emptyList()) }
-    var usage by remember { mutableStateOf<ProvidersUsage?>(null) }
-    var usageAt by remember { mutableStateOf(0L) }
+    val quota = rememberQuota(client, state?.quotaEngine()?.takeIf { error == null }, timezone, verifiedSession = true)
 
     // 统一抽屉（过程 / 改动 / 任务）+ 引擎三元组面板
     var sheetTab by remember(taskId) { mutableStateOf<SessionSheetTab?>(if (initialView == "process") SessionSheetTab.PROCESS else null) }
@@ -157,12 +172,18 @@ fun TaskDetailScreen(
     var showEngineSheet by remember { mutableStateOf(false) }
 
     // 输入与附件（支持图片 + 文件，对齐主助手页）
-    var input by remember(taskId) { mutableStateOf("") }
-    var pendingImages by remember(taskId) { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
-    var pendingUploads by remember(taskId) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
-    var uploadScope by remember(taskId) { mutableStateOf<String?>(null) }
+    val draft = viewModel(key = taskId) { TaskDraft() }
+    var input by draft.input
+    var pendingImages by draft.images
+    var pendingUploads by draft.uploads
+    var uploadScope by draft.uploadScope
+    var quoteDraft by draft.quote
+    var quoteMutationId by rememberSaveable(taskId, input, quoteDraft, pendingImages, pendingUploads, uploadScope) {
+        mutableStateOf<String?>(null)
+    }
     var uploadingCount by remember(taskId) { mutableIntStateOf(0) }
-    var sending by remember { mutableStateOf(false) }
+    var sending by remember(taskId) { mutableStateOf(false) }
+    var isArchived by remember(taskId) { mutableStateOf(false) }
     var optimisticSends by remember(taskId) { mutableStateOf<List<OptimisticSend>>(emptyList()) }
 
     // 底部请求坞：多条审批时允许切看，深链 focusRequestId 优先置顶
@@ -172,6 +193,12 @@ fun TaskDetailScreen(
     var focusOrd by remember(taskId, threadIndex) { mutableStateOf<Int?>(null) }
     var focusDone by remember(taskId, threadIndex) { mutableStateOf(threadIndex == null) }
 
+    var showFork by remember(taskId) { mutableStateOf(false) }
+    val forkBlocked = forkBlockReason(state, detail?.item?.kind) ?: when {
+        uploadingCount > 0 -> tr("请等待附件上传完成", "Wait for uploads to finish")
+        sending -> tr("请等待消息发送完成", "Wait for the message to send")
+        else -> null
+    }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     val listState = rememberLazyListState()
@@ -314,10 +341,6 @@ fun TaskDetailScreen(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             error = e.message
-        }
-        if (System.currentTimeMillis() - usageAt >= 60_000L) {
-            usageAt = System.currentTimeMillis()
-            runCatching { client.usage() }.onSuccess { usage = it }
         }
     }
 
@@ -508,43 +531,52 @@ fun TaskDetailScreen(
         }
     }
 
+    val canQuote = !sending && !isArchived && state?.control == "ownward" && state?.operability != "read-only" &&
+        pendingList.isEmpty()
+
     fun sendPayload(
         text: String,
         images: List<OutImage>,
         draftUploadScope: String?,
         fileNames: List<String>,
-        retryOptId: String? = null,
+        mutationId: String = "m-${UUID.randomUUID()}",
+        quote: MessageQuote? = null,
+        onConfirmed: (() -> Unit)? = null,
     ) {
         if (text.isBlank() && images.isEmpty() && fileNames.isEmpty()) return
-        val cmid = retryOptId ?: "m-${UUID.randomUUID()}"
-        val baseUsers = (state?.omitted ?: 0) + (state?.messages?.count { it.role == "user" } ?: 0)
-        val opt = OptimisticSend(
-            id = cmid,
-            text = text,
-            imageCount = images.size,
-            fileNames = fileNames,
-            baseUserCount = baseUsers,
-        )
-        optimisticSends = optimisticSends.filterNot { it.id == cmid } + opt
+        if (quote != null && (!canQuote || sending || !validQuoteReply(text))) return
+        if (quote == null) {
+            val opt = OptimisticSend(
+                id = mutationId,
+                text = text,
+                imageCount = images.size,
+                fileNames = fileNames,
+                baseUserCount = (state?.omitted ?: 0) + (state?.messages?.count { it.role == "user" } ?: 0),
+            )
+            optimisticSends = optimisticSends.filterNot { it.id == mutationId } + opt
+        }
         scrollState = ReverseScrollState(pinnedToBottom = true, showJumpButton = false)
         sending = true
         scope.launch {
             runCatching { listState.animateScrollToItem(0) }
             try {
-                client.devSend(
+                val result = client.devSend(
                     id = taskId,
                     text = text,
                     images = images,
                     uploadScope = draftUploadScope,
-                    clientMutationId = cmid,
+                    clientMutationId = mutationId,
+                    quote = quote,
                 )
+                if (!result.ok) error(result.msg.ifBlank { tr("发送失败", "Send failed") })
+                onConfirmed?.invoke()
                 manualUnreadGuarded = false
                 etag = null
                 refresh(force = true)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 val msg = e.message ?: tr("发送失败", "Send failed")
-                optimisticSends = optimisticSends.map { if (it.id == cmid) it.copy(failedError = msg) else it }
+                optimisticSends = optimisticSends.map { if (it.id == mutationId) it.copy(failedError = msg) else it }
                 snackbar.showSnackbar(msg)
             } finally {
                 sending = false
@@ -558,6 +590,23 @@ fun TaskDetailScreen(
         val files = pendingUploads.map { it.name }
         val sc = if (files.isNotEmpty()) uploadScope else null
         if (text.isBlank() && images.isEmpty() && files.isEmpty()) return
+        // 引用回复保留完整草稿直到服务端确认。超时重试复用原 ID，不走无附件的乐观消息重发。
+        val reply = quoteDraft
+        if (reply != null) {
+            if (!canQuote || sending || uploadingCount > 0 || !reply.allowsReply(text, cardId)) return
+            val id = quoteMutationId ?: "m-${UUID.randomUUID()}".also { quoteMutationId = it }
+            sendPayload(text, images, sc, files, mutationId = id, quote = reply.quote) {
+                if (quoteDraft == reply) {
+                    if (input.trim() == text) input = ""
+                    quoteDraft = null
+                    quoteMutationId = null
+                    pendingImages = emptyList()
+                    pendingUploads = emptyList()
+                    uploadScope = null
+                }
+            }
+            return
+        }
         // 乐观清空输入框，立刻响应手感
         input = ""
         pendingImages = emptyList()
@@ -626,7 +675,6 @@ fun TaskDetailScreen(
     var markingSeen by remember { mutableStateOf(false) }
     var isPinned by remember { mutableStateOf(false) }
     var pinning by remember { mutableStateOf(false) }
-    var isArchived by remember(taskId) { mutableStateOf(false) }
     var archiving by remember(taskId) { mutableStateOf(false) }
     LaunchedEffect(taskId) {
         runCatching { client.pinnedSessions() }.onSuccess { res ->
@@ -808,22 +856,6 @@ fun TaskDetailScreen(
                                 Icon(Icons.Outlined.MarkEmailUnread, tr("标为未读", "Mark as unread"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        IconButton(enabled = !pinning, onClick = { togglePin() }) {
-                            Icon(
-                                if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                                if (isPinned) tr("取消置顶", "Unpin") else tr("置顶", "Pin"),
-                                tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (isArchived || (!running && pendingList.isEmpty() && (detail?.card?.let(::canArchiveMobileItem) ?: true))) {
-                            IconButton(enabled = !archiving, onClick = { toggleArchive() }) {
-                                Icon(
-                                    if (isArchived) Icons.Outlined.Unarchive else Icons.Outlined.Archive,
-                                    if (isArchived) tr("恢复到工作中", "Restore to active") else tr("归档", "Archive"),
-                                    tint = if (isArchived) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
                         IconButton(
                             onClick = {
                                 sheetTurnStart = null
@@ -843,11 +875,44 @@ fun TaskDetailScreen(
                                 }
                             }
                         }
-                        IconButton(
-                            onClick = { sheetTab = SessionSheetTab.TASK },
-                            enabled = state != null,
-                        ) {
-                            Icon(Icons.Filled.Info, tr("任务详情", "Task details"))
+                        Box {
+                            var menu by remember { mutableStateOf(false) }
+                            IconButton(onClick = { menu = true }) {
+                                Icon(Icons.Filled.MoreVert, tr("会话操作", "Session actions"))
+                            }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(tr("任务详情", "Task details")) },
+                                    leadingIcon = { Icon(Icons.Filled.Info, null) },
+                                    enabled = state != null,
+                                    onClick = { menu = false; sheetTab = SessionSheetTab.TASK },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(tr("分叉", "Fork"))
+                                            forkBlocked?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                        }
+                                    },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) },
+                                    enabled = forkBlocked == null,
+                                    onClick = { menu = false; showFork = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isPinned) tr("取消置顶", "Unpin") else tr("置顶", "Pin")) },
+                                    leadingIcon = { Icon(if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin, null) },
+                                    enabled = !pinning,
+                                    onClick = { menu = false; togglePin() },
+                                )
+                                if (isArchived || (!running && pendingList.isEmpty() && (detail?.card?.let(::canArchiveMobileItem) ?: true))) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (isArchived) tr("恢复到工作中", "Restore to active") else tr("归档", "Archive")) },
+                                        leadingIcon = { Icon(if (isArchived) Icons.Outlined.Unarchive else Icons.Outlined.Archive, null) },
+                                        enabled = !archiving,
+                                        onClick = { menu = false; toggleArchive() },
+                                    )
+                                }
+                            }
                         }
                     },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Transparent),
@@ -962,18 +1027,21 @@ fun TaskDetailScreen(
                 }
             } else {
                 OwnwardComposer(
+                    quota = quota,
                     input = input,
                     onInput = { input = it },
                     pendingImages = pendingImages,
-                    onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it.first == uri } },
+                    onRemoveImage = { uri -> if (!sending) pendingImages = pendingImages.filterNot { it.first == uri } },
                     onPickImages = {
                         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                     pendingUploads = pendingUploads,
                     uploadingCount = uploadingCount,
-                    onRemoveUpload = ::removeUpload,
+                    onRemoveUpload = { if (!sending) removeUpload(it) },
                     onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                    canSend = !sending && state?.control == "ownward" && state?.operability != "read-only",
+                    canSend = if (quoteDraft != null) canQuote else !sending && state?.control == "ownward" && state?.operability != "read-only",
+                    quoteDraft = quoteDraft,
+                    onClearQuote = { quoteDraft = null },
                     busy = sending,
                     running = running,
                     queued = state?.queued.orEmpty(),
@@ -1025,7 +1093,17 @@ fun TaskDetailScreen(
             }
         }
 
-        Box(Modifier.fillMaxSize()) {
+        ConversationSharing(
+            session = cardId,
+            candidates = {
+                val lines = streamRows.filterIsInstance<StreamRow.Message>().mapNotNull { it.msg.shareLine(it.localIdx) }
+                val partial = state?.partial.orEmpty().trim()
+                if (running && partial.isNotEmpty()) lines + ShareLine("partial", false, partial) else lines
+            },
+            insets = padding,
+            onQuote = if (canQuote) { draftQuote -> quoteDraft = draftQuote } else null,
+            listen = sheetTab == null && !showEngineSheet && !showFork,
+        ) {
             LazyColumn(
                 state = listState,
                 reverseLayout = true,
@@ -1042,7 +1120,7 @@ fun TaskDetailScreen(
                     OptimisticUserRow(
                         opt = opt,
                         onRetry = {
-                            sendPayload(opt.text, emptyList(), null, opt.fileNames, retryOptId = opt.id)
+                            sendPayload(opt.text, emptyList(), null, opt.fileNames, mutationId = opt.id)
                         },
                         onDiscard = { optimisticSends = optimisticSends.filterNot { it.id == opt.id } },
                     )
@@ -1087,12 +1165,12 @@ fun TaskDetailScreen(
                         }
                         is StreamRow.Message -> {
                             if (row.isFailure) {
-                                val userAsk = row.seg.main.mapNotNull { allMsgs.getOrNull(it) }
-                                    .firstOrNull { it.role == "user" }?.text?.trim().orEmpty()
+                                val user = row.seg.main.mapNotNull { allMsgs.getOrNull(it) }.firstOrNull { it.role == "user" }
+                                val userAsk = user?.text?.trim().orEmpty()
                                 FailureMessageCard(
                                     text = row.msg.text,
-                                    onRetry = if (userAsk.isNotEmpty() && state?.control == "ownward" && state?.operability != "read-only") {
-                                        { sendPayload(userAsk, emptyList(), null, emptyList()) }
+                                    onRetry = if (canQuote && userAsk.isNotEmpty() && (user?.quote == null || validQuoteReply(userAsk))) {
+                                        { sendPayload(userAsk, emptyList(), null, emptyList(), quote = user?.quote) }
                                     } else null,
                                 )
                             } else if (row.msg.role == "system" && (row.msg.name == "handoff" || row.msg.name == "fork" || row.msg.name == "compact")) {
@@ -1191,6 +1269,8 @@ fun TaskDetailScreen(
         }
     }
 
+    if (showFork) ForkDialog(client, taskId, forkBlocked, onDismiss = { showFork = false }, onOpenTask = onOpenTask)
+
     sheetTab?.let { activeTab ->
         SessionDrawerSheet(
             client = client,
@@ -1198,7 +1278,9 @@ fun TaskDetailScreen(
             state = state,
             detail = detail,
             segs = segs,
-            usage = usage,
+            quota = quota,
+            forkBlocked = forkBlocked,
+            onFork = { sheetTab = null; showFork = true },
             allowFullAccess = allowFullAccess,
             timezone = timezone,
             initialTab = activeTab,
@@ -1371,12 +1453,7 @@ private fun LiveEntryCard(
             }
         }
         if (partial.isNotEmpty()) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .then(copyOnLongPress { partial })
-                    .padding(top = 8.dp),
-            ) {
+            MessageBody(partial, Modifier.fillMaxWidth().padding(top = 8.dp), ShareLine("partial", false, partial)) {
                 MarkdownText(partial)
             }
         }
@@ -1400,7 +1477,7 @@ private fun OptimisticUserRow(
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (opt.text.isNotBlank()) {
-                    Text(opt.text, style = MaterialTheme.typography.bodyLarge)
+                    MessageBody(opt.text) { InlineText(rememberInline(opt.text, plain = true), style = MaterialTheme.typography.bodyLarge) }
                 }
                 val extras = buildList {
                     if (opt.imageCount > 0) add(tr("${opt.imageCount} 张图片", "${opt.imageCount} photo(s)"))
@@ -1443,10 +1520,10 @@ private fun FailureMessageCard(text: String, onRetry: (() -> Unit)?) {
         shape = RoundedCornerShape(12.dp),
         color = ownwardColors.Danger.copy(alpha = 0.12f),
         border = BorderStroke(1.dp, ownwardColors.Danger.copy(alpha = 0.4f)),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).then(copyOnLongPress { text }),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(text, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
+            MessageBody(text) { InlineText(rememberInline(text, plain = true), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger) }
             if (onRetry != null) {
                 OutlinedButton(
                     onClick = onRetry,
@@ -1463,9 +1540,9 @@ private fun WarningSystemCard(text: String) {
         shape = RoundedCornerShape(10.dp),
         color = ownwardColors.Warn.copy(alpha = 0.12f),
         border = BorderStroke(1.dp, ownwardColors.Warn.copy(alpha = 0.35f)),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).then(copyOnLongPress { text }),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
-        Text(text, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Warn, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+        MessageBody(text, Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) { InlineText(rememberInline(text, plain = true), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Warn) }
     }
 }
 
@@ -1514,10 +1591,10 @@ fun sessionIdentityLabel(state: AgentState): String {
 
 /** 额度一行：按会话引擎取对应家的窗口，写法对齐 web 头部 / statusline 的「5h 46%(3h10m)」 */
 fun usageLabel(usage: ProviderUsage?, now: Long = System.currentTimeMillis()): String? {
-    val windows = usage?.windows?.takeIf { it.isNotEmpty() && it.all { w -> (w.percent ?: -1.0) in 0.0..100.0 } } ?: return null
-    return tr("额度 ", "Quota ") + windows.joinToString(" · ") { w ->
+    val windows = validWindows(usage, agy = false, now).ifEmpty { return null }
+    return tr("已用 ", "Used ") + windows.joinToString(" · ") { w ->
         val eta = usageEta(w.resetsAt, now)
-        "${w.label} ${Math.round(w.percent ?: 0.0)}%" + (if (eta.isEmpty()) "" else "($eta)")
+        w.windowText() + (if (eta.isEmpty()) "" else "($eta)")
     }
 }
 
@@ -1841,11 +1918,9 @@ fun DeliveryReceiptCard(
                     )
                 }
             } else if (fallbackText.isNotBlank()) {
-                Text(
-                    fallbackText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ownwardColors.TextDim,
-                )
+                MessageBody(fallbackText) {
+                    InlineText(rememberInline(fallbackText, plain = true), style = MaterialTheme.typography.bodySmall, color = ownwardColors.TextDim)
+                }
             }
         }
     }

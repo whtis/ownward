@@ -9,6 +9,7 @@ import { join } from "path";
 import { run } from "./util.ts";
 
 export interface ClaudeUsage {
+  fetchedAt?: string;
   fiveHourPercent: number;
   weeklyPercent?: number;
   fiveHourResetsAt?: string;
@@ -30,8 +31,10 @@ function readOmcCache(): ClaudeUsage | null {
     const p = join(homedir(), ".claude", "plugins", "oh-my-claudecode", ".usage-cache-anthropic.json");
     const j = JSON.parse(readFileSync(p, "utf8"));
     if (typeof j?.data?.fiveHourPercent !== "number") return null;
-    if (Date.now() - (j.timestamp || 0) > 15 * 60_000) return null;
+    const now = Date.now();
+    if (!Number.isFinite(j.timestamp) || j.timestamp > now || now - j.timestamp > 15 * 60_000) return null;
     return {
+      fetchedAt: new Date(j.timestamp).toISOString(),
       fiveHourPercent: j.data.fiveHourPercent,
       weeklyPercent: j.data.weeklyPercent,
       fiveHourResetsAt: j.data.fiveHourResetsAt,

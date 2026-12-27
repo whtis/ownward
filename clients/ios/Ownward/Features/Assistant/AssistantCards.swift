@@ -264,9 +264,9 @@ private struct ConsultRow: View {
             .accessibilityHint(open ? tr("点一下收起", "Tap to collapse") : tr("点一下看问题全文与答复", "Tap to see the full question and the answer"))
             if open {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(tr("问：", "Q: ") + a.question).font(.owBodyS).foregroundStyle(OW.text).textSelection(.enabled)
+                    SelectableText(tr("问：", "Q: ") + a.question, style: .footnote, plain: true).messageActions(a.question)
                     if let ans = a.answer, !ans.isEmpty {
-                        if consultAnswerIsMd(a) { MarkdownText(text: ans).textSelection(.enabled) } else { Text(ans).font(.owBodyS).foregroundStyle(tone).textSelection(.enabled) }
+                        if consultAnswerIsMd(a) { MarkdownText(text: ans).messageActions(ans) } else { SelectableText(ans, style: .footnote, color: tone, plain: true).messageActions(ans) }
                     } else if a.state == "running" {
                         Text(tr("还没答", "No answer yet")).caption()
                     }

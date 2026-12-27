@@ -190,9 +190,31 @@ func sharePlainUrl(_ item: ShareAdminItem) -> String {
     return raw
 }
 
+// 仅将本机资料库路由指向已连接设备，浏览器不会拿到客户端认证头。
+func libraryURL(_ target: String, base: String) -> String {
+    guard !base.isEmpty else { return target }
+    var path = target
+    for local in ["http://localhost:4517", "http://127.0.0.1:4517"] where target.hasPrefix(local) {
+        path = String(target.dropFirst(local.count))
+    }
+    if path.hasPrefix("/share/") || path.hasPrefix("/library?") || path.hasPrefix("/library/") ||
+        path.hasPrefix("/library#") || path == "/library" { return base + path }
+    return target
+}
+
+func sharePreviewURL(_ item: ShareAdminItem, base: String) -> URL? {
+    let direct = shareDirectUrl(item)
+    guard item.previewPath.hasPrefix("/share/") else { return URL(string: libraryURL(direct, base: base)) }
+    let fragment = item.visibility == "passcode" ? direct.range(of: "#code=").map { String(direct[$0.lowerBound...]) } ?? "" : ""
+    return URL(string: base + String(item.previewPath.prefix { $0 != "#" }) + fragment)
+}
+
 func shareDirectUrl(_ item: ShareAdminItem) -> String {
     let plain = sharePlainUrl(item)
     let code = item.passcode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if item.visibility == "passcode", code.isEmpty, item.url.contains("#code=") {
+        return item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     if item.visibility == "passcode", !code.isEmpty, !plain.isEmpty {
         let encoded = code.addingPercentEncoding(withAllowedCharacters: sharePasscodeAllowedChars) ?? code
         return "\(plain)#code=\(encoded)"

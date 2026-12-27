@@ -60,16 +60,17 @@ describe("V4 hot-reload config & CLI probe", () => {
     try {
       const base = { defaultFile: join(ROOT, "config.default.json"), overrideFile: join(dir, "config.json") };
       const { schema } = loadSettings(base);
-      expect(schema.nodes.owner.children.greeting).toBeUndefined();
+      expect(schema.nodes.owner).toBeUndefined();
+      for (const p of Object.values(schema.nodes.providers.children)) expect(p.children.version).toBeUndefined();
       expect(schema.nodes.engine.children.compactThreshold).toBeUndefined();
       expect(schema.nodes.connectors.children.lark.children.pollMin).toBeUndefined();
 
-      const legacy = { owner: { greeting: "hi" }, engine: { compactThreshold: 2 }, connectors: { lark: { pollMin: -1 } } };
+      const legacy = { owner: { greeting: "hi", name: "Legacy" }, providers: { codex: { version: "old" } }, engine: { compactThreshold: 2 }, connectors: { lark: { pollMin: -1 } } };
       const denied = validateSettingsPatches({ merge: legacy }, base);
       expect(denied.issues.map(({ path, code }) => [path, code])).toEqual([
-        ["/owner/greeting", "UNKNOWN_SETTING"], ["/engine/compactThreshold", "UNKNOWN_SETTING"], ["/connectors/lark/pollMin", "UNKNOWN_SETTING"],
+        ["/owner", "UNKNOWN_SETTING"], ["/providers/codex/version", "UNKNOWN_SETTING"], ["/engine/compactThreshold", "UNKNOWN_SETTING"], ["/connectors/lark/pollMin", "UNKNOWN_SETTING"],
       ]);
-      const group = validateSettingsPatches({ patches: [{ op: "set", path: "/owner", value: { name: "Alice" } }] }, base);
+      const group = validateSettingsPatches({ patches: [{ op: "set", path: "/assistant", value: { name: "Alice" } }] }, base);
       expect(group.issues[0]?.code).toBe("LEAF_REQUIRED");
 
       for (const overlayFile of [undefined, join(dir, "overlay.json")]) {
@@ -77,11 +78,11 @@ describe("V4 hot-reload config & CLI probe", () => {
         const target = overlayFile ?? base.overrideFile;
         writeFileSync(target, JSON.stringify(legacy));
         const local = readFileSync(base.overrideFile, "utf8");
-        const owner = { name: overlayFile ? "Overlay" : "Local" }, engine = { compactAtTokens: 100000 }, github = { pollMin: 7 };
-        const result = applyConfigPatches({ merge: { owner, engine, connectors: { github } } }, files);
-        expect(result.snapshot.effective).toMatchObject({ owner, engine, connectors: { github } });
+        const assistant = { name: overlayFile ? "Overlay" : "Local" }, engine = { compactAtTokens: 100000 }, github = { pollMin: 7 };
+        const result = applyConfigPatches({ merge: { assistant, engine, connectors: { github } } }, files);
+        expect(result.snapshot.effective).toMatchObject({ assistant, engine, connectors: { github } });
         expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({
-          owner: { ...legacy.owner, ...owner }, engine: { ...legacy.engine, ...engine }, connectors: { ...legacy.connectors, github },
+          ...legacy, assistant, engine: { ...legacy.engine, ...engine }, connectors: { ...legacy.connectors, github },
         });
         if (overlayFile) expect(readFileSync(base.overrideFile, "utf8")).toBe(local);
       }

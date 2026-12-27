@@ -1,4 +1,4 @@
-// 各家订阅额度（Claude 5h/周窗口、Codex 主/次窗口）：会话头部按当前引擎显示一枚徽标，系统页两家都列。
+// 各家订阅额度（Claude 5h/周窗口、Codex 主/次窗口）：输入区按当前引擎显示，系统页两家都列。
 // 数据源都是各家 CLI 自己登录态背后的官方 usage 接口：
 //   Claude → claude-usage.ts（OMC statusline 缓存优先，否则 Keychain 里的 OAuth token 直调 api.anthropic.com）
 //   Codex  → $CODEX_HOME/auth.json 的 ChatGPT OAuth token 调 chatgpt.com/backend-api/wham/usage
@@ -7,12 +7,13 @@
 // 前端只按 label 画，不假设哪家一定有 5h。两家都按 60s 内存缓存；拿不到就 null，UI 隐藏徽标，不算错误。
 // token 只在本机用，绝不落日志。
 import { readFileSync } from "fs";
-import { join } from "path";
+import { join, resolve } from "path";
+import { expandCodexHome } from "./sessions/provider-home.ts";
 import { claudeUsage, type ClaudeUsage } from "./claude-usage.ts";
 import { codexHomeDir } from "./codex-catalog.ts";
 
 export interface UsageWindow { label: string; seconds: number; percent: number; resetsAt?: string }
-export interface ProviderUsage { windows: UsageWindow[]; plan?: string; fetchedAt: string }
+export interface ProviderUsage { windows: UsageWindow[]; plan?: string; fetchedAt: string; nonDefaultAccount?: true }
 export interface ProvidersUsage { claude: ProviderUsage | null; codex: ProviderUsage | null }
 export interface CodexAuth { accessToken: string; accountId?: string }
 
@@ -34,7 +35,7 @@ export function fromClaudeUsage(u: ClaudeUsage | null, now = Date.now()): Provid
   const fiveHourResetsAt = iso(u.fiveHourResetsAt), weeklyResetsAt = iso(u.weeklyResetsAt);
   const windows: UsageWindow[] = [{ label: "5h", seconds: 18_000, percent: clamp(u.fiveHourPercent), ...(fiveHourResetsAt ? { resetsAt: fiveHourResetsAt } : {}) }];
   if (typeof u.weeklyPercent === "number") windows.push({ label: "周", seconds: 604_800, percent: clamp(u.weeklyPercent), ...(weeklyResetsAt ? { resetsAt: weeklyResetsAt } : {}) });
-  return { windows, fetchedAt: new Date(now).toISOString() };
+  return { windows, fetchedAt: iso(u.fetchedAt) ?? new Date(now).toISOString() };
 }
 
 /** wham/usage 响应 → 统一窗口表。只认顶层 rate_limit 的主/次窗口（/status 也只画这两个）；
@@ -70,13 +71,17 @@ async function fetchCodexUsageJson(auth: CodexAuth): Promise<unknown> {
   return res.json();
 }
 
-export interface CodexUsageDeps { readAuth?: () => CodexAuth | null; fetchJson?: (auth: CodexAuth) => Promise<unknown>; now?: () => number }
+export interface CodexUsageDeps { home?: string; readAuth?: () => CodexAuth | null; fetchJson?: (auth: CodexAuth) => Promise<unknown>; now?: () => number }
 export async function codexUsage(deps: CodexUsageDeps = {}): Promise<ProviderUsage | null> {
   try {
-    const auth = (deps.readAuth ?? readCodexAuth)();
+    const home = deps.home ?? codexHomeDir();
+    const auth = deps.readAuth ? deps.readAuth() : readCodexAuth(home);
     if (!auth) return null;
     const j = await (deps.fetchJson ?? fetchCodexUsageJson)(auth);
-    return j ? parseCodexUsage(j, (deps.now ?? Date.now)()) : null;
+    const usage = j ? parseCodexUsage(j, (deps.now ?? Date.now)()) : null;
+    // Runner 新建会话使用默认目录。只返回匹配标志，非默认账号仅供设置页和目录吻合的已有会话。
+    if (usage && resolve(home) !== resolve(expandCodexHome("codex"))) usage.nonDefaultAccount = true;
+    return usage;
   } catch { return null; }
 }
 

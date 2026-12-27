@@ -1,6 +1,7 @@
 // 「工作」页能点的动作 → 现有接口。每个动作都把结果说出来（toast）：做成了说做成了，排队了说排队了，
 // 撤不到（409 QUEUE_ITEM_GONE）、输入权不在这（403）照实说——规则 9，不吞成「成功」，也不静默 no-op。
 // 审批 / 提问走 state/decisions.ts（唯一入口 POST /api/decisions/:id），这里不放审批动作。
+import type { MessageQuote } from "../conversation/reply.ts";
 import { mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { refreshSession } from "../state/session.ts";
@@ -17,18 +18,19 @@ export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string; id?: st
 
 /** 发到会话。忙时服务端入队（queued=true），不是失败。
  *  cmid：调用方（Composer）把它和那份原文绑在一起，失败后原样重发时复用——服务端按它去重，不会入队两条（规则 11 / 评审 M2） */
-export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId(), uploadScope?: string): Promise<SendOutcome> {
+export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId(), uploadScope?: string, quote?: MessageQuote): Promise<SendOutcome> {
   const trimmed = text.trim();
   const isResetCmd = trimmed === "/new" || trimmed === "/clear";
   const wasArchived = id in archivedAt.value;
   const echoText = !isResetCmd && (trimmed || images.length)
     ? (images.length ? `📎×${images.length}${trimmed ? ` ${trimmed}` : ""}` : text)
     : "";
-  const hasOptimistic = !isResetCmd && beginOptimisticSend(id, cmid, echoText);
+  const hasOptimistic = !isResetCmd && beginOptimisticSend(id, cmid, echoText, quote);
   const r = await postResult<{ queued?: boolean; msg?: string; restored?: boolean }>("/api/dev/send", {
     id, text,
     ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     ...(uploadScope ? { uploadScope } : {}),
+    ...(quote ? { quote } : {}),
     clientMutationId: cmid,
   });
   if (!r.ok) {
@@ -63,13 +65,14 @@ export async function reconfigure(id: string, patch: { model?: string; effort?: 
   return r.ok;
 }
 
-export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string, engine?: EngineTuple, uploadScope?: string): Promise<SendOutcome> {
+export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string, engine?: EngineTuple, uploadScope?: string, quote?: MessageQuote): Promise<SendOutcome> {
   const r = await postResult<{ id?: string; msg?: string }>("/api/assistant/send", {
     text, clientMutationId: cmid,
     ...(threadId ? { threadId } : { newThread: true }),
     ...(engine ? { engine } : {}),
     ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     ...(uploadScope ? { uploadScope } : {}),
+    ...(quote ? { quote } : {}),
   });
   if (!r.ok) { toast(t(r.msg || "没发出去"), "bad"); return { ok: false }; }
   toast(threadId ? t("已接着发送给 {0}", assistantName()) : t("已发给 {0}", assistantName()));

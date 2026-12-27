@@ -48,8 +48,9 @@ const bigTxtFile = join(workspace, "big.log");
 writeFileSync(bigTxtFile, "a".repeat(LOCAL_FILE_PREVIEW_MAX_BYTES + 2048));
 const disguisedBinary = join(workspace, "weird.txt");
 writeFileSync(disguisedBinary, Buffer.from([0x68, 0x69, 0x00, 0x01, 0x02]));
-const cmdFile = join(workspace, "run.command");
-writeFileSync(cmdFile, "#!/bin/sh\necho hi\n");
+const cmdFile = join(workspace, "安装到手机.command");
+const cmdSource = "#!/bin/sh\necho hi\n";
+writeFileSync(cmdFile, cmdSource, { mode: 0o700 });
 const execBin = join(workspace, "toolbin");
 writeFileSync(execBin, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
 chmodSync(execBin, 0o755);
@@ -321,6 +322,13 @@ describe("routeLocalFiles 会话鉴权与 HTTP 契约", () => {
     const rDir = await call(workspace);
     expect((await rDir.json() as any).mode).toBe("directory");
 
+    const rCmd = await call(cmdFile);
+    expect(await rCmd.json()).toMatchObject({
+      mode: "text", content: cmdSource,
+      info: { canPreview: true, canReveal: true, canOpen: false },
+    });
+    expect((await call(cmdFile, "raw")).status).toBe(415);
+
     // SVG 预览按源码文本，raw 接口硬拦截 415（防同源脚本执行）
     const rSvgPrev = await call(svgFile, "preview");
     expect((await rSvgPrev.json() as any).mode).toBe("text");
@@ -372,10 +380,13 @@ describe("routeLocalFiles 会话鉴权与 HTTP 契约", () => {
     expect((await post("open", mdFile)).status).toBe(200);
     expect(called).toEqual([`reveal:${realpathSync(archiveFile)}`, `open:${realpathSync(mdFile)}`]);
 
-    // 可执行文件被 open 拦截 403
+    // 即使支持脚本源码预览，也只允许定位，不得把脚本交给系统执行。
+    called.length = 0;
+    expect((await post("reveal", cmdFile)).status).toBe(200);
     const rExec = await post("open", cmdFile);
     expect(rExec.status).toBe(403);
     expect((await rExec.json() as any).code).toBe("OPEN_BLOCKED");
+    expect(called).toEqual([`reveal:${realpathSync(cmdFile)}`]);
 
     // 远程会话（isLocal: false）可下载预览，但禁止调用宿主机 reveal/open
     const rRemoteOpen = await post("open", mdFile, { isLocal: false, tokenAuthed: true });

@@ -2,7 +2,7 @@
 import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
 import { timingSafeEqual } from "crypto";
-import { DATA, cfg, ensureDir, log } from "./util.ts";
+import { DATA, dashboardPort, ensureDir, log } from "./util.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { agentToolsFile, toolNamesOf, type AgentToolsFile } from "./agent-tools.ts";
 import { agentToolListFor, agentToolNamesFor, disabledLabForTool, findAgentTool, loadAgentTools, type AgentSessionKind, type ToolCaller } from "./agent-tool-registry.ts";
@@ -96,16 +96,24 @@ export const taskStatus = (t: WorkTask, s: any): string =>
 
 /** 签发 /mcp/agent 工具授权文件（跨引擎通用：claude / agy / codex 均可按 sessionId 读取注入）。
  *  返回 true 表示既有会话的工具清单发生了变化（如热切换实验室开关），调用方可据此轮转常驻进程重新握手。 */
-export function grantAgentTools(sessionId: string, root = DATA, noShell = false, opts: { kind?: AgentSessionKind; toolTimeoutMs?: number } = {}): boolean {
+export function grantAgentTools(sessionId: string, root = DATA, noShell = false, opts: { kind?: AgentSessionKind; toolTimeoutMs?: number; workflowAttemptId?: string } = {}): boolean {
   const f = agentToolsFile(root, sessionId), kind = opts.kind ?? "org-main";
   const tools = agentToolNamesFor(kind);
   const toolTimeoutMs = opts.toolTimeoutMs && opts.toolTimeoutMs >= 1000 ? Math.floor(opts.toolTimeoutMs) : undefined;
   let existing: Partial<AgentToolsFile> | null = null;
   try { existing = JSON.parse(readFileSync(f, "utf8")); } catch { /* 新建 */ }
+  if (kind === "workflow" && (!opts.workflowAttemptId || !noShell || tools.length !== 1 || tools[0] !== "workflow_files")) {
+    throw new MainError("工作流需要启用受限文件工具和 noShell");
+  }
+  if (existing && ((kind === "workflow") !== (existing.kind === "workflow") || existing.workflowAttemptId !== opts.workflowAttemptId)) {
+    throw new MainError("禁止更改工作流会话的工具类别");
+  }
   const token = typeof existing?.token === "string" && existing.token ? existing.token : "";
   const prevTools = JSON.stringify([...toolNamesOf(existing?.tools)].sort());
   const nextTools = JSON.stringify([...toolNamesOf(tools)].sort());
+  const url = `http://127.0.0.1:${dashboardPort()}/mcp/agent`;
   const same = token
+    && existing?.url === url
     && (existing?.noShell === true) === noShell
     && (existing?.kind ?? "org-main") === kind
     && prevTools === nextTools
@@ -114,16 +122,18 @@ export function grantAgentTools(sessionId: string, root = DATA, noShell = false,
   ensureDir(join(root, "agent-tools"));
   chmodSync(join(root, "agent-tools"), 0o700);
   const body: AgentToolsFile = {
-    url: `http://127.0.0.1:${cfg.dashboard?.port || 4517}/mcp/agent`,
+    url,
     token: token || `${encodeURIComponent(sessionId)}.${crypto.randomUUID().replaceAll("-", "")}`,
     ...(noShell ? { noShell: true } : {}),
     kind,
+    ...(kind === "workflow" ? { workflowAttemptId: opts.workflowAttemptId } : {}),
     tools: [...toolNamesOf(tools)],
     ...(toolTimeoutMs ? { toolTimeoutMs } : {}),
   };
   const tmp = `${f}.${process.pid}.${crypto.randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
   renameSync(tmp, f);
+  // 配对重启后 Runner 会重新读取地址，单纯的端口变化不需要另开主会话。
   return !!token && prevTools !== nextTools;
 }
 
@@ -234,11 +244,13 @@ async function callerFor(req: Request): Promise<ToolCaller | null> {
   if (at <= 0) return null;
   let sessionId = "";
   try { sessionId = decodeURIComponent(token.slice(0, at)); } catch { return null; }
-  let expected = "", grantKind = "";
+  let expected = "", grantKind = "", grantAttemptId = "", noShell = false;
   try {
     const parsed = JSON.parse(readFileSync(agentToolsFile(DATA, sessionId), "utf8"));
     expected = String(parsed.token || "");
     grantKind = String(parsed.kind || "");
+    noShell = parsed.noShell === true;
+    grantAttemptId = parsed.workflowAttemptId;
   } catch { return null; }
   const a = Buffer.from(token), b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
@@ -253,9 +265,21 @@ async function callerFor(req: Request): Promise<ToolCaller | null> {
   const mainTask = loadTasks().find((t) =>
     session.taskIds.includes(t.id)
     && (!activeTaskId || t.id === activeTaskId)
-    && (t.kind === "org-main" || (t.engine && !t.kind && !t.verticalId && t.roleId))
+    && (t.kind === "org-main" || (t.engine && !t.kind && !t.verticalId && (t.roleId || t.workflowAttemptId)))
   );
   if (!mainTask) return null;
+  // 工作流不要求绑定角色。授权、会话、任务有一个指向工作流就必须全部匹配，失败时绝不回退普通工具。
+  if (grantKind === "workflow" || session.workflowAttemptId || mainTask.workflowAttemptId) {
+    const command = active[0];
+    if (grantKind !== "workflow" || !noShell || !session.workflowAttemptId
+      || grantAttemptId !== session.workflowAttemptId || mainTask.workflowAttemptId !== session.workflowAttemptId || session.taskIds.length !== 1
+      || session.id !== mainTask.id || session.access !== "workspace" || session.extraDirs?.length
+      || session.cwd !== mainTask.cwd || !mainTask.roomId || !mainTask.roomSeat || active.length > 1
+      || (command && (command.kind !== "start-run" || command.providerId !== session.providerId
+        || command.clientMutationId !== `dispatch:${mainTask.id}`))) return null;
+    return { mainTask, kind: "workflow", sessionId: session.id, sessionLive: !!command,
+      commandId: command?.commandId, runId: command?.runId };
+  }
   const kind: AgentSessionKind = mainTask.kind === "org-main"
     ? "org-main"
     : grantKind === "room-member" && mainTask.roomId

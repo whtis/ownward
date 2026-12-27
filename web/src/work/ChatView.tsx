@@ -16,6 +16,7 @@ import { segLimit, showEarlier } from "../state/session.ts";
 import { durationText, formatTime } from "../time.ts";
 import type { AssistantAskUser, DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { newTaskFrom, sendToSession } from "./actions.ts";
+import { QuoteButton, QuotePreview } from "./ReplyQuote.tsx";
 import { Md, MsgImages, Sq, UserText } from "./bits.tsx";
 import { nowDoing } from "./card-model.ts";
 import { DeliveryReceiptCard, isActiveReceiptStatus } from "./DeliveryReceiptCard.tsx";
@@ -72,7 +73,8 @@ function MainMsg({ m, mi, selected, localIdx, msgs, prevRole, agent, color, fail
     <div class="nx-msg" data-role="user" data-mi={mi} data-search-hit={selected || undefined}>
       <Sq me name={t("我")} color="" />
       <div class="nx-cv-body nx-cv-mine">
-        <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(m.ts)}</span></div>
+        <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(m.ts)}</span><QuoteButton messageId={m.quoteId} role="user" text={m.text} /></div>
+        {m.quote && <QuotePreview quote={m.quote} />}
         <UserText text={m.text} />
         <MsgImages urls={m.images} />
       </div>
@@ -121,7 +123,7 @@ function MainMsg({ m, mi, selected, localIdx, msgs, prevRole, agent, color, fail
     <div class="nx-msg" data-role="assistant" data-mi={mi} data-search-hit={selected || undefined}>
       <Sq name={agent} color={color} />
       <div class="nx-cv-body">
-        <div class="nx-cv-who"><b>{agent}</b><span class="mono">{hhmm(m.ts)}</span></div>
+        <div class="nx-cv-who"><b>{agent}</b><span class="mono">{hhmm(m.ts)}</span><QuoteButton messageId={m.quoteId} role="assistant" text={m.text} /></div>
         <Md outputFiles text={m.text || ""} class="nx-doc" />
         <MsgImages urls={m.images} />
       </div>
@@ -266,8 +268,9 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
   };
   /** 失败行的两个键：重试 = 把这一段的原话再发一遍；开为新任务 = 原话另起一件 */
   const failOf = (s: Segment): Fail => {
-    const ask = s.main.map((i) => model.msgs[i]).find((m) => m.role === "user")?.text?.trim() || "";
-    const retry = ask && sessionId ? () => void sendToSession(sessionId, ask, []) : undefined;
+    const first = s.main.map((i) => model.msgs[i]).find((m) => m.role === "user");
+    const ask = first?.text?.trim() || "";
+    const retry = ask && sessionId ? () => void sendToSession(sessionId, ask, [], undefined, undefined, first?.quote) : undefined;
     const newTask = ask ? async () => { const id = await newTaskFrom({ roleId: task?.roleId || undefined, projectDir: task?.projectDir }, ask); if (id) navigate({ item: id }); } : undefined;
     return { ...(retry ? { retry } : {}), ...(newTask ? { newTask: () => void newTask() } : {}) };
   };

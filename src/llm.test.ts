@@ -1,3 +1,4 @@
+import { probeInstalledClis } from "./config/cli-probe.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
@@ -216,6 +217,22 @@ else console.log(output);
       expect(args[args.indexOf(provider === "codex" ? "-m" : "--model") + 1]).toBe("selected-model");
       if (provider === "codex") expect(args).toContain('model_reasoning_effort="low"');
       else expect(args[args.indexOf("--effort") + 1]).toBe("low");
+    }
+  } finally { cfg.llm = previousLlm; cfg.providers.agy = previousAgy; rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Antigravity 后台调用与安装探测使用同一优先级，内置命令不覆盖后台路径", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ownward-agy-background-"));
+  const bin = join(dir, "agy-local"), previousLlm = cfg.llm, previousAgy = cfg.providers.agy;
+  writeFileSync(bin, `#!${process.execPath}
+console.log(JSON.stringify({ mode: process.argv[2] }));
+`, { mode: 0o755 });
+  try {
+    for (const [command, agyBin] of [["agy", bin], [bin, join(dir, "missing")]]) {
+      cfg.llm = { ...previousLlm, agyBin };
+      cfg.providers.agy = { ...previousAgy, command: [command] };
+      expect(probeInstalledClis({ config: cfg }).agy.bin).toBe(bin);
+      expect((await queryProviderJson("agy", "reply with JSON", {})).value).toEqual({ mode: "-p" });
     }
   } finally { cfg.llm = previousLlm; cfg.providers.agy = previousAgy; rmSync(dir, { recursive: true, force: true }); }
 });

@@ -82,7 +82,7 @@ export async function handleRoomRoutes(req: Request, url: URL, dataRoot = DATA):
     const capability = detectRepoDeliveryCapability(t.projectDir);
     const jobs = listDeliveryJobs({ taskId, dataRoot });
     const room = isRoomsLabEnabled() ? (await import("./store.ts")).findRoomByTaskId(taskId, dataRoot) : null;
-    return json({ ok: true, taskId, branch: t.branch || "", capability, jobs, roomId: room?.id || null });
+    return json({ ok: true, taskId, ...(t.workflowAttemptId ? { workflowId: room?.workflowId ?? t.roomId } : {}), branch: t.branch || "", capability, jobs, roomId: room?.id || null });
   }
 
   const labDisabled = () => json({ ok: false, errorCode: "LAB_DISABLED", lab: "rooms", msg: labDisabledMessage("rooms") }, 403);
@@ -213,6 +213,7 @@ export async function handleRoomRoutes(req: Request, url: URL, dataRoot = DATA):
     return json({
       ok: true,
       room,
+      ...(room.workflowId ? { workflow: (await import("../workflows/runtime.ts")).workflowView(room.workflowId) } : {}),
       timeline: readTimeline(roomId, { dataRoot }),
       blackboard: readBlackboard(roomId, dataRoot),
       decisions,
@@ -222,6 +223,10 @@ export async function handleRoomRoutes(req: Request, url: URL, dataRoot = DATA):
       missingSeats: { qa: !hasQaSeat, spec: !hasSpecSeat, qaRoleExists },
       availableRoles,
     });
+  }
+
+  if (req.method === "POST" && tail !== "settings" && getRoom(roomId, dataRoot)?.workflowId) {
+    return json({ ok: false, msg: "请从研发工作流处理当前节点" }, 409);
   }
 
   // 发送人类消息（支持 @角色）

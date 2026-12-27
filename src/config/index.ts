@@ -2,25 +2,30 @@ import { createHash } from "crypto";
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { ensureApiToken } from "../api-token.ts";
+import { githubNotificationCommands } from "../github-notifications.ts";
+import { normalizeRoutes } from "../project-routes.ts";
+import { redact, restoreProtected } from "./protected-values.ts";
 import { validateLarkBotBindings } from "../lark-bots.ts";
 import { LLM_ENGINES } from "../llm.ts";
 import { ROLE_ENGINES } from "../role-engine.ts";
 import { MODEL_ID_RE, effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair, isPiEffort, isPiModelEffortPair } from "../session-options.ts";
-import { CONFIG_ROOT, DATA, envConfigOverlayFile, ROOT, mergeDeep, reloadConfig, writeFileAtomic } from "../util.ts";
+import { CONFIG_ROOT, DATA, envConfigOverlayFile, ROOT, mergeDeep, reloadConfig, resolveConfigLayer, writeFileAtomic } from "../util.ts";
 import { probeInstalledClis, type CliProbeSnapshot } from "./cli-probe.ts";
-import { buildSettingsSchema, type SettingRisk, type SettingSchemaNode, type SettingsSchema } from "./schema.ts";
+import { buildSettingsSchema, settingEffect, type SettingEffect, type SettingRisk, type SettingSchemaNode, type SettingsSchema } from "./schema.ts";
 
 export * from "./schema.ts";
 export * from "./cli-probe.ts";
 
 export type SettingsPatch = { op: "set"; path: string; value: unknown } | { op: "remove"; path: string };
 export type SettingsIssue = { path: string; code: string; message: string };
-export type SettingSource = "default" | "override";
+export type SettingSource = "default" | "override" | "overlay";
 
 export interface SettingsSnapshot {
   schemaVersion: number;
   sourceDigest: string;
   effective: Record<string, unknown>;
+  writeLayer: "local" | "overlay";
+  inherited: Record<string, unknown>;
   override: Record<string, unknown>;
   provenance: Record<string, SettingSource>;
   detectedClis: CliProbeSnapshot;
@@ -48,6 +53,7 @@ export interface SettingsValidationResult {
   redactedDiff: SettingsDiffEntry[];
   risk: { level: SettingRisk; approvalRequired: boolean; confirmations: string[] };
   restartRequired: boolean;
+  effects: SettingEffect[];
   candidateOverride?: Record<string, unknown>;
   candidateOverrideRaw?: Record<string, unknown>;
 }
@@ -76,18 +82,9 @@ export function parseSettingsFile(path: string, optional = false): Record<string
     return value;
   } catch (error: any) {
     if (optional && error?.code === "ENOENT") return {};
-    throw new Error(`${path} 解析失败：${error?.message ?? error}`);
+    // JSON 引擎的错误说明可能包含原文片段和密钥。
+    throw new Error(`${path} 解析失败，请检查文件格式和读取权限`);
   }
-}
-
-const SENSITIVE_KEY = /(?:password|secret|token|api[-_]?key|credential)/i;
-function redact(value: unknown, keyHint?: string): unknown {
-  if (keyHint && SENSITIVE_KEY.test(keyHint) && typeof value === "string" && value) return "••••••••";
-  if (Array.isArray(value)) return value.map((item) => redact(item));
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, redact(v, k)]));
-  }
-  return value;
 }
 
 function escapePointer(value: string) { return value.replaceAll("~", "~0").replaceAll("/", "~1"); }
@@ -100,31 +97,46 @@ function walkLeaves(value: unknown, prefix = "", output: string[] = []): string[
   return output;
 }
 
-function provenance(defaults: Record<string, any>, local: Record<string, any>): Record<string, SettingSource> {
+function provenance(defaults: Record<string, any>, local: Record<string, any>, overlay: Record<string, any>): Record<string, SettingSource> {
   const result: Record<string, SettingSource> = {};
   for (const path of walkLeaves(defaults)) result[path] = "default";
   for (const path of walkLeaves(local)) result[path] = "override";
+  for (const path of walkLeaves(overlay)) result[path] = "overlay";
   return result;
 }
 
-export function loadSettings(files: SettingsFiles = defaultConfigFiles()): { schema: SettingsSchema; snapshot: SettingsSnapshot } {
+// 每次校验只读一次，避免把版本 A 的参数引用还原到版本 B。旧版关闭备用引擎的写法仅在展示层规范化。
+function displayLayer(layer: Record<string, any>): Record<string, any> {
+  const mapped = resolveConfigLayer(layer);
+  return Object.hasOwn(mapped.llm ?? {}, "fallbackEngine") && !mapped.llm.fallbackEngine ? { ...mapped, llm: { ...mapped.llm, fallbackEngine: "off" } } : mapped;
+}
+
+function readSettings(files: SettingsFiles) {
   const defaults = parseSettingsFile(files.defaultFile), baseLocal = parseSettingsFile(files.overrideFile, true);
   const overlay = files.overlayFile ? parseSettingsFile(files.overlayFile, true) : {};
-  const mergedLocal = files.overlayFile ? mergeDeep(baseLocal, overlay) : baseLocal;
-  const schema = buildSettingsSchema(defaults);
-  const effectiveRaw = mergeDeep(defaults, mergedLocal);
+  const localSettings = displayLayer(baseLocal), overlaySettings = displayLayer(overlay);
+  const inherited = files.overlayFile ? mergeDeep(defaults, localSettings) : defaults;
+  const currentOverride = files.overlayFile ? overlay : baseLocal;
+  const projected = files.overlayFile ? overlaySettings : localSettings;
+  const effectiveRaw = mergeDeep(inherited, projected);
+  const schema = buildSettingsSchema(redact(defaults) as Record<string, unknown>);
   const digestPayload = files.overlayFile ? { defaults, local: baseLocal, overlay } : { defaults, local: baseLocal };
-  return {
-    schema,
-    snapshot: {
-      schemaVersion: schema.version,
-      sourceDigest: createHash("sha256").update(stable(digestPayload)).digest("hex"),
-      effective: redact(effectiveRaw) as Record<string, unknown>,
-      override: redact(files.overlayFile ? overlay : baseLocal) as Record<string, unknown>,
-      provenance: provenance(defaults, mergedLocal),
-      detectedClis: probeInstalledClis({ config: effectiveRaw }),
-    },
+  const snapshot: SettingsSnapshot = {
+    schemaVersion: schema.version,
+    sourceDigest: createHash("sha256").update(stable(digestPayload)).digest("hex"),
+    effective: redact(effectiveRaw) as Record<string, unknown>,
+    writeLayer: files.overlayFile ? "overlay" : "local",
+    inherited: redact(inherited) as Record<string, unknown>,
+    override: redact(projected) as Record<string, unknown>,
+    provenance: provenance(defaults, localSettings, overlaySettings),
+    detectedClis: probeInstalledClis({ config: effectiveRaw }),
   };
+  return { schema, snapshot, effectiveRaw, inherited, currentOverride };
+}
+
+export function loadSettings(files: SettingsFiles = defaultConfigFiles()): { schema: SettingsSchema; snapshot: SettingsSnapshot } {
+  const { schema, snapshot } = readSettings(files);
+  return { schema, snapshot };
 }
 
 function tokens(path: string): string[] | null {
@@ -135,7 +147,7 @@ function tokens(path: string): string[] | null {
 function schemaAt(schema: SettingsSchema, parts: string[]): SettingSchemaNode | undefined {
   let current: SettingSchemaNode | undefined;
   let children = schema.nodes;
-  for (const part of parts) { current = children[part]; if (!current) return; children = current.children ?? {}; }
+  for (const part of parts) { if (!Object.hasOwn(children, part)) return; current = children[part]; if (!current) return; children = current.children ?? {}; }
   return current;
 }
 
@@ -189,7 +201,37 @@ const MODEL_SETTING_PATHS: ReadonlySet<string> = new Set([
   "/providers/codex/defaultModel",
   "/providers/agy/defaultModel",
   "/providers/pi/defaultModel",
+  "/providers/codebuddy/defaultModel",
 ]);
+
+const SELECT_VALUES: Record<string, readonly string[]> = {
+  "/providers/codex/serviceTier": ["auto", "default", "priority"],
+  "/llm/fallbackEngine": ["off", ...LLM_ENGINES],
+  "/roles/memoryMode": ["core", "full"],
+  "/assistant/mode": ["session", "simple"],
+  "/connectors/lark/groupPolicy": ["unmuted", "p2p", "all"],
+};
+
+/** 只校验本次编辑的值。旧配置里的可选字段和插件扩展必须能原样保留。 */
+function validateEdit(path: string, value: unknown, issues: SettingsIssue[]) {
+  const invalid = (message: string) => issues.push({ path, code: "VALUE", message });
+  const choices = SELECT_VALUES[path];
+  if (choices && !choices.includes(value as string)) invalid("可选值为 " + choices.join(" / "));
+  if (path === "/providers/agy/idleTtlMs" && (!Number.isInteger(value) || (value as number) < 0 || (value as number) > 2_147_483_647)) invalid("回收时长应为 0–2147483647 毫秒，0 表示关闭");
+  if (path === "/assistant/consultTimeoutSec" && (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 2_147_453)) invalid("工具超时应为 1–2147453 秒的整数");
+  if (path.endsWith("Bin") && typeof value === "string" && (/\0|[\r\n]/.test(value) || value !== value.trim())) invalid("请填写有效的程序路径");
+  if (path === "/connectors/github/repositories" && Array.isArray(value)) {
+    try { githubNotificationCommands(value); }
+    catch { invalid("最多指定 20 个仓库，每项格式为 owner/repo"); return; }
+    if (new Set(value.map((s: string) => s.toLowerCase())).size !== value.length) invalid("仓库不能重复");
+  }
+  if (path === "/vault/projectRoutes" && Array.isArray(value)) {
+    const invalidRow = value.some((r) => !r || typeof r.project !== "string" || r.project.trim().toLowerCase() !== r.project || typeof r.about !== "string" ||
+      r.about.length > 400 || (r.label !== undefined && (typeof r.label !== "string" || r.label.length > 40)) ||
+      ![undefined, "", "work", "private"].includes(r.scope));
+    if (invalidRow || normalizeRoutes(value).length !== value.length) invalid("请填写唯一的项目标识、归属说明（最多 400 字）、显示名（最多 40 字）和有效范围");
+  }
+}
 
 function validateNode(value: unknown, spec: SettingSchemaNode, path: string, issues: SettingsIssue[]) {
   const actual = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
@@ -237,13 +279,6 @@ function validateNode(value: unknown, spec: SettingSchemaNode, path: string, iss
       for (const issue of checked.issues) issues.push({ path: issue.path, code: "VALUE", message: issue.message });
     }
   }
-  // 对象只在复核整份配置时传入，保留旧文件的未知键。新写入的补丁必须命中 schema 叶子。
-  if (spec.type === "object") {
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      const childSpec = spec.children?.[key];
-      if (childSpec) validateNode(child, childSpec, `${path}/${escapePointer(key)}`, issues);
-    }
-  }
 }
 
 function parentAt(root: Record<string, unknown>, parts: string[], create: boolean): Record<string, unknown> | null {
@@ -280,7 +315,7 @@ export function validateSettingsPatches(
   input: { sourceDigest?: unknown; patches?: unknown; merge?: unknown },
   files: SettingsFiles = defaultConfigFiles(),
 ): SettingsValidationResult {
-  const { schema, snapshot } = loadSettings(files);
+  const { schema, snapshot, effectiveRaw: beforeEffective, inherited, currentOverride } = readSettings(files);
   const issues: SettingsIssue[] = [];
   if (input.sourceDigest !== undefined && input.sourceDigest !== "" && input.sourceDigest !== snapshot.sourceDigest) {
     issues.push({ path: "", code: "STALE_DIGEST", message: "配置已变化，请刷新后重试" });
@@ -292,9 +327,6 @@ export function validateSettingsPatches(
       : null;
   if (!rawPatches) issues.push({ path: "/patches", code: "TYPE", message: "必须提供 patches 数组或 merge 对象" });
 
-  const baseLocal = parseSettingsFile(files.overrideFile, true);
-  const writeTargetIsOverlay = Boolean(files.overlayFile);
-  const currentOverride = writeTargetIsOverlay ? parseSettingsFile(files.overlayFile!, true) : baseLocal;
   const next = structuredClone(currentOverride);
   const accepted: SettingsPatch[] = [];
   const seen = new Set<string>();
@@ -314,12 +346,22 @@ export function validateSettingsPatches(
       const parent = parentAt(next, parts, patch.op === "set");
       if (!parent) { issues.push({ path: patch.path as string, code: "PARENT_TYPE", message: "父路径不是对象" }); continue; }
       const key = parts.at(-1)!;
+      // 在显式编辑频率时才收起同层旧键，移除覆盖后能真正回退到下一层。
+      if (patch.path === "/gitHygiene/frequency") delete parent.weekdaysOnly;
       if (patch.op === "set") {
         const before = issues.length;
-        validateNode(patch.value, spec, patch.path as string, issues);
+        let value: unknown;
+        try {
+          value = restoreProtected(patch.path as string, patch.value, valueAt(beforeEffective, parts).value, input.sourceDigest === snapshot.sourceDigest);
+        } catch (error) {
+          issues.push({ path: patch.path as string, code: "VALUE", message: error instanceof Error ? error.message : "受保护设置无效" });
+          continue;
+        }
+        validateNode(value, spec, patch.path as string, issues);
+        if (issues.length === before) validateEdit(patch.path as string, value, issues);
         if (issues.length === before) {
-          parent[key] = patch.value;
-          accepted.push({ op: "set", path: patch.path as string, value: structuredClone(patch.value) });
+          parent[key] = value;
+          accepted.push({ op: "set", path: patch.path as string, value: structuredClone(value) });
         }
       } else if (patch.op === "remove") {
         delete parent[key];
@@ -329,23 +371,26 @@ export function validateSettingsPatches(
       }
     }
   }
+  // 单项已逐条按 schema 验证。这里仅做跨项约束，不能让旧文件中保留的兼容值挡住无关编辑。
+  const afterEffective = mergeDeep(inherited, displayLayer(next));
   if (!issues.length) {
-    for (const [key, value] of Object.entries(next)) {
-      const spec = schema.nodes[key];
-      if (spec) validateNode(value, spec, `/${escapePointer(key)}`, issues);
+    // 模型目录会变化。只检查编辑到的组合，以及受 Codex 隐式型号变化影响的组合。
+    const codexFallbackChanged = seen.has("/llm/codexModel") && !afterEffective.providers?.codex?.defaultModel;
+    const codexDefaultChanged = codexFallbackChanged || seen.has("/providers/codex/defaultModel");
+    for (const [prefix, spec] of [
+      ["/dispatch/defaults", afterEffective.dispatch?.defaults],
+      ["/activeEngine", afterEffective.activeEngine],
+      ["/assistant", afterEffective.assistant],
+    ] as const) {
+      if (["provider", "model", "effort"].some((key) => seen.has(`${prefix}/${key}`)) ||
+          (codexDefaultChanged && spec?.provider === "codex" && !spec.model)) {
+        validateEnginePair(prefix, spec ?? {}, afterEffective, issues);
+      }
     }
-  }
-  const defaults = parseSettingsFile(files.defaultFile);
-  const beforeMerged = writeTargetIsOverlay ? mergeDeep(baseLocal, currentOverride) : currentOverride;
-  const afterMerged = writeTargetIsOverlay ? mergeDeep(baseLocal, next) : next;
-  const beforeEffective = mergeDeep(defaults, beforeMerged);
-  const afterEffective = mergeDeep(defaults, afterMerged);
-  if (!issues.length) {
-    validateEnginePair("/dispatch/defaults", (afterEffective as any).dispatch?.defaults ?? {}, afterEffective, issues);
-    validateEnginePair("/activeEngine", (afterEffective as any).activeEngine ?? {}, afterEffective, issues);
-    validateEnginePair("/assistant", (afterEffective as any).assistant ?? {}, afterEffective, issues);
-    for (const [key, provider] of [["claude-code", "claude"], ["codex", "codex"], ["agy", "agy"], ["pi", "pi"]] as const) {
+    for (const [key, provider] of [["claude-code", "claude"], ["codex", "codex"], ["agy", "agy"], ["pi", "pi"], ["codebuddy", "codebuddy"]] as const) {
       const p = (afterEffective as any).providers?.[key] ?? {};
+      if (!seen.has(`/providers/${key}/defaultModel`) && !seen.has(`/providers/${key}/defaultEffort`) &&
+          !(key === "codex" && codexFallbackChanged)) continue;
       if (p.defaultModel || p.defaultEffort) {
         validateEnginePair(
           `/providers/${key}`,
@@ -362,6 +407,7 @@ export function validateSettingsPatches(
   }
   const normalizedPatches = issues.length ? [] : accepted.filter((patch) => {
     const parts = tokens(patch.path)!;
+    if (patch.path === "/gitHygiene/frequency" && currentOverride.gitHygiene?.weekdaysOnly !== undefined) return true;
     if (patch.op === "remove") return valueAt(currentOverride, parts).exists;
     const previous = valueAt(currentOverride, parts);
     return !previous.exists || stable(previous.value) !== stable(patch.value);
@@ -372,12 +418,18 @@ export function validateSettingsPatches(
     return { path: patch.path, before: redact(before, parts.at(-1)), after: redact(after, parts.at(-1)), risk: spec.metadata!.risk };
   });
   const level: SettingRisk = redactedDiff.some((entry) => entry.risk === "critical") ? "critical" : redactedDiff.some((entry) => entry.risk === "high") ? "high" : "low";
+  const needsGeneralConfirmation = redactedDiff.some((entry) => entry.risk === "high" &&
+    !/(?:^\/dashboard\/|Bin$|\/command$|\/mcpServers$|\/allowFullAccess$)/.test(entry.path));
   const confirmations = [
+    ...(needsGeneralConfirmation ? ["high-risk-setting"] : []),
+    ...(redactedDiff.some(({ path, before, after }) => path === "/connectors/github/repositories" &&
+      Array.isArray(before) && before.length && Array.isArray(after) && !after.length) ? ["github-all-repositories"] : []),
     ...(redactedDiff.some((entry) => /^\/dashboard\/(?:port|listen)$/.test(entry.path)) ? ["dashboard-origin-change"] : []),
-    ...(redactedDiff.some((entry) => /(?:Bin$|\/command$)/.test(entry.path)) ? ["command-execution"] : []),
+    ...(redactedDiff.some((entry) => /(?:Bin$|\/command$|\/mcpServers$)/.test(entry.path)) ? ["command-execution"] : []),
     ...(redactedDiff.some((entry) => entry.path === "/architecture/allowFullAccess") ? ["full-access"] : []),
   ];
-  const restartRequired = redactedDiff.some((entry) => /^\/dashboard\/(?:port|listen)$/.test(entry.path));
+  const effects = [...new Set(redactedDiff.map(({ path }) => settingEffect(path)))];
+  const restartRequired = effects.includes("restart");
   return {
     valid: issues.length === 0,
     issues,
@@ -386,6 +438,7 @@ export function validateSettingsPatches(
     redactedDiff,
     risk: { level, approvalRequired: confirmations.length > 0, confirmations },
     restartRequired,
+    effects,
     candidateOverride: issues.length ? undefined : redact(next) as Record<string, unknown>,
     candidateOverrideRaw: issues.length ? undefined : next,
   };
@@ -395,13 +448,13 @@ export function applyConfigPatches(
   input: { sourceDigest?: unknown; patches?: unknown; merge?: unknown; confirmations?: unknown },
   files: SettingsFiles = defaultConfigFiles(),
   opts: { dataRoot?: string } = {},
-): { ok: true; snapshot: SettingsSnapshot; applied: number; restartRequired: boolean; apiTokenFile?: string } {
+): { ok: true; snapshot: SettingsSnapshot; applied: number; restartRequired: boolean; effects: SettingEffect[]; apiTokenFile?: string } {
   const result = validateSettingsPatches(input, files);
   const stale = result.issues.find((i) => i.code === "STALE_DIGEST");
   if (stale) throw Object.assign(new Error(stale.message), { code: "STALE_DIGEST", status: 409, issues: result.issues, sourceDigest: result.sourceDigest });
   if (!result.valid) throw Object.assign(new Error("配置校验失败"), { code: "VALIDATION_FAILED", status: 422, issues: result.issues, sourceDigest: result.sourceDigest });
-  if (result.risk.confirmations.length && Array.isArray(input.confirmations)) {
-    const confirmed = input.confirmations.filter((x): x is string => typeof x === "string");
+  if (result.risk.confirmations.length) {
+    const confirmed = Array.isArray(input.confirmations) ? input.confirmations : [];
     const missing = result.risk.confirmations.filter((c) => !confirmed.includes(c));
     if (missing.length) throw Object.assign(new Error("高风险设置需要额外确认"), { code: "CONFIRMATION_REQUIRED", status: 422, missing });
   }
@@ -427,6 +480,7 @@ export function applyConfigPatches(
     snapshot,
     applied: result.normalizedPatches.length,
     restartRequired: result.restartRequired,
+    effects: result.effects,
     ...(listenAll ? { apiTokenFile: "data/secrets/api-token.txt" } : {}),
   };
 }

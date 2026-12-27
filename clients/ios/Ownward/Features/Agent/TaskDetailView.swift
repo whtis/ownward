@@ -60,9 +60,34 @@ final class TaskSessionStore {
     var optimisticSends: [OptimisticSend] = []
     /// 主动滚到底计数（乐观发送时递增）
     var scrollToBottomTrigger = 0
-    /// 各家订阅额度（60s 刷新一次）
-    var usage: ProvidersUsage?
-    private var usageAt: Date?
+    var quota: QuotaSnapshot?
+    private(set) var forking = false
+    var forkBlockReason: String? {
+        guard let state else { return tr("会话加载中", "Loading session") }
+        if sending { return tr("消息发送中", "Sending message") }
+        return forkUnavailableMessage(state, taskKind: detail?.item?.kind)
+    }
+
+    func fork() async -> String? {
+        guard !forking, forkBlockReason == nil else { return nil }
+        forking = true
+        defer { forking = false }
+        do {
+            let result = try await client.devFork(id: taskId)
+            let next = try result.forkedTaskID(from: taskId)
+            Haptics.success()
+            return next
+        } catch {
+            if let api = error as? ApiError, api.code > 0 {
+                notice = api.userMessage
+            } else {
+                notice = tr("未确认分叉结果，请先查看会话列表，避免重复分叉", "Result unknown. Check the chat list before retrying.")
+            }
+            Haptics.error()
+            return nil
+        }
+    }
+
     /// 一件事的投影（头部标题 / 标已读 / 线程定位）
     var detail: WorkItemDetailResponse?
     var detailError: String?
@@ -315,10 +340,6 @@ final class TaskSessionStore {
         } catch {
             self.error = error.userMessage
         }
-        if usageAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true {
-            usageAt = Date()
-            if let next = try? await client.usage() { usage = next }
-        }
     }
 
     func loadEarlier() async {
@@ -335,17 +356,20 @@ final class TaskSessionStore {
 
     var pollInterval: Duration { (state?.isRunning == true || state?.hasActiveDeliveryReceipt == true) ? .milliseconds(2500) : .seconds(8) }
 
-    func send(text: String, images: [OutImage], uploadScope: String? = nil, fileNames: [String] = [], retryOptId: String? = nil) async -> Bool {
+    func send(text: String, images: [OutImage], uploadScope: String? = nil, fileNames: [String] = [], retryOptId: String? = nil, quote: MessageQuote? = nil) async -> Bool {
         let cmid = retryOptId ?? "m-\(UUID().uuidString.lowercased())"
-        let baseUsers = (state?.omitted ?? 0) + (state?.messages.filter { $0.role == "user" }.count ?? 0)
-        let opt = OptimisticSend(id: cmid, text: text, imageCount: images.count, fileNames: fileNames, baseUserCount: baseUsers)
-        optimisticSends.removeAll { $0.id == cmid }
-        optimisticSends.append(opt)
+        // 引用发送期间保留输入框中的原文、选区和附件，避免失败后的重试行丢失引用。
+        if quote == nil {
+            let baseUsers = (state?.omitted ?? 0) + (state?.messages.filter { $0.role == "user" }.count ?? 0)
+            let opt = OptimisticSend(id: cmid, text: text, imageCount: images.count, fileNames: fileNames, baseUserCount: baseUsers)
+            optimisticSends.removeAll { $0.id == cmid }
+            optimisticSends.append(opt)
+        }
         scrollToBottomTrigger += 1
         sending = true
         defer { sending = false }
         do {
-            _ = try await client.devSend(id: taskId, text: text, images: images, uploadScope: uploadScope, clientMutationId: cmid)
+            _ = try await client.devSend(id: taskId, text: text, images: images, uploadScope: uploadScope, clientMutationId: cmid, quote: quote).requireOk()
             manualUnreadGuarded = false
             etag = nil
             await refresh(force: true)
@@ -583,6 +607,8 @@ struct TaskDetailView: View {
     var openTask: (String) -> Void = { _ in }
     @State private var store: TaskSessionStore
     @State private var input = ""
+    @State private var quote: QuoteDraft?
+    @State private var retry = AssistantDraftRetry()
     @State private var pendingImages: [PendingImage] = []
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var pendingUploads: [AssistantUpload] = []
@@ -593,6 +619,10 @@ struct TaskDetailView: View {
     @State private var sheetTab: SessionSheetTab?
     @State private var sheetTurnStart: Int?
     @State private var showEngineSheet = false
+    @State private var confirmFork = false
+    @State private var visit = 0
+    @State private var forkNotice: ActionToast?
+    @Environment(\.scenePhase) private var phase
     @State private var activePendingId: String?
     @FocusState private var focused: Bool
     @Environment(ApprovalCenter.self) private var approvalCenter
@@ -609,6 +639,9 @@ struct TaskDetailView: View {
 
     private var state: AgentState? { store.state }
     private var running: Bool { state?.isRunning ?? false }
+    private var forkBlockReason: String? {
+        uploadingCount > 0 ? tr("附件上传中", "Uploading attachments") : store.forkBlockReason
+    }
     private var pendingList: [PendingPerm] {
         mergeTaskPending(sessionPending: state?.pending ?? [], decisions: approvalCenter.decisions + store.pendingSignoffs, taskId: taskId)
     }
@@ -623,6 +656,8 @@ struct TaskDetailView: View {
             .safeAreaBar(edge: .top) { alertStrips }
             .safeAreaBar(edge: .bottom) { bottomDockOrComposer }
             .toast($store.notice)
+            .actionToast($forkNotice)
+            .onChange(of: phase) { _, next in if next != .active { visit += 1 } }
             .toolbar(.hidden, for: .tabBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -671,6 +706,14 @@ struct TaskDetailView: View {
                             sheetTab = .task
                         }
                         .disabled(state == nil)
+                        if let reason = forkBlockReason {
+                            Button(tr("分叉 · \(reason)", "Fork · \(reason)"), systemImage: "arrow.triangle.branch") {}
+                                .disabled(true)
+                        } else {
+                            Button(store.forking ? tr("分叉中…", "Forking…") : tr("分叉", "Fork"),
+                                   systemImage: "arrow.triangle.branch") { confirmFork = true }
+                                .disabled(store.forking)
+                        }
                         if let card = store.detail?.card {
                             if canQuickMarkSeen(card) {
                                 Button(tr("标为已读", "Mark as read"), systemImage: "envelope.open") {
@@ -695,6 +738,26 @@ struct TaskDetailView: View {
                     } label: { Image(systemName: "ellipsis") }
                     .accessibilityLabel(tr("会话操作", "Chat actions"))
                 }
+            }
+            .alert(tr("分叉到新会话？", "Fork into a new chat?"), isPresented: $confirmFork) {
+                Button(tr("取消", "Cancel"), role: .cancel) {}
+                Button(tr("分叉", "Fork")) {
+                    let current = visit
+                    Task {
+                        guard let id = await store.fork() else { return }
+                        if current == visit, phase == .active, !Task.isCancelled {
+                            openTask(id)
+                        } else {
+                            forkNotice = ActionToast(message: tr("已分叉", "Chat forked"), actionLabel: tr("打开新会话", "Open new chat")) {
+                                openTask(id)
+                            }
+                        }
+                    }
+                }
+                .disabled(store.forking || forkBlockReason != nil)
+            } message: {
+                Text(tr("新会话保留上下文，与原会话共用工作目录。两边的文件改动会互相影响。草稿留在这里，分叉不会自动发送消息。",
+                        "The new chat keeps the context and shares the working directory. File changes affect both chats. Your draft stays here. No message will be sent."))
             }
             .sheet(item: Binding(
                 get: { sheetTab.map { SheetToken(tab: $0) } },
@@ -731,6 +794,7 @@ struct TaskDetailView: View {
                     Haptics.error()
                 }
             }
+            .watchQuota(client: client, engine: state?.quotaEngine, snapshot: $store.quota)
             .poll(id: "task-\(taskId)") { await store.refresh(); return store.pollInterval }
             .poll(id: "detail-\(store.detailId)") { await store.refreshDetail(); return running ? .seconds(10) : .seconds(30) }
             .task { await store.loadAux(threadIndex: threadIndex) }
@@ -750,7 +814,7 @@ struct TaskDetailView: View {
                     pickerItems = []
                 }
             }
-            .onDisappear { store.partial.flush() }
+            .onDisappear { visit += 1; store.partial.flush() }
     }
 
     private struct SheetToken: Identifiable {
@@ -879,26 +943,31 @@ struct TaskDetailView: View {
             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
             .padding(.horizontal, 8).padding(.bottom, 4)
         } else {
-            ComposerBar(
-                text: $input,
-                pendingImages: $pendingImages,
-                pickerItems: $pickerItems,
-                canSend: !store.sending && (state?.canInput ?? false),
-                busy: store.sending,
-                running: running,
-                queued: state?.queued ?? [],
-                onCancelQueued: { q in Task { await store.cancelQueued(q) } },
-                controlHint: controlHint,
-                controlAction: controlAction,
-                commands: state?.backend == "claude" ? (state?.commands ?? []) : nil,
-                onSend: { Task { await send() } },
-                onInterrupt: { Task { await store.interrupt() } },
-                pendingUploads: pendingUploads,
-                uploadingCount: uploadingCount,
-                onRemoveUpload: { name in removeUpload(name) },
-                onPickFiles: { fileImporterPresented = true },
-                focused: $focused
-            )
+            VStack(spacing: 0) {
+                QuotaButton(engine: state?.quotaEngine, snapshot: store.quota, timezone: store.timezone, verifiedSession: true)
+                    .padding(.horizontal, 16)
+                ComposerBar(
+                    text: $input,
+                    pendingImages: $pendingImages,
+                    pickerItems: $pickerItems,
+                    canSend: !store.sending && (state?.canInput ?? false),
+                    busy: store.sending,
+                    running: running,
+                    queued: state?.queued ?? [],
+                    onCancelQueued: { q in Task { await store.cancelQueued(q) } },
+                    controlHint: controlHint,
+                    controlAction: controlAction,
+                    commands: state?.backend == "claude" ? (state?.commands ?? []) : nil,
+                    quote: quote, onCancelQuote: { quote = nil },
+                    onSend: { Task { await send() } },
+                    onInterrupt: { Task { await store.interrupt() } },
+                    pendingUploads: pendingUploads,
+                    uploadingCount: uploadingCount,
+                    onRemoveUpload: { name in removeUpload(name) },
+                    onPickFiles: { fileImporterPresented = true },
+                    focused: $focused
+                )
+            }
         }
     }
 
@@ -989,12 +1058,28 @@ struct TaskDetailView: View {
             }
             Spacer(minLength: 10)
         }
+        .environment(\.quoteMessage, canReply ? beginQuote : nil)
+        .conversationSharing {
+            var lines = rows.compactMap { row -> ShareLine? in
+                guard case .message(_, let index, _) = row, msgs.indices.contains(index) else { return nil }
+                return ShareLine.message(msgs[index], index: index)
+            }
+            if running && !store.partial.displayed.isEmpty {
+                lines.append(ShareLine(id: "partial", user: false, text: store.partial.displayed))
+            }
+            return lines
+        }
         .background(OW.bg)
     }
 
-    private func segmentUserAsk(_ seg: Segment, msgs: [DevMsg]) -> String {
-        seg.main.compactMap { $0 < msgs.count ? msgs[$0] : nil }
-            .first(where: { $0.role == "user" })?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    private var canReply: Bool {
+        taskId == store.taskId && !store.sending && pendingList.isEmpty && state?.canInput == true
+    }
+
+    private func beginQuote(_ id: String, _ role: String, _ text: String) {
+        guard canReply, let draft = QuoteDraft(scope: taskId, messageId: id, role: role, text: text) else { return }
+        quote = draft
+        focused = true
     }
 
     private func mainMsgRow(_ m: DevMsg, localIdx: Int, msgs: [DevMsg], seg: Segment, readOnlyAsk: Bool) -> some View {
@@ -1017,9 +1102,11 @@ struct TaskDetailView: View {
     }
 
     private func retryAction(for seg: Segment, msgs: [DevMsg]) -> (() -> Void)? {
-        let userAsk = segmentUserAsk(seg, msgs: msgs)
-        guard !userAsk.isEmpty, state?.canInput ?? false else { return nil }
-        return { Task { _ = await store.send(text: userAsk, images: []) } }
+        guard canReply, let user = seg.main.compactMap({ msgs.indices.contains($0) ? msgs[$0] : nil })
+            .first(where: { $0.role == "user" }) else { return nil }
+        let userAsk = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !userAsk.isEmpty else { return nil }
+        return { Task { _ = await store.send(text: userAsk, images: [], quote: user.quote) } }
     }
 
     private var controlHint: String? {
@@ -1069,13 +1156,21 @@ struct TaskDetailView: View {
         let images = pendingImages
         let files = pendingUploads.map(\.name)
         let sc = files.isEmpty ? nil : uploadScope
-        guard !text.isEmpty || !images.isEmpty || !files.isEmpty else { return }
-        // 乐观清空输入框，立刻响应手感
+        guard canReply, uploadingCount == 0, !text.isEmpty || !images.isEmpty || !files.isEmpty else { return }
+        let sentQuote = quote != nil
+        if let quote {
+            guard quote.allowsReply(text, in: taskId) else { return }
+            let cid = retry.key(text: text, images: images.map(\.id), uploadScope: sc, uploads: pendingUploads, engine: nil, quote: quote.quote)
+            guard await store.send(text: text, images: images.map(\.payload), uploadScope: sc, fileNames: files, retryOptId: cid, quote: quote.quote) else { return }
+            self.quote = nil
+        }
+        // 普通消息乐观清空输入框，引用等服务端确认后再清空。
+        retry = AssistantDraftRetry()
         input = ""
         pendingImages = []
         pendingUploads = []
         uploadScope = nil
-        _ = await store.send(text: text, images: images.map(\.payload), uploadScope: sc, fileNames: files)
+        if !sentQuote { _ = await store.send(text: text, images: images.map(\.payload), uploadScope: sc, fileNames: files) }
     }
 }
 
@@ -1112,7 +1207,7 @@ private struct MainMsgRowView: View {
         } else if msg.role == "system", msg.name == "delivery-receipt" {
             DeliveryReceiptCardView(receipt: msg.receipt, fallbackText: msg.text, ts: msg.ts, timezone: timezone)
         } else {
-            DevMessageRow(msg: msg, client: client)
+            DevMessageRow(msg: msg, client: client, index: localIdx)
         }
     }
 
@@ -1133,29 +1228,28 @@ private struct MainMsgRowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m))
                 .padding(.horizontal, 16).padding(.vertical, 6)
-                .copyOnLongPress(msg.text)
+                .messageActions(msg.text)
         }
     }
 
     private var warningRow: some View {
-        Text(msg.text)
-            .font(.owBodyS).foregroundStyle(OW.warn)
+        SelectableText(msg.text, style: .footnote, color: OW.warn, plain: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(OW.warn.opacity(0.12), in: RoundedRectangle(cornerRadius: OWRadius.s))
             .overlay(RoundedRectangle(cornerRadius: OWRadius.s).strokeBorder(OW.warn.opacity(0.35), lineWidth: 1))
             .padding(.horizontal, 16).padding(.vertical, 4)
-            .copyOnLongPress(msg.text)
+            .messageActions(msg.text)
     }
 
     private var reportRow: some View {
         MarkdownText(text: msg.text)
+            .messageActions(msg.text, line: .message(msg, index: localIdx))
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m))
             .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(OW.outlineFaint, lineWidth: 1))
             .padding(.horizontal, 16).padding(.vertical, 6)
-            .copyOnLongPress(msg.text)
     }
 }
 
@@ -1411,7 +1505,7 @@ struct DeliveryReceiptCardView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else if !fallbackText.isEmpty {
-                Text(fallbackText)
+                SelectableText(fallbackText, style: .footnote, color: OW.textDim, plain: true)
                     .font(.owBodyS)
                     .foregroundStyle(OW.textDim)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1422,7 +1516,7 @@ struct DeliveryReceiptCardView: View {
         .background(cardBg, in: RoundedRectangle(cornerRadius: OWRadius.m))
         .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(borderColor, lineWidth: 1))
         .padding(.horizontal, 16).padding(.vertical, 5)
-        .copyOnLongPress(fallbackText)
+        .messageActions(fallbackText)
     }
 }
 
@@ -1531,7 +1625,7 @@ private struct LivePartialMarkdown: View {
         let partial = buffer.displayed
         if !partial.isEmpty {
             StreamingMarkdown(text: partial, showCursor: running)
-                .copyOnLongPress(partial)
+                .messageActions(partial, line: ShareLine(id: "partial", user: false, text: partial))
         }
     }
 }
@@ -1547,7 +1641,7 @@ private struct OptimisticUserRow: View {
                 Spacer(minLength: 56)
                 VStack(alignment: .leading, spacing: 4) {
                     if !opt.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(opt.text).messageBody()
+                        SelectableText(opt.text, plain: true).messageActions(opt.text)
                     }
                     let extras: [String] = [
                         opt.imageCount > 0 ? tr("\(String(opt.imageCount)) 张图片", "\(String(opt.imageCount)) photo(s)") : "",
@@ -1581,7 +1675,7 @@ private struct FailureMessageCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(text).font(.owBodyS).foregroundStyle(OW.danger)
+            SelectableText(text, style: .footnote, color: OW.danger, plain: true)
             if let onRetry {
                 Button(tr("重试这一轮", "Retry this turn"), action: onRetry)
                     .font(.owLabelS).buttonStyle(.bordered)
@@ -1592,7 +1686,7 @@ private struct FailureMessageCard: View {
         .background(OW.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: OWRadius.m))
         .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(OW.danger.opacity(0.4), lineWidth: 1))
         .padding(.horizontal, 16).padding(.vertical, 6)
-        .copyOnLongPress(text)
+        .messageActions(text)
     }
 }
 
@@ -1611,11 +1705,11 @@ func sessionIdentityLabel(_ state: AgentState) -> String {
     return "\(agentProvider(state)) · \(m)"
 }
 
-func usageLabel(_ usage: ProviderUsage?, now: Date = Date()) -> String? {
+func usageLabel(_ usage: ProviderUsage?, now: Date = Date(), prefix: String = tr("额度 ", "Quota ")) -> String? {
     guard let windows = usage?.windows, !windows.isEmpty, windows.allSatisfy({ (0...100).contains($0.percent ?? -1) }) else { return nil }
-    return tr("额度 ", "Quota ") + windows.map { w in
+    return prefix + windows.map { w in
         let eta = usageEta(w.resetsAt, now: now)
-        return "\(w.label) \(Int((w.percent ?? 0).rounded()))%" + (eta.isEmpty ? "" : "(\(eta))")
+        return "\(w.quotaLabel) \(w.quotaPercent)" + (eta.isEmpty ? "" : "(\(eta))")
     }.joined(separator: " · ")
 }
 

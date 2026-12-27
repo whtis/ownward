@@ -5,7 +5,9 @@ import { normalizeAskCard } from "../../ask-questions.ts";
 import type { DevMsg } from "./types.ts";
 import type { SessionProviderId } from "../../sessions/repository.ts";
 
-export type InitialHistorySnapshot = { schemaVersion: 1 | 2; status: "ok" | "unavailable"; sessionId: string; providerId: SessionProviderId; nativeRef: string; messages: DevMsg[]; copiedAt: string; attempts?:number;nextRetryAt?:string };
+// 分叉时用户主动选择的档位随分叉快照保留到首轮，不能写进跨轮比对身份的 options。
+type ForkPreference = { forkServiceTier?: "default" | "priority" };
+export type InitialHistorySnapshot = ForkPreference & { schemaVersion: 1 | 2; status: "ok" | "unavailable"; sessionId: string; providerId: SessionProviderId; nativeRef: string; messages: DevMsg[]; copiedAt: string; attempts?:number;nextRetryAt?:string };
 const pathFor = (root: string, id: string) => join(root, "session-history", `${encodeURIComponent(id)}.json`);
 function normalizeMessages(raw: unknown): DevMsg[] { if(!Array.isArray(raw))return[];return raw.flatMap((m:any,idx)=>{if(!m||typeof m.text!=="string")return[];const role=["user","assistant","tool","system"].includes(m.role)?m.role:m.role==="thinking"?"assistant":null;if(!role)return[];const askUser=m.askUser?normalizeAskCard(m.askUser,`hist-ask-${idx}`):null;return[{role,text:m.text,...(typeof m.name==="string"?{name:m.name}:{}),...(askUser?{askUser}:{}),ts:Number.isFinite(Date.parse(m.ts))?m.ts:new Date().toISOString()} as DevMsg];}); }
 function parse(raw: unknown): InitialHistorySnapshot {
@@ -22,7 +24,7 @@ export function readInitialHistorySnapshot(root: string, sessionId: string): Ini
 export function initialHistorySignature(root: string, sessionId: string): string { try { const st = statSync(pathFor(root, sessionId)); return `${st.size}:${st.mtimeMs}`; } catch { return "missing"; } }
 export function readInitialHistory(root: string, sessionId: string): DevMsg[] { return readInitialHistorySnapshot(root, sessionId)?.messages ?? []; }
 export function clearInitialHistory(root:string,sessionId:string):void{rmSync(pathFor(root,sessionId),{force:true});}
-export function writeInitialHistory(root: string, snapshot: { status?: "ok" | "unavailable"; sessionId: string; providerId: SessionProviderId; nativeRef: string; messages: Array<Pick<DevMsg,"role"|"text">&Partial<Omit<DevMsg,"role"|"text">>>;attempts?:number;nextRetryAt?:string }, options: { overwrite?: boolean } = {}): void {
+export function writeInitialHistory(root: string, snapshot: ForkPreference & { status?: "ok" | "unavailable"; sessionId: string; providerId: SessionProviderId; nativeRef: string; messages: Array<Pick<DevMsg,"role"|"text">&Partial<Omit<DevMsg,"role"|"text">>>;attempts?:number;nextRetryAt?:string }, options: { overwrite?: boolean } = {}): void {
   const file = pathFor(root, snapshot.sessionId); mkdirSync(dirname(file), { recursive: true });
   const messages=normalizeMessages(snapshot.messages),status = snapshot.status ?? "ok"; if (status === "unavailable" && messages.length) throw new Error("unavailable history 不能包含 marker/messages");
   let replace = false;

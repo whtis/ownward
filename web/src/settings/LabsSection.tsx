@@ -9,7 +9,7 @@ import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
 import { Failed, Loading, Panel } from "./bits.tsx";
 import { valueAt } from "./control-model.ts";
-import { applyControlSnapshot, frozen, loadControl, loadErr, schema, snap } from "./control-store.ts";
+import { applyControlSnapshot, draft, frozen, loadControl, loadErr, schema, snap } from "./control-store.ts";
 import { rawPost } from "./net.ts";
 import type { SettingsSnapshot } from "./types.ts";
 
@@ -31,15 +31,18 @@ export function LabsSection() {
     setSavingId(exp.id);
     try {
       if (!snap.value) await loadControl(true);
-      const submit = (digest?: string) =>
+      const original = valueAt(snap.value?.effective, exp.pointer);
+      if (!snap.value?.sourceDigest) { toast(t("生效配置读不到"), "bad"); return; }
+      const submit = (digest: string) =>
         rawPost<{ ok?: boolean; snapshot?: SettingsSnapshot }>("/api/config", {
-          ...(digest ? { sourceDigest: digest } : {}),
+          sourceDigest: digest,
           patches: [{ op: "set", path: exp.pointer, value: next }],
         });
       let res = await submit(snap.value?.sourceDigest);
       if (!res.ok && res.status === 409) {
         await loadControl(true);
-        res = await submit(snap.value?.sourceDigest);
+        if (!draft.value.size && snap.value?.sourceDigest && valueAt(snap.value.effective, exp.pointer) === original)
+          res = await submit(snap.value.sourceDigest);
       }
       if (!res.ok) {
         toast(t("保存实验开关失败：{0}", res.message), "bad");

@@ -14,8 +14,10 @@ struct AssistantView: View {
     @Environment(ApprovalCenter.self) private var approvals
     @State private var store: AssistantStore
     @State private var reply = ""
+    @State private var quote: QuoteDraft?
     @State private var retry = AssistantDraftRetry()
     @State private var engine: ActiveEngineSpec?
+    @State private var timezone: String?
     @State private var photos: [PhotosPickerItem] = []
     @State private var images: [PendingImage] = []
     @State private var uploads: [AssistantUpload] = []
@@ -90,10 +92,11 @@ struct AssistantView: View {
         .onChange(of: submittingReply ? nil : store.handoffTarget) { _, target in
             guard let target else { return }
             store.cancelHandoff()
-            guard scenePhase == .active, requests.isEmpty, reply.isEmpty, images.isEmpty,
+            guard scenePhase == .active, requests.isEmpty, reply.isEmpty, quote == nil, images.isEmpty,
                   uploads.isEmpty, uploading == 0, !importing, !focused else { return }
             handoff(target)
         }
+        .task { timezone = try? await client.state().timezone }
         .poll(id: store.focusKey) { await store.refresh(); return store.pollInterval }
         .onChange(of: photos) { _, items in
             guard !items.isEmpty else { return }
@@ -162,7 +165,23 @@ struct AssistantView: View {
                 await store.refresh()
             }
         }
+        .conversationSharing { ShareLine.thread(thread) }
+        .environment(\.quoteMessage, canQuote(thread, st) ? beginQuote(thread.key) : nil)
         .refreshable { await store.refresh() }
+    }
+
+    private func canQuote(_ thread: AssistantThread, _ st: AssistantState) -> Bool {
+        requests.isEmpty && !store.sending && !isThreadArchived(thread, st) && canContinueThread(thread)
+    }
+
+    private func beginQuote(_ key: String) -> @MainActor (String, String, String) -> Void {
+        { id, role, text in
+            guard let thread = store.thread, thread.key == key, let state = store.state, canQuote(thread, state),
+                  let draft = QuoteDraft(scope: key, messageId: id, role: role, text: text) else { return }
+            store.cancelHandoff()
+            quote = draft
+            focused = true
+        }
     }
 
     private func messages(_ turn: AssistantTurn, idx: Int, st: AssistantState, readOnly: Bool) -> some View {
@@ -170,12 +189,11 @@ struct AssistantView: View {
             if let u = turn.user {
                 VStack(alignment: .trailing, spacing: 8) {
                     if !u.text.isEmpty {
-                        UserBubble(text: u.text)
-                            .textSelection(.enabled)
+                        UserBubble(text: u.text, quote: u.quote)
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(tr("我", "Me"))
                             .accessibilityValue(Text(u.text))
-                            .copyOnLongPress(u.text)
+                            .messageActions(UserMessageParser.parse(u.text).body, line: ShareLine(id: u.id, user: true, text: u.text), quoteID: u.id)
                     }
                     if !u.images.isEmpty {
                         AssistantCardImagesStrip(msgId: u.id, count: u.images.count, client: client)
@@ -201,14 +219,14 @@ struct AssistantView: View {
                 let bodyText = m.shift != nil ? shiftMessageBody(m) : m.text
                 if isRealErrorMsg(m) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(bodyText).font(.owBodyS).foregroundStyle(OW.danger)
+                        SelectableText(bodyText, style: .footnote, color: OW.danger, plain: true).messageActions(bodyText)
                         if !readOnly, let u = turn.user, m.id == turn.items.last(where: isRealErrorMsg)?.id {
                             Button(tr("重发", "Resend")) { Haptics.action(); Task { await store.resend(u) } }.font(.owLabel).buttonStyle(.bordered)
                         }
                     }
                 } else if isShiftAlertMsg(m) {
                     MarkdownText(text: bodyText)
-                        .textSelection(.enabled)
+                        .messageActions(bodyText, line: ShareLine(id: m.id, user: false, text: bodyText), quoteID: m.id)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
                         .background(OW.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
@@ -229,7 +247,7 @@ struct AssistantView: View {
                                         toggle: { q, l in store.togglePick(card, q, l) },
                                         submit: { Task { await store.answer(card) } }).disabled(readOnly)
                         } else if !bodyText.isEmpty {
-                            MarkdownText(text: bodyText).textSelection(.enabled).copyOnLongPress(bodyText)
+                            MarkdownText(text: bodyText).messageActions(bodyText, line: ShareLine(id: m.id, user: false, text: bodyText), quoteID: m.id)
                         }
                         if let d = m.dispatch { DispatchCard(d: d, work: store.work) { openItem(d.taskId) } }
                         if let ask = m.ask { AskCard(m: m, ask: ask, resolved: st.resolvedAsks.contains(m.id), choose: { a, r in Task { await store.choose(askId: a, roleId: r) } }, openDispatch: openDispatch).disabled(readOnly) }
@@ -246,11 +264,11 @@ struct AssistantView: View {
             }.frame(minHeight: 44)
         } else if canContinueThread(thread) {
             VStack(alignment: .leading, spacing: 0) {
-                DraftEnginePicker(client: client, selection: $engine)
-                    .padding(.horizontal, 20).frame(minHeight: 36)
+                DraftEngineBar(client: client, selection: $engine, defaultEngine: st.replyEngine, timezone: timezone)
                 ComposerBar(
                     text: $reply, pendingImages: $images, pickerItems: $photos,
                     canSend: !store.sending, busy: store.sending,
+                    quote: quote, onCancelQuote: { quote = nil },
                     placeholder: tr("回复主助手…", "Reply to assistant…"),
                     onSend: { Task { await send(thread.key) } },
                     pendingUploads: uploads, uploadingCount: uploading,
@@ -262,7 +280,9 @@ struct AssistantView: View {
 
     private func send(_ key: String) async {
         let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !store.sending, uploading == 0, !text.isEmpty || !images.isEmpty || !uploads.isEmpty else { return }
+        guard let thread = store.thread, thread.key == key, let state = store.state, canQuote(thread, state),
+              uploading == 0, !text.isEmpty || !images.isEmpty || !uploads.isEmpty,
+              quote?.allowsReply(text, in: key) != false else { return }
         if resetsAssistantContext(text, hasAttachments: !images.isEmpty || !uploads.isEmpty) {
             store.cancelHandoff()
             reply = ""
@@ -272,9 +292,10 @@ struct AssistantView: View {
         }
         submittingReply = true
         defer { submittingReply = false }
-        let cid = retry.key(text: text, images: images.map(\.id), uploadScope: uploadScope, uploads: uploads, engine: engine)
+        let cid = retry.key(text: text, images: images.map(\.id), uploadScope: uploadScope, uploads: uploads, engine: engine, quote: quote?.quote)
         guard await store.send(text, cid: cid, threadId: key, engine: engine, images: images.map(\.payload),
-                               uploadScope: uploads.isEmpty ? nil : uploadScope) else { return }
+                               uploadScope: uploads.isEmpty ? nil : uploadScope, quote: quote?.quote) else { return }
+        quote = nil
         reply = ""
         engine = nil
         images = []
@@ -700,7 +721,8 @@ private struct ReportBlock: View {
         let who = r.roleName.flatMap { $0.isEmpty ? nil : $0 } ?? r.project.flatMap { $0.isEmpty ? nil : $0 } ?? tr("角色", "Roles")
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("\(who) 的结论", "Conclusion from \(who)") + tail).font(.owLabel).foregroundStyle(r.outcome == "done" ? OW.success : OW.warn)
-            MarkdownText(text: f.folded && !open ? f.short : m.text).textSelection(.enabled)
+            MarkdownText(text: f.folded && !open ? f.short : m.text)
+                .messageActions(m.text, line: ShareLine(id: m.id, user: false, text: m.text), quoteID: m.id)
             HStack {
                 if f.folded || open { Button(open ? tr("收起", "Collapse") : tr("展开全文", "Show all")) { open.toggle() }.font(.owLabelS).buttonStyle(.borderless) }
                 if r.truncated == true { Text(tr("内容较长，这里只有前面一部分", "This is long; only the beginning is shown here")).caption() }

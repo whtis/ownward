@@ -8,7 +8,7 @@ import type { SettingsSection } from "./sections.ts";
 
 export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, string]>> = {
   // 常用 · 通用
-  "/owner": ["general", "basic"], "/assistant/name": ["general", "basic"], "/timezone": ["general", "basic"],
+  "/assistant/name": ["general", "basic"], "/timezone": ["general", "basic"],
   "/lang": ["general", "lang"],
   // 常用 · 通知：第一块放渠道开关、接收人、工作台外部地址
   "/notify": ["notify", "more"],
@@ -20,6 +20,8 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   // 常用 · 模型：按功能分块
   "/activeEngine": ["models", "active"],
   "/providers/claude-code/defaultModel": ["models", "providerDefaults"], "/providers/claude-code/defaultEffort": ["models", "providerDefaults"],
+  "/providers/codex/fork": ["models", "providerDefaults"], "/providers/codex/serviceTier": ["models", "providerDefaults"],
+  "/providers/codebuddy/defaultModel": ["models", "providerDefaults"], "/providers/codebuddy/defaultEffort": ["models", "providerDefaults"],
   "/providers/codex/defaultModel": ["models", "providerDefaults"], "/providers/codex/defaultEffort": ["models", "providerDefaults"],
   "/providers/agy/defaultModel": ["models", "providerDefaults"], "/providers/agy/defaultEffort": ["models", "providerDefaults"],
   "/providers/pi/defaultModel": ["models", "providerDefaults"], "/providers/pi/defaultEffort": ["models", "providerDefaults"],
@@ -43,8 +45,9 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   "/vault": ["vault", "main"],
   "/share": ["vault", "share"],
   "/memory": ["vault", "memory"],
-  // 系统（少碰）：整节高风险
+  // 系统（少碰）：按字段标明风险
   "/providers": ["system", "providers"],
+  "/llm/agyBin": ["system", "bins"], "/llm/codebuddyBin": ["system", "bins"], "/llm/piBin": ["system", "bins"],
   "/llm/claudeBin": ["system", "bins"], "/llm/codexBin": ["system", "bins"],
   "/architecture": ["system", "architecture"],
   "/dashboard": ["system", "dashboard"],
@@ -63,7 +66,7 @@ export interface BlockMeta { title: string; desc?: string; adv?: true; custom?: 
 /** 各节的块，按画的顺序。Blocks 组件照这张表画；只有分节组件整块手写的节（审批、运行状态、用量、Skills）不在这里或只登记 custom 块 */
 export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string, BlockMeta>> } = {
   general: {
-    basic: { title: "称呼与时区", desc: "主助手怎么叫你、怎么称呼自己，时间按哪个时区算" },
+    basic: { title: "称呼与时区", desc: "主助手的名字和工作台使用的时区" },
     lang: { title: "语言", custom: true },
     skin: { title: "皮肤", desc: "每台设备自己选；刷新也不闪原生色", custom: true },
   },
@@ -75,11 +78,11 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
   approvals: { policy: { title: "策略", custom: true } },
   models: {
     active: { title: "当前活跃引擎", desc: "全局默认引擎、模型与思考深度，与侧边栏底部选择器同步；留空自动跟随角色与派发默认" },
-    providerDefaults: { title: "各引擎默认模型", desc: "切换引擎或未指定具体模型时默认选用的真实模型与思考深度；留空自动跟随该引擎 CLI 自身配置或目录首项" },
+    providerDefaults: { title: "各引擎默认模型", desc: "设置各引擎的模型和思考深度，也可以在 Codex 下调整 Fast 加速和会话分叉" },
     assistant: { title: "主助手", desc: "主会话专用引擎与模型；留空则自动跟随当前活跃引擎" },
     dispatch: { title: "派发默认", desc: "未设活跃引擎时，派发表单默认使用的引擎、模型与思考深度", adv: true },
     llm: { title: "后台 AI", desc: "分流、摘要、角色匹配这些后台活用的引擎与模型；只显示当前引擎对应的默认模型项", adv: true },
-    precheck: { title: "审批预审", desc: "请求到你之前先判一次风险用的引擎", adv: true },
+    precheck: { title: "审批预审", desc: "审批预审目前固定使用 Codex", adv: true },
   },
   assistant: {
     main: { title: "主助手", desc: "飞书私聊与工作台里的主助手工作方式", models: ["/assistant/provider", "/assistant/model"], names: ["引擎", "模型"] },

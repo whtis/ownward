@@ -259,46 +259,48 @@ fun ObserveScreen(
             }
         },
     ) { padding ->
-        LazyColumn(
-            state = listState,
-            reverseLayout = true,
-            // reverseLayout 默认把不满一屏的内容堆在底部；Top 保持短会话顶对齐，只有滚动起点变成底部
-            verticalArrangement = Arrangement.Top,
-            modifier = Modifier.fillMaxSize().hazeContent(),
-            contentPadding = PaddingValues(
-                top = padding.calculateTopPadding() + 8.dp,
-                bottom = padding.calculateBottomPadding() + 8.dp,
-            ),
-        ) {
-            // reverseLayout：先写的在底部——消息倒序、截断提示写在最后（视觉上在顶部）；key 用正序下标，增量追加时旧项不换位
-            // 连续工具调用折成一组（foldToolRuns，和任务会话同一套）：旁观的是别人正在跑的会话，
-            // 工具流只会更长。这里没有 turn 状态可判，一律按「已执行」收起。
-            items(feed.size, key = { feed[feed.size - 1 - it].index }) { i ->
-                val item = feed[feed.size - 1 - i]
-                FeedRow(item, live = false, client = client, allMsgs = msgs, msgIndex = item.index, readOnlyAsk = true)
-            }
-            if (truncated) {
-                item(key = "truncated") {
-                    Text(
-                        "（长会话已截断前文）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    )
+        ConversationSharing(sessionId ?: taskId.orEmpty(), { msgs.mapIndexedNotNull { idx, msg -> msg.shareLine(idx) } }, padding) {
+            LazyColumn(
+                state = listState,
+                reverseLayout = true,
+                // reverseLayout 默认把不满一屏的内容堆在底部；Top 保持短会话顶对齐，只有滚动起点变成底部
+                verticalArrangement = Arrangement.Top,
+                modifier = Modifier.fillMaxSize().hazeContent(),
+                contentPadding = PaddingValues(
+                    top = padding.calculateTopPadding() + 8.dp,
+                    bottom = padding.calculateBottomPadding() + 8.dp,
+                ),
+            ) {
+                // reverseLayout：先写的在底部——消息倒序、截断提示写在最后（视觉上在顶部）；key 用正序下标，增量追加时旧项不换位
+                // 连续工具调用折成一组（foldToolRuns，和任务会话同一套）：旁观的是别人正在跑的会话，
+                // 工具流只会更长。这里没有 turn 状态可判，一律按「已执行」收起。
+                items(feed.size, key = { feed[feed.size - 1 - it].index }) { i ->
+                    val item = feed[feed.size - 1 - i]
+                    FeedRow(item, live = false, client = client, allMsgs = msgs, msgIndex = item.index, readOnlyAsk = true)
                 }
-            }
-            if (msgs.isEmpty()) {
-                item(key = "empty") {
-                    Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                if (truncated) {
+                    item(key = "truncated") {
                         Text(
-                            when {
-                                !loaded -> "正在载入会话…"
-                                sessionId == null && isTerminal -> "terminal 任务在 Terminal 窗口里跑，还没认领到底层 Claude 会话（稍等）"
-                                else -> "会话暂无内容"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
+                            "（长会话已截断前文）",
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
                         )
+                    }
+                }
+                if (msgs.isEmpty()) {
+                    item(key = "empty") {
+                        Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                when {
+                                    !loaded -> "正在载入会话…"
+                                    sessionId == null && isTerminal -> "terminal 任务在 Terminal 窗口里跑，还没认领到底层 Claude 会话（稍等）"
+                                    else -> "会话暂无内容"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }

@@ -46,7 +46,8 @@ struct RoleHubView: View {
     @State private var fileImporterPresented = false
     @State private var sending = false
     @State private var newEngine: ActiveEngineSpec?
-    @State private var globalEngine: ActiveEngineSpec?
+    @State private var engineState: StateSnapshot?
+    @State private var continued: (taskId: String, engine: ActiveEngineSpec?)?
     @State private var notice: String?
     @FocusState private var focused: Bool
 
@@ -82,15 +83,13 @@ struct RoleHubView: View {
         return r.status != "archived" && (!r.dirs.isEmpty || !r.primaryProject.isEmpty)
     }
 
-    private var defaultEngineLabel: String? {
-        if let ae = globalEngine, !ae.provider.isEmpty {
-            return [ae.model.isEmpty ? ae.provider : ae.model, ae.effort].filter { !$0.isEmpty }.joined(separator: " · ")
-        }
-        if let r = detail?.role, let eng = r.engine, !eng.isEmpty {
-            let model = (r.model?.isEmpty == false) ? r.model! : eng
-            return [model, r.effort ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-        }
-        return nil
+    private var composerEngine: ActiveEngineSpec? {
+        if effectiveMode == .cont { return continued?.taskId == continuable?.id ? continued?.engine : nil }
+        return newEngine ?? roleEngine
+    }
+
+    private var roleEngine: ActiveEngineSpec? {
+        .roleDefault(state: engineState, role: detail?.role)
     }
 
     var body: some View {
@@ -322,7 +321,7 @@ struct RoleHubView: View {
                         Spacer()
                     } else {
                         Spacer()
-                        DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: defaultEngineLabel)
+                        DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: roleEngine?.pickerLabel)
                     }
                 }
                 .padding(.horizontal, 16).padding(.top, 6)
@@ -331,10 +330,13 @@ struct RoleHubView: View {
                     Text(tr("开启独立新会话", "Starts a new session"))
                         .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                     Spacer()
-                    DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: defaultEngineLabel)
+                    DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: roleEngine?.pickerLabel)
                 }
                 .padding(.horizontal, 16).padding(.top, 6)
             }
+            LiveQuotaButton(client: client, engine: composerEngine,
+                            timezone: engineState?.timezone, verifiedSession: effectiveMode == .cont)
+                .padding(.horizontal, 16)
             ComposerBar(
                 text: $input,
                 pendingImages: $pendingImages,
@@ -351,6 +353,19 @@ struct RoleHubView: View {
             )
         }
         .background(.ultraThinMaterial)
+        .poll(id: "role-engine-" + roleId) {
+            let next = try? await client.state()
+            if !Task.isCancelled { engineState = next }
+            return .seconds(60)
+        }
+        .poll(id: effectiveMode == .cont ? continuable?.id : nil) {
+            // 最近列表缺少真实模型和自定义账号标记，续聊时向目标任务核实。
+            if effectiveMode == .cont, let id = continuable?.id {
+                let state = try? await client.devMessages(id: id, tail: 1)
+                if !Task.isCancelled { continued = (id, state?.quotaEngine) }
+            } else { continued = nil }
+            return .seconds(60)
+        }
     }
 
     private func handlePickedFiles(_ urls: [URL]) {
@@ -444,7 +459,6 @@ struct RoleHubView: View {
         loading = true
         defer { loading = false }
         async let d = try? client.roleDetail(id: roleId)
-        async let ae = try? client.activeEngine()
         do {
             sessions = try await client.roleSessions(role: roleId)
             error = nil
@@ -452,6 +466,5 @@ struct RoleHubView: View {
             self.error = error.userMessage
         }
         detail = await d
-        globalEngine = (await ae)?.activeEngine
     }
 }

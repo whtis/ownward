@@ -21,8 +21,8 @@ export function settingItems(schema: SettingsSchema | null | undefined, t: Tr, e
     out.push({
       key: `field:${f.pointer}`, group: "setting", label: fieldLabel(f.pointer, t),
       hint: [t(sec.label), block && block !== sec.label ? t(block) : ""].filter(Boolean).join(" · "),
-      // fieldTexts 第一项是 pointer：单独放 ptr，只在输入以 / 开头时参与匹配（不然「pr」「model」命中一大片）
-      terms: fieldTexts(f, (s) => t(s), en).slice(1).filter(Boolean).join(" "), ptr: f.pointer,
+      // fieldTexts 前两项为 pointer、点分路径，另按输入格式匹配（不然「pr」「model」命中一大片）
+      terms: fieldTexts(f, (s) => t(s), en).slice(2).filter(Boolean).join(" "), ptr: f.pointer,
       target: { route: { tab: "settings", item: at[0], field: f.pointer } },
     });
   }

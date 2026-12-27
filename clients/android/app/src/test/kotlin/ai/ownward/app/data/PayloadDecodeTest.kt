@@ -31,6 +31,7 @@ class PayloadDecodeTest {
 
     @Test fun `state 带时区与 now`() {
         val s = decode<StateSnapshot>("state")
+        assertEquals("claude", s.assistantEngine?.provider)
         assertEquals("Asia/Shanghai", s.timezone)
         assertTrue(s.now.startsWith("2026-11-04T"))
         assertTrue(s.pid > 0)
@@ -62,6 +63,12 @@ class PayloadDecodeTest {
         val one = decode<Decision>("decision")
         assertEquals(pending.id, one.id)
         assertEquals("none", one.rememberLimit)
+    }
+
+    @Test fun forkAndAccountRestrictions() {
+        val state = decode<AgentState>("dev_messages_fork")
+        assertEquals("disabled", state.forkUnavailableReason)
+        assertTrue(state.quotaUnavailable)
     }
 
     @Test fun workSnapshotsShareOrder() {
@@ -115,6 +122,8 @@ class PayloadDecodeTest {
 
     @Test fun `会话 DTO 的 pending：审批带 decisionId policy rememberLimit，提问带 question options`() {
         val st = decode<AgentState>("dev_messages_pending")
+        assertEquals("q-sample", st.messages[0].quoteId)
+        assertEquals(MessageQuote("q-sample", "assistant", "通过测试"), st.messages[1].quote)
         val bash = st.pending.single { it.kind == "bash" }
         assertEquals("20261104-ctap:approval-request", bash.decisionId)
         assertEquals("推到受保护分支 master", bash.policy?.why)
@@ -159,6 +168,8 @@ class PayloadDecodeTest {
         val roles = decode<RolesResponse>("roles")
         assertTrue(roles.roles.any { it.id == "fixture" })
         val a = decode<AssistantState>("assistant")
+        assertEquals(MessageQuote("fixture-1", "user", "预置的一问"), a.messages.single { it.id == "fixture-quote" }.quote)
+        assertEquals("sonnet", a.replyEngine?.model)
         assertTrue(a.messages.any { it.role == "user" && it.text == "契约快照预置的一问" })
         assertTrue(a.messages.any { it.role == "assistant" })
         // 多角色编排阶段 1：mode / activity（样例里还没问过谁 = 空数组）、回话上的 mode=simple

@@ -14,6 +14,8 @@ import { join } from "path";
 import { cfg, ensureDir, expandHome } from "./util.ts";
 
 export const VAULT_ROOT = expandHome(cfg.vault?.root || "~/Documents/ownward-vault");
+// 本地文件授权沿用启动时明确配置的目录。若配置为空，不额外授权兜底路径。
+export const CONFIGURED_VAULT_ROOT = typeof cfg.vault?.root === "string" && cfg.vault.root.trim() ? VAULT_ROOT : undefined;
 
 /** 工作/私人物理分流的开关：配了 workRemoteMatch 才分流，否则所有内容平铺在 root 下。
  *  单人自用不需要分流；只有「公司文档只能取材工作内容」这种需求才打开。 */

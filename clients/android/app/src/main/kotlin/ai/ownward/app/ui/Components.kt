@@ -45,6 +45,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -416,10 +417,10 @@ fun DevMessageRow(
                     shape = RoundedCornerShape(12.dp),
                     color = ownwardColors.Surface2,
                     border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
-                    modifier = Modifier.fillMaxWidth().then(copyOnLongPress { msg.text }),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Box(Modifier.padding(12.dp)) {
-                        MarkdownText(msg.text)
+                        MessageBody(msg.text) { MarkdownText(msg.text) }
                     }
                 }
             }
@@ -430,54 +431,35 @@ fun DevMessageRow(
         RoleNoticeDivider(msg.text)
         return
     }
-    // 每条消息都长按可复制（含 agent 还在输出的那条——见 copyOnLongPress）
-    val copy = copyOnLongPress { msg.text }
+    val line = msg.shareLine(msgIndex)
     when (msg.role) {
-        // ChatGPT 式语法：用户消息是右侧中性灰「请求标签」，助手回复是无气泡直排文档
-        "user" -> Column(
-            Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-            horizontalAlignment = Alignment.End,
-        ) {
-            Surface(shape = RoundedCornerShape(20.dp), color = ownwardColors.UserBubble, modifier = copy) {
-                UserMessageContent(
-                    text = msg.text,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
-            }
-        }
-
-        "assistant" -> Box(Modifier.fillMaxWidth().then(copy).padding(horizontal = 16.dp, vertical = 8.dp)) {
-            MarkdownText(msg.text)
-        }
-
-        "tool" -> ToolRow(name = msg.name ?: "tool", text = msg.text)
-
-        "system" -> if (msg.name == "role-report") {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = ownwardColors.Surface2,
-                border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).then(copy),
-            ) {
-                Box(Modifier.padding(12.dp)) {
-                    MarkdownText(msg.text)
+        "user" -> {
+            val body = remember(msg.text) { parseUserMessage(msg.text).body }
+            MessageBody(body, Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, top = 8.dp), line,
+                source = msg.quoteSource(body), sentQuote = msg.quote) {
+                Surface(shape = RoundedCornerShape(20.dp), color = ownwardColors.UserBubble) {
+                    UserMessageContent(msg.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
                 }
             }
-        } else {
-            Text(
-                msg.text,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth().then(copy).padding(horizontal = 16.dp, vertical = 3.dp),
-            )
         }
-
-        else -> Text( // thinking
-            msg.text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.fillMaxWidth().then(copy).padding(horizontal = 16.dp, vertical = 3.dp),
-        )
+        "assistant" -> MessageBody(msg.text, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), line,
+            source = msg.quoteSource(), sentQuote = msg.quote) {
+            MarkdownText(msg.text)
+        }
+        "tool" -> ToolRow(name = msg.name ?: "tool", text = msg.text)
+        else -> MessageBody(msg.text, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), line) {
+            if (msg.role == "system" && msg.name == "role-report") {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ownwardColors.Surface2,
+                    border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { MarkdownText(msg.text, Modifier.padding(12.dp)) }
+            } else {
+                InlineText(rememberInline(msg.text, plain = true), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
     MsgImages(msg.images, client, alignEnd = msg.role == "user") // 用户消息带附件时，缩略图跟在气泡下、同样靠右
 }
@@ -558,7 +540,7 @@ fun UserMessageContent(
     val parsed = remember(text) { parseUserMessage(text) }
     val hasBody = parsed.body.isNotBlank()
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (parsed.attachments > 0) {
+        if (parsed.attachments > 0) DisableSelection {
             Surface(
                 shape = RoundedCornerShape(6.dp),
                 color = ownwardColors.Surface2,
@@ -584,14 +566,14 @@ fun UserMessageContent(
             }
         }
         if (hasBody) {
-            Text(
-                parsed.body,
+            InlineText(
+                rememberInline(parsed.body, plain = true),
                 style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                 maxLines = maxLines,
                 overflow = overflow,
             )
         }
-        if (parsed.files.isNotEmpty()) {
+        if (parsed.files.isNotEmpty()) DisableSelection {
             UserFileCards(parsed.files)
         }
     }
@@ -801,11 +783,10 @@ fun ToolRow(name: String, text: String, initiallyOpen: Boolean = false, isError:
     Column(
         Modifier
             .fillMaxWidth()
-            .then(copy)
             .let { mod -> if (isError) mod.background(ownwardColors.Danger.copy(alpha = 0.08f)) else mod }
             .padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().then(copy), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "⚙ $name",
                 style = MaterialTheme.typography.bodySmall,
@@ -821,7 +802,7 @@ fun ToolRow(name: String, text: String, initiallyOpen: Boolean = false, isError:
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (open) {
+        if (open) MessageBody(text) {
             Text(
                 text,
                 fontFamily = FontFamily.Monospace,
@@ -961,6 +942,9 @@ fun OwnwardComposer(
     uploadingCount: Int = 0,
     onRemoveUpload: ((String) -> Unit)? = null,
     onPickFiles: (() -> Unit)? = null,
+    quota: ComposerQuota? = null,
+    quoteDraft: QuoteDraft? = null,
+    onClearQuote: (() -> Unit)? = null,
 ) {
     Column(
         Modifier
@@ -986,9 +970,17 @@ fun OwnwardComposer(
                 }
             }
         }
+        if (quota != null) QuotaButton(quota)
         QueuedStrip(queued, onCancelQueued)
+        if (quoteDraft != null) {
+            QuotePreview(quoteDraft.quote, quoteDraft.truncated, onClearQuote, busy)
+            if (input.isNotBlank() && !validQuoteReply(input)) {
+                Text(tr("发送斜杠命令前，请先取消引用", "Remove the quote before sending a slash command"),
+                    style = MaterialTheme.typography.labelSmall, color = ownwardColors.TextDim)
+            }
+        }
         // 斜杠命令补全：只在「整条输入就是一个 / 开头的词」时弹（规则见 Slash.kt）
-        val slashItems = if (canSend) Slash.matches(input, commands) else emptyList()
+        val slashItems = if (canSend && quoteDraft == null) Slash.matches(input, commands) else emptyList()
         SlashMenu(slashItems) { onInput(Slash.accept(it)) }
         if (pendingUploads.isNotEmpty() || uploadingCount > 0) {
             Row(
@@ -1127,10 +1119,11 @@ fun OwnwardComposer(
                         color = ownwardColors.TextDim,
                     )
                 }
-                val sendEnabled = canSend && uploadingCount == 0 && (input.isNotBlank() || pendingImages.isNotEmpty() || pendingUploads.isNotEmpty())
+                val sendEnabled = canSend && uploadingCount == 0 && if (quoteDraft != null) validQuoteReply(input)
+                    else input.isNotBlank() || pendingImages.isNotEmpty() || pendingUploads.isNotEmpty()
                 val mode = when {
                     busy -> "busy"
-                    running && onInterrupt != null && !sendEnabled -> "stop"
+                    running && onInterrupt != null && !sendEnabled && quoteDraft == null -> "stop"
                     else -> "send"
                 }
                 val still = reduceMotion()

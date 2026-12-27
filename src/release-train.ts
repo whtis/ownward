@@ -514,6 +514,14 @@ export const realTrainExecOps: TrainExecOps = {
     }
     const master = gitRun(prodDir, ["rev-parse", "master"]);
     if (!master.ok || !master.stdout) throw new Error("无法解析生产仓库 master 分支");
+    const marker = join(devDir, "data", "staging", "workflow-preview");
+    if (existsSync(marker)) {
+      const preview = readFileSync(marker, "utf8").split(" ")[0];
+      const head = gitRun(devDir, ["rev-parse", "HEAD"]);
+      if (!head.ok || (head.stdout === preview && !gitRun(prodDir, ["merge-base", "--is-ancestor", preview, master.stdout]).ok)) {
+        throw new Error("工作流正在使用预发布，请处理对应的放行卡。若流程已取消，请用 own stage --reset --ref <独立分支> 替换旧预览");
+      }
+    }
     const reset = gitRun(devDir, ["reset", "--hard", master.stdout]);
     if (!reset.ok) throw new Error(`重置 dev 到最新 master 失败：${reset.stderr}`);
     return master.stdout;

@@ -57,6 +57,15 @@ struct ClientWireTests {
         #expect(try wire(OwnwardClient.assistantChooseBody(askId: "mw23gnwb-ij1cm", roleId: "ownward")) == #"{"askId":"mw23gnwb-ij1cm","roleId":"ownward"}"#)
     }
 
+    @Test func 引用作为独立上下文而不改变发送目标和原文() throws {
+        let quote = MessageQuote(messageId: "previous", role: "user", text: "/new")
+        let body = OwnwardClient.assistantSendBody(text: "解释一下", clientMutationId: "m", threadId: "root", quote: quote)
+        #expect(try wire(body) == #"{"clientMutationId":"m","quote":{"messageId":"previous","role":"user","text":"/new"},"text":"解释一下","threadId":"root"}"#)
+        let dev = OwnwardClient.devSendBody(id: "task", text: "解释一下", clientMutationId: "m", quote: quote)
+        #expect(try wire(dev) == #"{"clientMutationId":"m","id":"task","quote":{"messageId":"previous","role":"user","text":"/new"},"text":"解释一下"}"#)
+        #expect(try wire(OwnwardClient.devSendBody(id: "task", text: "/new")) == #"{"id":"task","text":"/new"}"#)
+    }
+
     @Test func 主助手带图片与附件的协议() throws {
         let scope = "draft-11111111-2222-3333-4444-555555555555"
         let body = OwnwardClient.assistantSendBody(

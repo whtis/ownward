@@ -41,6 +41,7 @@ struct PayloadDecodeTests {
     @Test func state带时区与now() throws {
         let s = try Payload.decode("state", as: StateSnapshot.self)
         #expect(s.timezone == "Asia/Shanghai")
+        #expect(s.assistantEngine?.provider == "claude")
         #expect(s.now.hasPrefix("2026-11-04T"))
         #expect(s.pid > 0)
     }
@@ -122,8 +123,16 @@ struct PayloadDecodeTests {
         #expect(thread.thread?.messages.first?.text == "契约快照多问会话的第二问")
     }
 
+    @Test func 会话分叉与账号额度限制() throws {
+        let state = try Payload.decode("dev_messages_fork", as: AgentState.self)
+        #expect(state.forkUnavailableReason == "disabled")
+        #expect(state.quotaUnavailable == true)
+    }
+
     @Test func 会话DTO的pending_审批带decisionId与policy_提问带question与options() throws {
         let st = try Payload.decode("dev_messages_pending", as: AgentState.self)
+        #expect(st.messages.first?.quoteId == "q-sample")
+        #expect(st.messages.dropFirst().first?.quote == MessageQuote(messageId: "q-sample", role: "assistant", text: "通过测试"))
         let bash = try #require(st.pending.first { $0.kind == "bash" })
         #expect(bash.decisionId == "20261104-ctap:approval-request")
         #expect(bash.policy?.why == "推到受保护分支 master")
@@ -169,6 +178,8 @@ struct PayloadDecodeTests {
         let roles = try Payload.decode("roles", as: RolesResponse.self)
         #expect(roles.roles.contains { $0.id == "fixture" })
         let a = try Payload.decode("assistant", as: AssistantState.self)
+        #expect(a.messages.first { $0.id == "fixture-quote" }?.quote == MessageQuote(messageId: "fixture-1", role: "user", text: "预置的一问"))
+        #expect(a.replyEngine?.model == "sonnet")
         #expect(a.messages.contains { $0.role == "user" && $0.text == "契约快照预置的一问" })
         #expect(a.messages.contains { $0.role == "assistant" })
         // 多角色编排阶段 1：mode / activity / 回话上的 mode；ask_user 卡（没答的那张：推荐项、header、多选）

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { codexUsage, fromClaudeUsage, parseCodexUsage, providersUsage, readCodexAuth, windowLabel } from "./provider-usage.ts";
+import { expandCodexHome } from "./sessions/provider-home.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -26,6 +27,8 @@ describe("provider usage windows", () => {
     });
     expect(fromClaudeUsage({ fiveHourPercent: 130 }, NOW)?.windows).toEqual([{ label: "5h", seconds: 18_000, percent: 100 }]);
     expect(fromClaudeUsage(null)).toBeNull();
+    const stamp = new Date(NOW - 300_000).toISOString();
+    expect(fromClaudeUsage({ fiveHourPercent: 46, fetchedAt: stamp }, NOW)?.fetchedAt).toBe(stamp);
   });
 
   test("Codex wham/usage: Pro plan exposes only the weekly window, ordered shortest first", () => {
@@ -72,6 +75,18 @@ describe("provider usage windows", () => {
     expect(usage?.windows).toEqual([{ label: "5h", seconds: 18_000, percent: 5, resetsAt: "2027-01-15T08:00:00.000Z" }]);
     expect(await codexUsage({ readAuth: () => null, fetchJson: async () => { throw new Error("must not fetch without auth"); } })).toBeNull();
     expect(await codexUsage({ readAuth: () => ({ accessToken: "tok" }), fetchJson: async () => { throw new Error("network down"); } })).toBeNull();
+  });
+
+  test("非默认 Codex 额度只标记账号不匹配，不暴露本机路径", async () => {
+    const deps = {
+      readAuth: () => ({ accessToken: "tok" }),
+      fetchJson: async () => ({ rate_limit: { primary_window: { used_percent: 5, limit_window_seconds: 18_000 } } }),
+    };
+    const normal = await codexUsage({ ...deps, home: expandCodexHome("codex") });
+    const alt = await codexUsage({ ...deps, home: expandCodexHome("codex-alt") });
+    expect(normal?.nonDefaultAccount).toBeUndefined();
+    expect(alt?.nonDefaultAccount).toBeTrue();
+    expect(JSON.stringify(alt)).not.toContain("codex-alt");
   });
 
   test("providersUsage answers both providers together and caches each for a minute", async () => {

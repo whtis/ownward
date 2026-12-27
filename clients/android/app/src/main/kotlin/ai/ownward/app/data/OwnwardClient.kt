@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -274,9 +275,14 @@ class OwnwardClient(
         images: List<OutImage> = emptyList(),
         uploadScope: String? = null,
         clientMutationId: String? = null,
+        quote: MessageQuote? = null,
     ): OkMsg =
         post("/api/dev/send", buildJsonObject {
             put("id", id); put("text", text)
+            if (quote != null) {
+                require(id.isNotBlank() && ai.ownward.app.ui.validQuoteReply(text))
+                put("quote", AppJson.encodeToJsonElement(quote))
+            }
             if (images.isNotEmpty()) put("images", buildJsonArray {
                 images.forEach { img ->
                     add(buildJsonObject { put("media_type", img.media_type); put("data", img.data) })
@@ -295,6 +301,13 @@ class OwnwardClient(
 
     suspend fun devInterrupt(id: String): OkMsg =
         post("/api/dev/interrupt", buildJsonObject { put("id", id) })
+
+    suspend fun devFork(id: String): String {
+        val reply = post<DispatchResult>("/api/dev/fork", buildJsonObject { put("id", id) })
+        if (!reply.ok) throw ApiException(200, reply.msg.ifBlank { tr("分叉失败", "Fork failed") })
+        return reply.taskId()?.takeIf { it != id }
+            ?: throw ApiException(200, tr("未收到新会话编号，请先检查会话列表", "Missing new session ID. Check the chat list first."))
+    }
 
     suspend fun devHandoff(
         id: String,
@@ -377,8 +390,9 @@ class OwnwardClient(
         engine: ActiveEngineSpec? = null,
         images: List<OutImage> = emptyList(),
         uploadScope: String? = null,
+        quote: MessageQuote? = null,
     ): AssistantResult =
-        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf, threadId, engine, images, uploadScope))
+        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf, threadId, engine, images, uploadScope, quote))
 
     /** 主助手消息附图 URL 路径 */
     fun assistantImagePath(msgId: String, index: Int): String =

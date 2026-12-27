@@ -2,8 +2,11 @@
 // 整段接管 /api/roles 命名空间：未命中一律显式 404；候选记忆只进 _candidates，promote 保持人工门。
 import { realpathSync, statSync } from "fs";
 import { resolve } from "path";
+import { probeInstalledClis } from "../config/cli-probe.ts";
 import { loadTasks } from "../dispatch.ts";
+import { providerDefaultsFromConfig, resolveEngineSpec, type ResolveEngineInput } from "../engine-router.ts";
 import { isWithin } from "../path-within.ts";
+import type { Role } from "../roles.ts";
 import { DATA, cfg, expandHome, log } from "../util.ts";
 import { json } from "../workbench.ts";
 
@@ -16,12 +19,33 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
   const body = async () => { try { return await req.json(); } catch { return null; } };
   const PM = await import("../project-memory.ts");
 
+  // 角色列表可跨全局引擎切换复用。只预览自动档，手选和实时 activeEngine 由客户端优先展示。
+  // 同一次请求共用派发时的 CLI 探测和默认配置，列表滚动刷新也能命中 probe 自身的缓存。
+  let draftDefaults: ResolveEngineInput | undefined;
+  function draftEngine(role: Role) {
+    if (role.conflict || role.status !== "active") return;
+    try {
+      draftDefaults ??= {
+        dispatchDefaults: cfg.dispatch?.defaults,
+        providerDefaults: providerDefaultsFromConfig(cfg),
+        detectedClis: probeInstalledClis(),
+        fillDefaultCodexModel: true,
+        codexFallbackModel: cfg.llm?.codexModel,
+      };
+      const { providerId, model = "", effort = "" } = resolveEngineSpec({ ...draftDefaults, role });
+      return { provider: providerId, model, effort };
+    } catch {
+      // 旧配置无法派发时仍须能查看角色、修正配置。
+      return undefined;
+    }
+  }
+
   if (req.method === "GET" && p === "/api/roles") {
-    const roles = R.listRoles({ includeArchived: url.searchParams.get("archived") === "1" }).map((r: any) => {
+    const roles = R.listRoles({ includeArchived: url.searchParams.get("archived") === "1" }).map((r) => {
       if (r.conflict || r.status === "archived") return r;
       const projPending = r.type === "project" && r.primaryProject ? PM.countProjectCandidates(r.primaryProject, r.scope) : 0;
       const rolePending = R.countRoleCandidates(r.id);
-      return { ...r, pendingCandidates: projPending + rolePending };
+      return { ...r, draftEngine: draftEngine(r), pendingCandidates: projPending + rolePending };
     });
     return json({
       ok: true, roles, icons: R.ROLE_ICONS, targets: R.PROMOTE_TARGETS,
@@ -135,7 +159,7 @@ export async function routeRoles(req: Request, url: URL): Promise<Response | nul
       : null) as { ok: boolean; candidates?: any[]; msg?: string } | null;
     const PS = r.role.type === "project" && r.role.primaryProject ? await import("../project-status.ts") : null;
     return json({
-      ok: true, role: r.role, candidates: cands.ok ? cands.candidates : [], org,
+      ok: true, role: { ...r.role, draftEngine: draftEngine(r.role) }, candidates: cands.ok ? cands.candidates : [], org,
       projectCandidates: pc?.ok ? pc.candidates : [],
       projectCandidatesMsg: pc && !pc.ok ? pc.msg : "",
       autoDecisions: (() => {

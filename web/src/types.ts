@@ -203,6 +203,8 @@ export interface AssistantTurnControl {
 
 /** GET /api/dev/messages（KernelSessionState + workbench 拼的几项） */
 export interface DevMessages {
+  codexServiceTier?: "priority" | "default";
+  forkUnavailableReason?: string; quotaUnavailable?: boolean; stale?: boolean;
   messages: Msg[]; turnEnds?: { type: string; at: string; commandId?: string; reason?: string }[]; turn: string; alive?: boolean; partial?: string; pending?: PendingItem[]; queued?: QueuedView[];
   backend?: string; providerId?: string; control?: string; resume?: { id: string; tool: string; cmd: string } | null;
   plan?: { text: string; status: string }[]; tokens?: { total?: number; input?: number; output?: number }; model?: string; effort?: string; commands?: string[];
@@ -216,17 +218,18 @@ export interface RepoStatus {
   branch: string; dirty: number; ahead: number; behind: number; statusShort: string; diffStat: string; recentLog: string; isWorktree: boolean;
   gitOk?: boolean; upstream?: boolean; pr?: { number: number; url?: string; state?: string; isDraft?: boolean } | null;
 }
-export interface UsageWindow { label: string; percent: number; resetsAt?: string }
+export interface UsageWindow { group?: string; label: string; percent: number; resetsAt?: string }
 export interface UsageResponse {
   agy?: { status: string; windows: (UsageWindow & { group: string })[]; fetchedAt?: string };
   ok?: boolean;
-  claude?: { windows: UsageWindow[]; plan?: string } | null;
-  codex?: { windows: UsageWindow[]; plan?: string } | null;
+  claude?: { windows: UsageWindow[]; plan?: string; fetchedAt?: string } | null;
+  codex?: { windows: UsageWindow[]; plan?: string; fetchedAt?: string; nonDefaultAccount?: boolean } | null;
 }
 
 /* ============ W2：发起这一侧（＋ 新建 / 派发 / 主助手 / 随便问 / 旁观）用到的形状 ============ */
 /** GET /api/roles 的一个角色（src/roles.ts Role 的子集） */
 export interface RoleView {
+  draftEngine?: { provider: string; model?: string; effort?: string };
   id: string; name: string; description?: string; color?: string; type?: string; origin?: string; status?: string;
   primaryProject?: string; projects?: string[]; dirs?: string[]; conflict?: boolean; mainSession?: boolean; mainTaskId?: string; mainCanDiscard?: boolean;
   engine?: string; model?: string; effort?: string;
@@ -239,6 +242,7 @@ export interface RolePreview {
 }
 /** GET /api/assistant（src/assistant.ts threadState） */
 export interface AssistantMsg {
+  quote?: import("./conversation/reply.ts").MessageQuote;
   id: string; role: "user" | "assistant"; text: string; ts: string; replyTo?: string; threadId?: string; isolated?: true; error?: boolean; reportFor?: string; resolves?: string;
   delivery?: "withdrawn" | "breaker-rejected" | "engine-rejected";
   resendOf?: string;
@@ -296,6 +300,7 @@ export interface AssistantActivity {
 }
 /** 老 daemon 没有 mode / activity：前端一律按「没有」处理（长期会话、没问过谁） */
 export interface AssistantState {
+  replyEngine?: { provider: string; model?: string; effort?: string };
   messages: AssistantMsg[]; name?: string; busy?: string[]; orphans?: string[]; resolvedAsks?: string[];
   /** 已手动收口的卡片：threadKey → archivedAt ISO；若卡片之后有更新的回复/结论则自动复活 */
   archivedThreads?: Record<string, string>;

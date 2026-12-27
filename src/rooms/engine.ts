@@ -58,7 +58,7 @@ export function onRoomEvent(fn: RoomEventListener): () => void {
   return () => { listeners.delete(fn); };
 }
 
-function emitRoomEvent(ev: RoomOutboundEvent): void {
+export function emitRoomEvent(ev: RoomOutboundEvent): void {
   for (const fn of listeners) {
     try { fn(ev); } catch (e) { log(`room listener: ${e instanceof Error ? e.message : e}`); }
   }
@@ -473,6 +473,7 @@ export async function upgradeTaskToRoom(
   if (existing) return existing;
   const task = deps.tasks().find((t) => t.id === taskId);
   if (!task) throw new Error(`找不到任务 ${taskId}`);
+  if (task.workflowAttemptId) throw new Error("研发工作流任务已归属协作室");
   const scope = (task.roleScope ?? "") as Scope;
   const resolved = resolveRoomSeats({
     scope,
@@ -623,6 +624,7 @@ export function resolveHumanMentionTarget(
 export async function ingestRoomEvent(roomId: string, inbound: RoomInboundEvent): Promise<{ room: Room; event?: unknown }> {
   let room = getRoom(roomId, deps.dataRoot);
   if (!room) throw new Error(`找不到协作室 ${roomId}`);
+  if (room.workflowId) throw new Error("请从研发工作流处理当前节点");
   const text = (inbound.text || "").trim();
   if (!text) throw new Error("消息内容不能为空");
   if (room.archived) {
@@ -687,6 +689,7 @@ export function postRoleUpdate(
 ): { room: Room; updatedArtifacts: string[] } {
   const room = getRoom(roomId, deps.dataRoot);
   if (!room) throw new Error(`找不到协作室 ${roomId}`);
+  if (room.workflowId) throw new Error("请从研发工作流处理当前节点");
   const participant = room.participants.find((p) => p.taskId === callerTaskId);
   if (!participant) throw new Error(`当前任务 ${callerTaskId} 不是协作室 ${roomId} 的成员`);
   const summary = input.summary.trim();
@@ -786,6 +789,7 @@ export async function handoffRole(
 ): Promise<{ room: Room; halted?: boolean; delivered?: boolean; msg: string }> {
   let room = getRoom(roomId, deps.dataRoot);
   if (!room) throw new Error(`找不到协作室 ${roomId}`);
+  if (room.workflowId) throw new Error("请从研发工作流处理当前节点");
   const summary = input.summary.trim();
   if (!summary) throw new Error("handoff 需要非空的 summary");
   if (room.archived) {
@@ -999,6 +1003,7 @@ export async function requestRoomDecision(
 ): Promise<{ room: Room; actionId: string }> {
   const room = getRoom(roomId, deps.dataRoot);
   if (!room) throw new Error(`找不到协作室 ${roomId}`);
+  if (room.workflowId) throw new Error("请从研发工作流处理当前节点");
   const fromP = room.participants.find((p) => p.taskId === callerTaskId);
   if (!fromP) throw new Error(`当前任务 ${callerTaskId} 不是协作室 ${roomId} 的成员`);
 
@@ -1115,6 +1120,9 @@ export function updateRoomSettings(
 ): Room {
   const cur = getRoom(roomId, dataRoot);
   if (!cur) throw new Error(`找不到协作室 ${roomId}`);
+  if (cur.workflowId && (patch.autoShipAfterQa !== undefined || patch.status || patch.addRoleId || patch.ensureQa)) {
+    throw new Error("请从研发工作流调整节点");
+  }
   const cap = detectRepoDeliveryCapability(cur.repoDir);
 
   let ensuredQaRole: Role | undefined;
@@ -1217,6 +1225,7 @@ const MAX_TIMELINE_REPORT = 4000;
 export async function sweepRoomTurns(): Promise<number> {
   let touched = 0;
   for (const room of listRooms({ dataRoot: deps.dataRoot })) {
+    if (room.workflowId) continue;
     const runningSeats = room.participants.filter((p) => p.status === "running" && !!p.taskId);
     if (!runningSeats.length) continue;
 

@@ -1,6 +1,8 @@
 package ai.ownward.app.ui
 
 import ai.ownward.app.data.ActiveEngineSpec
+import ai.ownward.app.data.AppJson
+import ai.ownward.app.data.MessageQuote
 import ai.ownward.app.data.AssistantActiveTurn
 import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantMsg
@@ -12,6 +14,7 @@ import ai.ownward.app.data.WorkItem
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 
 // 主助手对话的纯逻辑（不碰 Compose，AssistantModelTest 直接测）：一件事一块（asThreads）、每块的状态、「新结论」、状态条计数与筛选。
 // web/src/assistant/model.ts 的移动端同口径实现，预期表对应 model.test.ts（SELF.md 规则 12）。
@@ -217,9 +220,14 @@ fun assistantSendBody(
     engine: ActiveEngineSpec? = null,
     images: List<OutImage> = emptyList(),
     uploadScope: String? = null,
+    quote: MessageQuote? = null,
 ): kotlinx.serialization.json.JsonObject =
     buildJsonObject {
         put("text", JsonPrimitive(text))
+        if (quote != null) {
+            require(!threadId.isNullOrBlank() && resendOf == null && validQuoteReply(text))
+            put("quote", AppJson.encodeToJsonElement(quote))
+        }
         if (!clientMutationId.isNullOrEmpty()) put("clientMutationId", JsonPrimitive(clientMutationId))
         if (!resendOf.isNullOrEmpty()) put("resendOf", JsonPrimitive(resendOf))
         if (!threadId.isNullOrEmpty()) put("threadId", JsonPrimitive(threadId))
@@ -416,7 +424,7 @@ fun threadBriefTitle(g: AsThread): String {
         }
     }
     val raw = g.user?.text ?: g.items.firstOrNull()?.text ?: ""
-    val rawLine = raw.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    val rawLine = linkLabels(raw.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty())
     val line = if (g.user == null) rawLine.replaceFirst(Regex("^#{1,6}\\s*"), "").trim() else rawLine
     return if (line.length <= 64) line else line.take(63) + "…"
 }
@@ -833,6 +841,7 @@ fun activeTurnCompactSummary(active: AssistantActiveTurn, nowMs: Long = System.c
 internal fun singleHandoffTarget(thread: AsThread, state: AssistantState, action: String?): String? {
     if (action.isNullOrBlank() || state.breaker != null || isThreadArchived(thread, state)) return null
     val turn = thread.turns.lastOrNull() ?: return null
+    if (turn.user?.quote != null) return null
     if (turn.items.none {
             (it.dispatch != null && (turn.user?.id == action || it.resolves == action)) ||
                 (it.roleProposal?.id == action && it.roleProposal.status == "dispatched" && !it.roleProposal.taskId.isNullOrBlank())

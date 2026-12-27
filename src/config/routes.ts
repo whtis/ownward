@@ -37,7 +37,7 @@ export async function routeConfig(req: Request, url: URL, files: SettingsFiles =
   }
   if (req.method === "POST" && (p === "/api/config/validate" || p === "/api/settings/validate")) {
     try {
-      const body = await req.json();
+      const body = await req.json().catch(() => null);
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return json({ error: { code: "INVALID_REQUEST", message: "请求体必须是 JSON 对象" } }, 400);
       }
@@ -54,7 +54,7 @@ export async function routeConfig(req: Request, url: URL, files: SettingsFiles =
     const why = ctx.humanWriteDenial?.() ?? null;
     if (why) return json({ ok: false, error: { code: "HUMAN_ONLY", message: why }, msg: why, errorCode: "HUMAN_ONLY" }, 403);
     try {
-      const body = await req.json();
+      const body = await req.json().catch(() => null);
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return json({ error: { code: "INVALID_REQUEST", message: "请求体必须是 JSON 对象" } }, 400);
       }

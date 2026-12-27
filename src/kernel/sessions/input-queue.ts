@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, u
 import { fsyncSync } from "../../fs-durable.ts";
 import { dirname, join } from "path";
 import { withRunnerFileLock } from "../../runner/durable-journal.ts";
+import { splitMessageQuote } from "../../message-quote.ts";
 import type { DevImage } from "./types.ts";
 
 // 忙时输入队列：agent 在跑时用户发来的消息先存这里，本轮结束合并发出。
@@ -57,7 +58,7 @@ export function mergeQueued(items: QueuedItem[]): { text: string; images: DevIma
 }
 
 export const QUEUE_VIEW = (items: readonly QueuedItem[]): QueuedView[] =>
-  items.map((i) => ({ id: i.id, text: i.text, btw: i.btw, images: i.images.length }));
+  items.map((i) => ({ id: i.id, text: splitMessageQuote(i.text)?.rest ?? i.text, btw: i.btw, images: i.images.length }));
 
 /** 单会话排队上限：正常人排不到这个数，到了多半是客户端在打转，宁可报错也不无声吃掉 */
 export const QUEUE_MAX_ITEMS = 100;

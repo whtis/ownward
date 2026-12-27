@@ -37,7 +37,8 @@ import { assistantCardRoute } from "./notify-target.ts";
 import type { NotifyOptions } from "./notify.ts";
 import { defaultCodexModel } from "./session-options.ts";
 import { roleEngineOf, type RoleProviderId } from "./role-engine.ts";
-import { orgDraftDefault, orgMainTask } from "./org-main.ts";
+import { orgDraftDefault, orgMainTask, orgReplyEngine } from "./org-main.ts";
+import { canReplyWithQuote, matchesQuote, parseMessageQuote, QUOTE_LIMIT, QUOTE_MISMATCH, QUOTE_TEXT_REQUIRED, wrapMessageQuote, type MessageQuote } from "./message-quote.ts";
 import { threadParents } from "./assistant-thread-parents.ts";
 export { threadParents } from "./assistant-thread-parents.ts";
 import { assistantControlTarget, assistantMessageId, assistantBindingFor, assistantSessionBindings, assistantTurnControls, type AssistantControlRequest, type AssistantTurnControl } from "./assistant-control.ts";
@@ -78,6 +79,7 @@ export interface AssistantMsg {
   role: "user" | "assistant";
   text: string;
   ts: string;
+  quote?: MessageQuote;
   cid?: string;               // 客户端去重键：同一句话重试不重复处理
   origin?: AssistantOrigin;   // user 那句从哪来；主助手对它的回话也发回那里（deliver）
   replyTo?: string;           // assistant 回应的是哪句 user
@@ -229,6 +231,28 @@ export function threadInheritedEngine(all: readonly AssistantMsg[], threadId: st
   const prev = all.findLast((m) => !m.divider && m.role === "user" && rootOf(m.id) === targetRoot);
   if (!prev?.engine || prev.engineScope?.startsWith("default:")) return null;
   return { engine: prev.engine, engineScope: prev.engineScope || prev.threadId || prev.id };
+}
+
+/** 和 assistantSend 普通发送共用绑定顺序。无 threadId 时预览独立新话题。 */
+function defaultTurnBinding(all: readonly AssistantMsg[], threadId: string | undefined, isolated: boolean): Pick<AssistantMsg, "engine" | "engineScope"> {
+  const inherited = threadId ? threadInheritedEngine(all, threadId) : null;
+  if (inherited) return inherited;
+  if (sessionModeConfigured()) return isolated ? {} : orgDraftDefault();
+  return cfg.activeEngine?.provider ? { engine: assistantEngine(cfg.activeEngine) } : {};
+}
+
+export function assistantReplyEngine(messages: readonly AssistantMsg[] = [], threadId?: string): AssistantEngine | undefined {
+  try {
+    const root = threadId ? resolveThreadRoot(messages, threadId) : undefined;
+    if (threadId && !root) return undefined;
+    const isolated = !root || !!messages.find(m => m.id === root)?.isolated;
+    const binding = defaultTurnBinding(messages, root, isolated);
+    if (!sessionModeConfigured()) return binding.engine;
+    return orgReplyEngine(root ? { id: root, threadId: root, ...(isolated && { isolated: true }), ...binding } : undefined);
+  } catch {
+    // 缺配置或模型已下线时不猜读数，也不能阻断 /api/state 和会话历史。
+    return undefined;
+  }
 }
 
 /** 老客户端的默认会话仍可复用历史，但不把独立会话当成背景或自动归并的候选。 */
@@ -569,7 +593,7 @@ export function simpleTaskFilter(user: AssistantMsg, all: readonly AssistantMsg[
   const visibleTasks = new Set(visible.map(m => m.dispatch?.taskId || m.roleProposal?.taskId));
   const { taskOwner } = threadParents(all);
   return (task: Pick<WorkTask, "id" | "mainRequestId">) =>
-    visibleTasks.has(task.id) || (!user.isolated && !task.mainRequestId && !taskOwner.has(task.id));
+    visibleTasks.has(task.id) || (!user.isolated && !user.quote && !task.mainRequestId && !taskOwner.has(task.id));
 }
 
 function taskBriefs(allowed: (task: WorkTask) => boolean): TaskBrief[] {
@@ -627,10 +651,10 @@ export function verbatimForLong(plan: Plan, text: string): Plan {
 }
 
 /** 发给界面 / SSE 的消息正文最多这么长：全文留在线程文件和交给角色的指令里，页面上超长的只看开头（评审 W10-S HIGH：别让一句 5 万字把 /api/assistant 与 work 事件撑成几 MB） */
-export const PAYLOAD_TEXT = 4000;
+export const PAYLOAD_TEXT = QUOTE_LIMIT;
 export function clipPayloadText(text: string): string {
   if (text.length <= PAYLOAD_TEXT) return text;
-  return `${text.slice(0, PAYLOAD_TEXT)}\n…（原文共 ${text.length} 字，已完整交给角色，这里只显示开头）`;
+  return `${text.slice(0, PAYLOAD_TEXT).replace(/[\uD800-\uDBFF]$/, "")}\n…（原文共 ${text.length} 字，已完整交给角色，这里只显示开头）`;
 }
 export function clipPayload(m: AssistantMsg): AssistantMsg {
   const text = clipPayloadText(m.text);
@@ -925,9 +949,14 @@ export async function mutateAssistantTurn(request: AssistantControlRequest) {
   return { ok: true as const, msg: response };
 }
 
-export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine, rawUploadScope?: string, reuseUploads?: { uploadScope?: string; uploads?: AssistantUpload[] }, newThread = false): { ok: boolean; id?: string; msg: string; errorCode?: string } {
+export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine, rawUploadScope?: string, reuseUploads?: { uploadScope?: string; uploads?: AssistantUpload[] }, newThread = false, rawQuote?: unknown): { ok: boolean; id?: string; msg: string; errorCode?: string } {
   let t = String(text || "").trim();
   const explicitThread = typeof rawThreadId === "string" ? rawThreadId.trim() : "";
+  const quote = parseMessageQuote(rawQuote);
+  if (rawQuote !== undefined) {
+    if (!canReplyWithQuote(t)) return { ok: false, msg: QUOTE_TEXT_REQUIRED };
+    if (!quote || !explicitThread || newThread || resendOf || answers != null) return { ok: false, msg: QUOTE_MISMATCH };
+  }
   if (newThread && (explicitThread || resendOf || answers != null)) return { ok: false, msg: "新会话不能同时续聊、重发或回答旧问题" };
   const uploadScopeIn = typeof rawUploadScope === "string" ? rawUploadScope.trim() : "";
   const hasRawImages = (Array.isArray(images) && images.length > 0) || reuse.length > 0;
@@ -945,10 +974,19 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   const explicitRoot = explicitThread ? resolveThreadRoot(all, explicitThread) : undefined;
   if (explicitThread && !explicitRoot) return { ok: false, msg: "要续的那张卡片不存在，请刷新后再试" };
   const wrongThread = { ok: false, msg: "这条消息属于另一个会话，请返回原会话操作" };
+  if (quote) {
+    const source = all.find(m => m.id === quote.messageId && !m.divider);
+    if (!source || !matchesQuote(source, quote) || resolveThreadRoot(all, source.id) !== explicitRoot) {
+      return { ok: false, msg: QUOTE_MISMATCH };
+    }
+  }
   const mutationId = cid?.slice(0, 80);
   const dup = mutationId ? all.find((m) => m.role === "user" && m.cid === mutationId) : undefined;
   if (dup) {
     if (newThread !== !!(dup.isolated && !dup.threadId)) return wrongThread;
+    if (!resendOf && (quote || dup.quote) && (t !== dup.text || JSON.stringify(quote) !== JSON.stringify(dup.quote))) {
+      return { ok: false, msg: "消息重试与原内容不一致" };
+    }
     if (explicitRoot && explicitRoot !== resolveThreadRoot(all, dup.id)) return wrongThread;
     return { ok: true, id: dup.id, msg: "已收到" };
   }
@@ -985,6 +1023,8 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   } else if (sourceTurn && (failedSource || sourceTurn.isolated)) {
     threadId = resolveThreadRoot(all, sourceTurn.id);
   }
+  // 明确重发拒收/中断的本轮时，引用取自同一轮已校验的快照。
+  const replyQuote = quote ?? failedSource?.quote;
   const isolated = newThread || !!(threadId && all.find((m) => m.id === threadId)?.isolated);
   if (!origin && sessionModeConfigured()) {
     const incident = getBreakerIncident();
@@ -992,13 +1032,7 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   }
   let engineScope = sourceTurn?.engine && (sourceTurn.engineScope || sourceTurn.threadId || sourceTurn.id);
   if (sourceTurn) engine = sourceTurn.engine;
-  else if (!engine && !origin) {
-    const inherited = threadId ? threadInheritedEngine(all, threadId) : null;
-    if (inherited) ({ engine, engineScope } = inherited);
-    else if (sessionModeConfigured()) {
-      if (!isolated) ({ engine, engineScope } = orgDraftDefault());
-    } else if (cfg.activeEngine?.provider) engine = assistantEngine(cfg.activeEngine);
-  }
+  else if (!engine && !origin) ({ engine, engineScope } = defaultTurnBinding(all, threadId, isolated));
   const id = newId(), saved = saveAssistantImages(id, images);
   if ("msg" in saved) return { ok: false, msg: saved.msg };
   const pics = [...reuse, ...saved.images];
@@ -1025,6 +1059,7 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
     ...(engine && { engine }), ...(engineScope && engineScope !== threadId && { engineScope }),
     ...(pics.length ? { images: pics } : {}),
     ...(finalUploadScope && finalUploads.length ? { uploadScope: finalUploadScope, uploads: finalUploads } : {}),
+    ...(replyQuote && { quote: replyQuote }),
     ...(ans && { answers: ans }), ...(failedSource && { resendOf: failedSource.id }),
   });
   pending.add(m.id);
@@ -1102,7 +1137,7 @@ async function sendToOrgMain(user: AssistantMsg): Promise<void> {
 /** 老路径：一次性 llmJson 分派（prompts/assistant-simple.md）。fallback = 主会话用不了才走到这，回话标 mode: "simple" */
 async function handleSimple(user: AssistantMsg, fallback = false): Promise<void> {
   const roles = roleBriefs(), all = readThread();
-  const visible = filterRoutineShiftNotices(user.isolated ? focusedMessages(all, user.id) : sharedConversationMessages(all));
+  const visible = filterRoutineShiftNotices(user.isolated || user.quote ? focusedMessages(all, user.id) : sharedConversationMessages(all));
   const tasks = taskBriefs(simpleTaskFilter(user, all, visible));
   const curSlice = currentConversationSlice(visible).filter((m) => m.id !== user.id);
   const { rootOf } = threadParents(curSlice);
@@ -1140,7 +1175,7 @@ ${cardsSummary || "（无）"}
 ## 最近几句对话
 ${history || "（无）"}
 
-## 用户这句话${user.threadId ? `（用户在续卡片 threadId=${user.threadId}）` : ""}
+${wrapMessageQuote(user.quote)}## 用户这句话${user.threadId ? `（用户在续卡片 threadId=${user.threadId}）` : ""}
 ${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.images.length} 张图：派新任务或追加时会原样转给接手的角色。你看不到图，别猜图里是什么；要用到图就派出去或追加，不要直接回答。）` : ""}${user.uploads?.length ? `\n\n（用户附了 ${user.uploads.length} 个文件：${user.uploads.map((f) => f.name).join("、")}。派新任务或追加时会把文件路径与目录授权一并转给接手的角色。）` : ""}`;
   let raw: RawDecision | null = null;
   try {

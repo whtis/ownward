@@ -5,7 +5,9 @@
 //   codebuddy → `codebuddy --help`（Currently supported 与 --effort）+ `~/.codebuddy/settings.json`（仅在 enabled 时探测）
 //   agy       → `agy models`（TSV 模型族与思考深度）+ `~/.gemini/antigravity-cli/settings.json`（仅在 enabled 时探测）
 //   pi        → `pi --list-models`（provider/model 与 thinking/images）+ `~/.pi/agent/settings.json`（仅在 enabled 时探测）
-import { CODEX_EFFORTS, probeCodexCatalog, readCodexCliDefaults, resetCodexCatalogCache, type CodexCatalog } from "./codex-catalog.ts";
+import { join } from "path";
+import { homedir } from "os";
+import { codexServiceTier, type CodexServiceTier, CODEX_EFFORTS, probeCodexCatalog, readCodexCliDefaults, resetCodexCatalogCache, type CodexCatalog } from "./codex-catalog.ts";
 import { claudeAdditionalModels, claudeCliDefaults, claudeSettingsModels, codebuddyCliDefaults, probeCliHelp, resetCliHelpCache } from "./cli-catalog.ts";
 import { AGY_EFFORTS, probeAgyCatalog, readAgyCliDefaults, resetAgyCatalogCache, type AgyCatalog } from "./agy-catalog.ts";
 import { PI_EFFORTS, probePiCatalog, readPiCliDefaults, resetPiCatalogCache, type PiCatalog } from "./pi-catalog.ts";
@@ -59,6 +61,8 @@ export interface ProviderCatalog {
     label: string; source: CodexCatalog["source"]; fetchedAt: string | null; reason?: string;
     defaultModel: string; defaultEffort: string; handoffModel: string; handoffEffort: string;
     cliDefault: CliDefault;
+    /** 新任务默认请求档。已有线程以 thread_settings_applied 为准，模型能力另见 models[].fast。 */
+    serviceTier: { preference: "auto" | CodexServiceTier; cli: CodexServiceTier | null; effective: CodexServiceTier | null; source: "cli" | "ownward" };
     models: { slug: string; displayName: string; description: string; efforts: readonly string[]; defaultEffort: string; fast: { name: string; description: string } | null; contextWindow: number | null }[];
   };
 }
@@ -115,6 +119,13 @@ const providerCommand = (id: "claude-code" | "codex" | "codebuddy" | "agy" | "pi
   return Array.isArray(raw) && raw.length && raw.every((x) => typeof x === "string" && x) ? [...raw] : [fallback];
 };
 
+/** CLI 失败信息可能逐字回显带密钥的启动参数。API 仅保留停用原因和数字退出码。 */
+function publicProbeReason(reason?: string): string {
+  if (reason && /^providers\.[a-z-]+\.enabled 未开启，未探测 CLI$/.test(reason)) return reason;
+  const code = /退出码 (-?\d{1,3})\b/.exec(reason ?? "")?.[1];
+  return code ? `模型目录探测失败（退出码 ${code}），请检查 CLI 启动命令` : "模型目录探测失败，请检查 CLI 安装与启动命令";
+}
+
 /** Claude：档位与别名来自 `claude --help`，自定义/账号型号来自 `~/.claude.json` 与 `~/.claude/settings.json` */
 async function claudeCatalog(force: boolean): Promise<CliProviderCatalog> {
   if (cfg.providers?.["claude-code"]?.enabled === false) {
@@ -167,7 +178,7 @@ async function claudeCatalog(force: boolean): Promise<CliProviderCatalog> {
     handoffModel: defaultModel,
     handoffEffort: defaultEffort,
     source,
-    ...(!probe.ok ? { reason: probe.reason } : {}),
+    ...(!probe.ok ? { reason: publicProbeReason(probe.reason) } : {}),
     ...(Object.keys(modelInfo).length ? { modelInfo } : {}),
     cliDefault,
   };
@@ -180,7 +191,7 @@ async function codebuddyCatalog(force: boolean): Promise<CliProviderCatalog> {
   const probe = await probeCliHelp(providerCommand("codebuddy", "codebuddy"), { force });
   const cliDefault = codebuddyCliDefaults();
   if (!probe.ok) {
-    return { ...CODEBUDDY_CAPABILITY, source: "unavailable", reason: probe.reason, cliDefault };
+    return { ...CODEBUDDY_CAPABILITY, source: "unavailable", reason: publicProbeReason(probe.reason), cliDefault };
   }
   const efforts = probe.efforts.length ? probe.efforts : CODEBUDDY_CAPABILITY.efforts;
   const { defaultModel, defaultEffort } = resolveProviderDefault({
@@ -230,7 +241,7 @@ async function agyCatalog(force: boolean): Promise<AgyProviderCatalog> {
     handoffModel: defaultModel,
     handoffEffort: defaultEffort,
     source: cat.source,
-    ...(cat.reason ? { reason: cat.reason } : {}),
+    ...(cat.reason ? { reason: publicProbeReason(cat.reason) } : {}),
     cliDefault,
     modelEfforts,
     modelInfo,
@@ -272,7 +283,7 @@ async function piCatalog(force: boolean): Promise<CliProviderCatalog> {
     handoffModel: defaultModel,
     handoffEffort: defaultEffort,
     source: cat.source,
-    ...(cat.reason ? { reason: cat.reason } : {}),
+    ...(cat.reason ? { reason: publicProbeReason(cat.reason) } : {}),
     ...(Object.keys(modelInfo).length ? { modelInfo } : {}),
     ...(Object.keys(modelEfforts).length ? { modelEfforts } : {}),
     cliDefault,
@@ -297,6 +308,9 @@ export async function providerCatalog(options: { force?: boolean } = {}): Promis
     piCatalog(force),
   ]);
   const codexCli = readCodexCliDefaults();
+  // 默认 Runner 任务会清除继承的 CODEX_HOME。显式指定 providerHome 的线程另读自己的 rollout。
+  const cliTier = readCodexCliDefaults({ home: join(process.env.HOME || homedir(), ".codex") }).serviceTier ?? null;
+  const tierOverride = codexServiceTier(cfg.providers?.codex?.serviceTier);
   const codexSlugs = codex.models.map((m) => m.slug);
   const { defaultModel: codexDefault, defaultEffort: codexDefaultEffort } = !codexEnabled
     ? { defaultModel: "", defaultEffort: "" }
@@ -326,11 +340,12 @@ export async function providerCatalog(options: { force?: boolean } = {}): Promis
       label: "Codex",
       source: codex.source,
       fetchedAt: codex.fetchedAt,
-      ...(codex.reason ? { reason: codex.reason } : {}),
+      ...(codex.reason ? { reason: publicProbeReason(codex.reason) } : {}),
       defaultModel: codexDefault,
       defaultEffort: codexDefaultEffort,
       handoffModel: codexDefault,
       handoffEffort: codexDefaultEffort,
+      serviceTier: { preference: tierOverride ?? "auto", cli: cliTier, effective: tierOverride ?? cliTier, source: tierOverride ? "ownward" : "cli" },
       cliDefault: { ...(codexCli.model ? { model: codexCli.model } : {}), ...(codexCli.effort ? { effort: codexCli.effort } : {}) },
       models: codex.models.map((m) => ({
         slug: m.slug,

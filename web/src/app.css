@@ -734,34 +734,11 @@ html:not([data-theme="light"]) .nx-sb-matter[data-on="true"] .nx-sb-matter-m[dat
   background: var(--attention); color: var(--text-inverse); font: 600 9.5px/15px var(--font-ui); text-align: center; font-variant-numeric: tabular-nums;
 }
 
-/* 下拉即额度归属。窗口标签和数字成对换行，色条只辅助读数。 */
-.nx-quota, .nx-connection {
+.nx-default-engine, .nx-connection {
   display: flex; align-items: center; color: var(--text-secondary);
   font: 400 11px/1.35 var(--font-ui); font-variant-numeric: tabular-nums;
 }
-.nx-quota { gap: 4px; padding-right: 8px; }
-.nx-quota-label { display: flex; flex-wrap: wrap; column-gap: 3px; flex: 1 0 4em; word-break: keep-all; }
-.nx-quota-values { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 8px; min-width: 0; }
-.nx-quota-window {
-  position: relative; padding-bottom: 5px; display: flex; flex-wrap: wrap; align-items: baseline;
-  justify-content: space-between; column-gap: 3px; min-width: 4em; overflow-wrap: anywhere;
-}
-.nx-quota-window b { color: var(--text-primary); font-weight: 600; white-space: nowrap; }
-.nx-quota-bar { position: absolute; inset: auto 0 0; height: 3px; border-radius: 2px; background: var(--border-default); overflow: hidden; }
-.nx-quota-bar i { display: block; height: 100%; background: var(--text-tertiary); }
-
-/* AGY 两组同名窗口，各占一行，窄轨按组竖排。 */
-.nx-quota:has(.nx-agy-groups) { flex-wrap: wrap; }
-.nx-agy-groups, .nx-agy-detail { display: grid; width: 100%; gap: 6px; font-variant-numeric: tabular-nums; }
-.nx-agy-groups { padding-left: 8px; }
-.nx-agy-groups .nx-quota-window { width: 4.6em; }
-.nx-agy-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
-.nx-agy-group > :first-child { flex: 1; color: var(--text-secondary); }
-.nx-agy-detail .nx-agy-group { display: grid; gap: 2px; }
-.nx-slim-rail .nx-quota:has(.nx-agy-groups) .nx-quota-label > :first-child { display: none; }
-.nx-slim-rail .nx-agy-groups { padding: 0; }
-.nx-slim-rail .nx-agy-group > :first-child { max-width: 100%; overflow-wrap: normal; }
-.nx-slim-rail .nx-agy-group { flex-direction: column; align-items: center; }
+.nx-default-engine { justify-content: space-between; padding: 0 4px 0 10px; gap: 4px; }
 
 /* 工作台事件流独立于会话运行状态，不能复用会话的脉冲点。 */
 .nx-connection { margin-right: 8px; flex-wrap: wrap; justify-content: flex-end; column-gap: 3px; }
@@ -770,15 +747,11 @@ html:not([data-theme="light"]) .nx-sb-matter[data-on="true"] .nx-sb-matter-m[dat
 .nx-connection[data-tone="warn"] .nx-connection-name::before { background: var(--warning); }
 .nx-connection[data-tone="bad"] .nx-connection-name::before { background: var(--danger); }
 .nx-connection[data-tone="bad"] { color: var(--danger); }
-.nx-slim-rail .nx-quota, .nx-slim-rail .nx-connection {
+.nx-slim-rail .nx-default-engine, .nx-slim-rail .nx-connection {
   flex: none; flex-direction: column; width: 100%; margin: 0; padding: 0;
   gap: 2px; text-align: center; text-wrap: balance; font-size: 10.5px; overflow-wrap: anywhere;
 }
 .nx-slim-rail .nx-connection-name { text-align: center; }
-.nx-slim-rail .nx-quota-label, .nx-slim-rail .nx-quota-values { flex: none; justify-content: center; }
-.nx-slim-rail .nx-quota-window { width: 100%; justify-content: center; column-gap: 2px; }
-.nx-slim-rail .nx-quota-values { width: 100%; }
-
 /* ============ 桌面圆角主舞台表面 ============ */
 .nx-stage {
   display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;

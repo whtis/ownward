@@ -1,3 +1,4 @@
+import { workflowStartFields } from "../../agent-tools.ts";
 import { createHash } from "crypto";
 import { isAbsolute } from "path";
 import { parseAskOptionLabel } from "../../ask-questions.ts";
@@ -16,7 +17,7 @@ export type AgyAccess = "standard" | "bypass";
 export type AgyImage = { mediaType: string; blob: RunnerAttachmentRef };
 export type AgyMaterializedImage = { mediaType: string; data: string };
 export type AgySessionOptions = { access: AgyAccess; extraDirs: string[]; model?: string; effort?: AgyEffort };
-export type AgyStartInput = { text: string; cwd: string; images: AgyImage[]; options: AgySessionOptions };
+export type AgyStartInput = { workflowAttemptId?: string; text: string; cwd: string; images: AgyImage[]; options: AgySessionOptions };
 export type AgySendInput = { text: string; images: AgyImage[]; cwd?: string; options?: AgySessionOptions; nativeRef?: string };
 export type AgyApprovalInput = { targetRunId: string; response: "allow" | "deny"; updatedInput?: Record<string, unknown>; message?: string; remember?: "session" | "global" | null };
 export type AgySetOptionsInput = { model?: string; effort?: AgyEffort | null };
@@ -78,13 +79,13 @@ export function withAgyOptions(options: AgySessionOptions, patch: AgySetOptionsI
 
 export function parseAgyStartInput(input: string): AgyStartInput {
   const raw = JSON.parse(input) as unknown;
-  if (!plain(raw)) throw new Error("Agy start input 非法"); exact(raw, ["text", "cwd", "images", "options", "forkFrom"], "Agy start input");
+  if (!plain(raw)) throw new Error("Agy start input 非法"); exact(raw, ["text", "cwd", "images", "options", "forkFrom", "workflowAttemptId"], "Agy start input");
   if (raw.forkFrom !== undefined) {
     const err = new Error("Antigravity Provider 暂不支持会话分叉");
     (err as any).code = "PROVIDER_CAPABILITY_UNSUPPORTED";
     throw err;
   }
-  return { text: text(raw.text, "text"), cwd: absolute(raw.cwd, "cwd"), images: parseImages(raw.images), options: parseAgyOptions(raw.options) };
+  return { ...workflowStartFields(raw), text: text(raw.text, "text"), cwd: absolute(raw.cwd, "cwd"), images: parseImages(raw.images), options: parseAgyOptions(raw.options) };
 }
 
 export function parseAgySendInput(input: string): AgySendInput {

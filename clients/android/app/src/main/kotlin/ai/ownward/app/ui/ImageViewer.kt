@@ -465,12 +465,29 @@ private suspend fun shareImage(context: Context, model: Any, auth: Pair<String, 
             kind = "image/png" to "png"
             android.graphics.BitmapFactory.decodeByteArray(data, 0, data.size)?.toPng() ?: return@withContext null
         }
-        val dir = File(context.cacheDir, "shared_images").apply { mkdirs() }
-        // 上一轮分享留下的文件：一小时前的清掉（刚分享出去的接收方可能还在读，不立刻删）
-        dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 3_600_000 }?.forEach { it.delete() }
-        File(dir, "ownward-${System.currentTimeMillis()}.${kind.second}").apply { writeBytes(out) } to kind.first
+        shareImageFile(context, kind.second).apply { writeBytes(out) } to kind.first
     } ?: return false
-    val (f, mime) = file
+    launchImageShare(context, file.first, file.second)
+    return true
+}
+
+internal suspend fun shareCardImage(context: Context, image: Bitmap) {
+    val file = withContext(Dispatchers.IO) {
+        shareImageFile(context, "png").apply {
+            outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        }
+    }
+    launchImageShare(context, file, "image/png")
+}
+
+private fun shareImageFile(context: Context, extension: String): File {
+    val dir = File(context.cacheDir, "shared_images").apply { mkdirs() }
+    // 接收方可能还在读，下一次分享时再清理一小时前的临时图。
+    dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 3_600_000 }?.forEach { it.delete() }
+    return File.createTempFile("ownward-", ".$extension", dir)
+}
+
+private fun launchImageShare(context: Context, f: File, mime: String) {
     val uri = FileProvider.getUriForFile(context, BuildConfig.APPLICATION_ID + ".fileprovider", f)
     val send = Intent(Intent.ACTION_SEND).apply {
         type = mime
@@ -479,7 +496,6 @@ private suspend fun shareImage(context: Context, model: Any, auth: Pair<String, 
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     context.startActivity(Intent.createChooser(send, tr("分享图片", "Share image")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    return true
 }
 
 private fun Bitmap.toPng(): ByteArray = ByteArrayOutputStream().also { compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()

@@ -18,17 +18,19 @@ import {
 } from "./protocol.ts";
 
 // ACP 1.5 的顶层 --settings 不传入 acp。--cli_dir_name 只换 CLI 设置/日志目录，登录、对话仍在原 app data。
-function noShellCliSettings(dataRoot: string, cliRoot: string): string {
+function noShellCliSettings(dataRoot: string, cliRoot: string, workflow = false): string {
   let base: Record<string, any> = {};
   try { base = JSON.parse(readFileSync(join(cliRoot, "settings.json"), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (workflow) base = {}; // 节点不继承本地插件、自定义 MCP 和权限白名单
   const permissions = base.permissions ?? {};
   const guarded = ["command(*)", "write_file(*)"];
   // Ownward 自身受鉴权且按 kind 过滤的 /mcp/agent 工具在审批策略里恒放行；
   // 即使本机 settings.json 未配置 permissions.allow，也在 noShell 隔离配置里预放行 mcp(ownward/*)，
   // 避免 list_roles / dispatch_task 等编排工具每次多走一轮 1s 级审批往返；原生命令、写文件与第三方 MCP 保持严拦。
   const allow: string[] = (permissions.allow ?? []).filter((rule: string) => !/^(command|write_file)\(/.test(rule) && (!rule.startsWith("mcp(") || rule.startsWith("mcp(ownward/")));
-  if (!allow.includes("mcp(ownward/*)")) allow.push("mcp(ownward/*)");
+  const ownward = workflow ? "mcp(ownward/workflow_files)" : "mcp(ownward/*)";
+  if (!allow.includes(ownward)) allow.push(ownward);
   const settings = { ...base, toolPermission: "strict", permissions: {
     ...permissions,
     allow,
@@ -123,6 +125,7 @@ type Turn = {
 type AgySession = {
   sessionId: string;
   noShell?: boolean;
+  workflowAttemptId?: string;
   cwd: string;
   options: AgySessionOptions;
   nativeRef?: string;
@@ -431,6 +434,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       });
     }
     const session = this.makeSession(command.sessionId, parsed.cwd, parsed.options);
+    session.workflowAttemptId = parsed.workflowAttemptId;
     this.sessions.set(command.sessionId, session);
     yield* this.runTurn(session, command, parsed.text, this.materializeImages(parsed.images));
   }
@@ -547,7 +551,7 @@ export class AgyRunnerProvider implements RunnerProvider {
         this.flushAssistantSegment(session, turn, []);
         res = await this.rpc(session, "session/prompt", {
           sessionId: session.nativeRef!,
-          prompt: agyPromptBlocks(noShellRecoveryPrompt(allNoShellDenied), []),
+          prompt: agyPromptBlocks(session.workflowAttemptId ? "当前工作流仅允许 workflow_files，请使用此工具或说明阻塞原因。" : noShellRecoveryPrompt(allNoShellDenied), []),
         });
         mergedUsage = mergePromptUsage(mergedUsage, res?.usage);
       }
@@ -629,7 +633,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       turn.queue.push(this.event(turn.command, "started", session.nativeRef ? { nativeRef: session.nativeRef } : {}));
     }
 
-    const ownwardMcp = readAgyAgentTools(this.options.dataRoot, session.sessionId)?.mcpServers ?? [];
+    const ownwardMcp = readAgyAgentTools(this.options.dataRoot, session.sessionId, session.workflowAttemptId)?.mcpServers ?? [];
     const seenMcp = new Set(ownwardMcp.map((s) => s.name));
     const mcpServers: AgyMcpServer[] = [
       ...ownwardMcp,
@@ -862,7 +866,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     for (const key of Object.keys(cleanEnv)) {
       if (key.startsWith("ANTIGRAVITY_") || key.startsWith("CLAUDE_CODE_") || key.startsWith("CODEBUDDY_")) delete cleanEnv[key];
     }
-    const agentTools = readAgyAgentTools(this.options.dataRoot, session.sessionId);
+    const agentTools = readAgyAgentTools(this.options.dataRoot, session.sessionId, session.workflowAttemptId);
     if (agentTools) Object.assign(cleanEnv, agentTools.env);
     session.initialized = false;
     session.acpLoadedRef = undefined;
@@ -876,7 +880,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       const args = buildAgyAcpArgs(this.agyCommand, session.noShell ? { access: "standard", extraDirs: [] } : session.options);
       if (session.noShell) {
         const cliRoot = join(cleanEnv.HOME || homedir(), ".gemini", "antigravity-cli");
-        cliDir = noShellCliSettings(this.options.dataRoot!, cliRoot);
+        cliDir = noShellCliSettings(this.options.dataRoot!, cliRoot, !!session.workflowAttemptId);
         args.push("--cli_dir_name", relative(cliRoot, cliDir));
       }
       proc = Bun.spawn(resolveSpawnCommand(args, { env: cleanEnv }), {
@@ -1026,7 +1030,8 @@ export class AgyRunnerProvider implements RunnerProvider {
     const tcName = (typeof tc.name === "string" && tc.name.trim()) ? tc.name : (tcId ? turn.toolNames.get(tcId) : undefined);
     const normalized = normalizeAgyToolCall(tcName, tc.args ?? tc.rawInput, tc.kind);
     // 受限主会话只把读工具、用户提问和 Ownward MCP 交给正常审批。未知原生工具与外部 MCP 不能成为旁路。
-    if (session.noShell && !normalized.toolName.startsWith("mcp__ownward__") &&
+    if (session.workflowAttemptId ? normalized.toolName !== "mcp__ownward__workflow_files"
+      : session.noShell && !normalized.toolName.startsWith("mcp__ownward__") &&
         !["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "AskUserQuestion"].includes(normalized.toolName)) {
       turn.noShellDeniedTools.push(normalized.toolName);
       turn.recoveredAfterNoShellDeny = false;

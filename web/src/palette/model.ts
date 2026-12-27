@@ -1,7 +1,7 @@
 // ⌘K：本地命令与工作项即时过滤。全文逐消息展示，和按最近活动排列的事项分开。
 // 2026-11-09 加「设置项」：单个设置（输「评审」直达「跳过的段」），数据由 settings-index.ts 在面板打开后懒加载，
 // 设置项单独限 5 条、排在一件事后面（评审 M1：「派发」「模型」「启用」这类词能命中几十个设置项，曾把一件事全挤出前 20）；
-// 输入不到 2 个字不列；terms 是不显示、只参与匹配的字（选项名、分组名、英文译文），pointer 只在输入以 / 开头时参与匹配。
+// 输入不到 2 个字不列；terms 是不显示、只参与匹配的字（选项名、分组名、英文译文），路径按 / 开头或带点的键名参与匹配。
 import type { SearchHit, VerticalNavItem, WorkItem } from "../types.ts";
 import { noteRelPath, noteRoute } from "../notes/path.ts";
 import { TODAY_CALENDAR, type Route } from "../route.ts";
@@ -61,7 +61,7 @@ export function filterLocal(items: readonly PalItem[], q: string): PalItem[] {
     let n = 0;
     return items.filter((x) => x.group !== "setting" && (x.group !== "item" || n++ < 8)).slice(0, 20);
   }
-  const hit = (x: PalItem) => `${x.label} ${x.hint} ${x.terms || ""} ${s.startsWith("/") ? x.ptr || "" : ""}`.toLowerCase().includes(s);
+  const hit = (x: PalItem) => `${x.label} ${x.hint} ${x.terms || ""} ${s.startsWith("/") ? x.ptr || "" : s.includes(".") ? x.ptr?.slice(1).replaceAll("/", ".") || "" : ""}`.toLowerCase().includes(s);
   const sets = s.length >= 2 ? items.filter((x) => x.group === "setting" && hit(x)).slice(0, MAX_SETTING_HITS) : [];
   return [...items.filter((x) => x.group !== "setting" && hit(x)).slice(0, 20 - sets.length), ...sets];
 }

@@ -25,6 +25,7 @@ type PendingApproval = { requestId: string; runId: string; input: Record<string,
 type StreamUsageState = { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; output_tokens?: number };
 type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; deltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout>; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; streamMsgId?: string; streamModel?: string; streamUsage?: StreamUsageState; lastAssistantUsagePositive?: boolean; toolNames?: Map<string, string>; toolPaths?: Map<string, string>; verifyCmds?: Map<string, string> /* tool_use_id → 验证类 Bash 命令：结果回来时按 is_error 给出可信的通过/失败 */; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean; keepProcess?: boolean /* 挂起的 turn 被新消息接走：收尾但不杀 CLI，后台任务留给下一轮 */ };
 type ClaudeSession = {
+  workflowAttemptId?: string;
   sessionId: string; cwd: string; options: ClaudeSessionOptions; nativeRef?: string; proc?: Bun.Subprocess; generation: number;
   /** 分叉来源：拿到自己的 init session_id 之前每次 spawn 都带 --resume <forkFrom> --fork-session；init 回来即清 */
   forkFrom?: string;
@@ -170,7 +171,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
   private async *start(command: RunnerCommandRecord, input: string): AsyncIterable<EventInput> {
     const parsed = parseClaudeStartInput(input), existing = this.sessions.get(command.sessionId);
     if (existing) { await this.awaitTerminalCleanup(existing); await existing.mutex.run(async () => { if (existing.turn || existing.operation) throw providerError("PROVIDER_SESSION_BUSY", "Claude session 正在执行"); await this.stopProcess(existing, false); }); }
-    const session = this.makeSession(command.sessionId, parsed.cwd, parsed.options); session.forkFrom = parsed.forkFrom; this.sessions.set(command.sessionId, session);
+    const session = this.makeSession(command.sessionId, parsed.cwd, parsed.options); session.workflowAttemptId = parsed.workflowAttemptId; session.forkFrom = parsed.forkFrom; this.sessions.set(command.sessionId, session);
     if (parsed.forkFrom) yield* this.awaitForkOrigin(command, parsed.forkFrom);
     yield* this.runTurn(session, command, claudeUserFrame(parsed.text, this.materializeImages(parsed.images)));
   }
@@ -347,7 +348,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     if(session.options.effort&&!supportsEffort){this.metrics.effortUnsupported++;throw providerError("PROVIDER_CAPABILITY_UNSUPPORTED",capability.state==="failed"?`${this.id} CLI 无法确认 --effort 支持，已拒绝启动`:`${this.id} CLI 不支持 --effort，已拒绝启动`);}
     const supportsPermissionPromptTool=capability.state!=="ready"||capability.permissionPromptTool;
     // 角色主会话的工具（agent-tools.ts）：只有带这份授权文件的会话才加，其余会话参数不变
-    const agentTools = readAgentTools(this.options.dataRoot, session.sessionId, this.id);
+    const agentTools = readAgentTools(this.options.dataRoot, session.sessionId, this.id, session.workflowAttemptId);
     const spawnEnv = { ...cleanEnv, ...agentTools?.env };
     const fullArgs = resolveSpawnCommand([...buildClaudeProviderArgs(this.claudeCommand, session.options, session.nativeRef,supportsEffort,supportsPermissionPromptTool,session.nativeRef?undefined:session.forkFrom), ...(agentTools?.args ?? [])], { env: spawnEnv });
     let proc: Bun.Subprocess; try { proc = Bun.spawn(fullArgs, { cwd: session.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: spawnEnv }); } catch { throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Claude CLI"); }
@@ -429,6 +430,14 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     if (raw.type === "control_request" && plain(raw.request) && raw.request.subtype === "can_use_tool") {
       const requestId = typeof raw.request_id === "string" ? raw.request_id : ""; if (!requestId) return this.failTurn(session, "provider_protocol_error", "Claude approval request 缺 request_id");
       const toolName = typeof raw.request.tool_name === "string" ? raw.request.tool_name : typeof raw.request.toolName === "string" ? raw.request.toolName : "", toolInput = plain(raw.request.input) ? structuredClone(raw.request.input) : {};
+      if (session.workflowAttemptId && toolName !== "mcp__ownward__workflow_files") {
+        // 即使 CLI 仍发出原生工具请求，也不进入可由全局规则放行的通用审批链。
+        const response = { behavior: "deny", message: "工作流仅允许 workflow_files" };
+        if (!this.write(session, JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: requestId, response } }) + "\n")) {
+          this.failTurn(session, "provider_protocol_error", "无法拒绝工作流外工具请求");
+        }
+        return;
+      }
       session.pending.set(requestId, { requestId, runId: command.runId, input: toolInput, reserved: false });
       const question = toolName === "AskUserQuestion", first = question && Array.isArray((toolInput as any).questions) ? (toolInput as any).questions[0] : undefined;
       const normalized = question ? { kind: "question", question: typeof first?.question === "string" ? first.question : "Agent 请求用户输入", options: Array.isArray(first?.options) ? first.options.map((option: any) => typeof option?.label === "string" ? option.label : "").filter(Boolean).slice(0, 20) : [] } : { kind: "tool", toolName, input: toolInput };

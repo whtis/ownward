@@ -19,6 +19,8 @@ export interface ArchivedSessionProvenance {
 
 export interface SessionRecord {
   id: string;
+  /** 工作流节点只接收调度器首轮输入，不能接力、转为普通会话或共享原生会话。 */
+  workflowAttemptId?: string;
   providerId: SessionProviderId;
   providerHome?: string;
   nativeRef: string | null;
@@ -53,6 +55,7 @@ export interface SessionRecord {
 
 export interface SessionCreateOptions {
   taskId: string;
+  workflowAttemptId?: string;
   providerId: SessionProviderId;
   cwd: string;
   control?: SessionRecord["control"];
@@ -102,6 +105,7 @@ function normalizeRecord(raw: unknown, index: number): SessionRecord {
   if(r.providerId==="codex"&&((r.nativeRef!==null&&!codexRef(r.nativeRef))||(r.previousRefs??[]).some((ref:unknown)=>!codexRef(ref))))throw new SessionRepositoryError(`session ${r.id} Codex nativeRef 非法`);
   if (typeof r.cwd !== "string" || !isAbsolute(r.cwd)) throw new SessionRepositoryError(`session ${r.id} cwd 必须是绝对路径`);
   if (r.control !== "ownward" && r.control !== "observing" && r.control !== "external") throw new SessionRepositoryError(`session ${r.id} control 非法`);
+  if (r.workflowAttemptId !== undefined && !validOptionText(r.workflowAttemptId, 128)) throw new SessionRepositoryError(`session ${r.id} workflowAttemptId 非法`);
   if (r.controlVersion !== undefined && !validOptionText(r.controlVersion, 64)) throw new SessionRepositoryError(`session ${r.id} controlVersion 非法`);
   if (!Array.isArray(r.taskIds) || r.taskIds.some((x: unknown) => typeof x !== "string" || !x)) throw new SessionRepositoryError(`session ${r.id} taskIds 非法`);
   const createdAt = iso(r.createdAt), updatedAt = iso(r.updatedAt);
@@ -354,6 +358,9 @@ export class SessionRepository {
   /** Provider 收到首轮输入前预留稳定 canonical id；native ref 稍后 bind 也不能换掉这个 id。 */
   reserve(input: SessionCreateOptions): SessionRecord {
     if (!input.taskId || !isAbsolute(input.cwd) ||
+      (input.workflowAttemptId !== undefined && (!validOptionText(input.workflowAttemptId, 128)
+        || !["claude", "codex", "agy"].includes(input.providerId)
+        || input.access !== "workspace" || input.extraDirs?.length || input.control !== "ownward")) ||
       (input.providerHome !== undefined && (input.providerId !== "codex" || !input.providerHome)) ||
       (input.access !== undefined && input.access !== "workspace" && input.access !== "full-access" && input.access !== "bypass") ||
       (input.extraDirs !== undefined && (!Array.isArray(input.extraDirs) || input.extraDirs.some((dir) => typeof dir !== "string" || !isAbsolute(dir)))) ||
@@ -364,12 +371,14 @@ export class SessionRepository {
     const view = mutableView(this.dataRoot), store = view.store; assertNotIsolated(view, input.taskId);
     const existing = store.sessions.find((s) => s.taskIds.includes(input.taskId));
     if (existing) {
+      if (existing.workflowAttemptId !== input.workflowAttemptId) throw new SessionRepositoryError("工作流会话身份冲突");
       if (existing.providerId !== input.providerId) throw new SessionRepositoryError("reserve 与已有 Session provider 冲突");
       return structuredClone(existing);
     }
     if (store.sessions.some((s) => s.archive?.originalTaskRefs.includes(input.taskId))) throw new SessionRepositoryError("SESSION_ARCHIVED_READ_ONLY");
     const stamp = new Date().toISOString();
     store.sessions.push({ id: input.taskId, providerId: input.providerId, nativeRef: null, previousRefs: [], cwd: input.cwd,
+      ...(input.workflowAttemptId ? { workflowAttemptId: input.workflowAttemptId } : {}),
       ...(input.providerId === "codex" && input.providerHome ? { providerHome: input.providerHome } : {}),
       ...(input.access ? { access: input.access } : {}),
       ...(input.extraDirs?.length ? { extraDirs: [...new Set(input.extraDirs)].sort() } : {}),
@@ -389,6 +398,11 @@ export class SessionRepository {
     const view = mutableView(this.dataRoot), persisted = view.store; assertNotIsolated(view, input.taskId);assertNotIsolated(view,input.nativeRef);
     const byTask = persisted.sessions.find((s) => s.taskIds.includes(input.taskId));
     const byNative = persisted.sessions.find((s) => s.providerId === input.providerId && (s.nativeRef === input.nativeRef || s.previousRefs?.includes(input.nativeRef)));
+    if ((byNative?.workflowAttemptId && byNative !== byTask)
+      || (byTask?.workflowAttemptId && ((byNative && byNative !== byTask) || input.source === "adopted"
+        || input.cwd !== byTask.cwd || (input.control && input.control !== "ownward")))) {
+      throw new SessionRepositoryError("工作流会话不能合并、接管或切换工作区");
+    }
     if (persisted.sessions.some((s) => s.archive?.originalTaskRefs.includes(input.taskId))) throw new SessionRepositoryError("SESSION_ARCHIVED_READ_ONLY");
     let changed = false;
     // 分叉会话绑到原会话的 ref = CLI 没真的分叉、在原会话上续写了。走下面的「同 Provider 合并」会把原会话记录整条吞掉，

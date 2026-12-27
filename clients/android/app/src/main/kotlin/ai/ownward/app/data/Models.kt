@@ -22,6 +22,8 @@ data class StateSnapshot(
     val vaultToday: String? = null,
     val allowFullAccess: Boolean = false, // architecture.allowFullAccess：bypass 权限的服务端门
     val timezone: String? = null, // daemon 的 config.timezone：时间格式化按它，不按手机本地时区（老 daemon 不下发）
+    val assistantEngine: ActiveEngineSpec? = null,
+    val activeEngine: ActiveEngineSpec? = null,
     val assistantName: String? = null, // 主助手自定义称呼（老 daemon 不下发时回退 Ownward）
     val hostName: String? = null, // 服务端主机名（新增设备未填别名时自动填充）
     val dispatchDefaults: DispatchDefaults = DispatchDefaults(), // config dispatch.defaults（派任务预填，前端不硬编码）
@@ -47,7 +49,7 @@ data class DispatchResult(
 ) {
     fun taskId(): String? = runCatching {
         (task as? kotlinx.serialization.json.JsonObject)?.get("id")
-            ?.let { it as? kotlinx.serialization.json.JsonPrimitive }?.content
+            ?.let { it as? kotlinx.serialization.json.JsonPrimitive }?.takeIf { it.isString }?.content
     }.getOrNull()?.takeIf { it.isNotBlank() }
 }
 
@@ -250,6 +252,9 @@ data class TurnEnd(
 )
 
 @Serializable
+data class MessageQuote(val messageId: String, val role: String, val text: String)
+
+@Serializable
 data class DevMsg(
     val role: String, // user | assistant | tool | system | thinking
     val text: String = "",
@@ -264,6 +269,8 @@ data class DevMsg(
     val askUser: AssistantAskUser? = null, // 会话内 AskUserQuestion / ask_question 结构化提问卡
     val verify: ToolVerify? = null, // 服务端投影的验证结果（✓/✗）
     val receipt: SessionReceipt? = null, // 会话内交付 / 拍板回执卡
+    val quoteId: String? = null,
+    val quote: MessageQuote? = null,
 )
 
 /**
@@ -615,6 +622,7 @@ data class WorkThreadMsg(val role: String = "", val text: String = "", val ts: S
 @Serializable
 data class WorkItemView(
     val id: String = "",
+    val kind: String = "",
     val title: String = "",
     val task: String = "",
     val roleName: String = "",
@@ -706,6 +714,7 @@ data class AssistantMsg(
     /** 由 Shift 定时任务主动冒泡到主助手的元数据（仅异常/告警/自动暂停或显式 main 模式写入） */
     val shift: AssistantShiftMeta? = null,
     val roleProposal: AssistantRoleProposalLite? = null,
+    val quote: MessageQuote? = null,
 )
 
 @Serializable
@@ -874,6 +883,7 @@ data class AssistantState(
     val breaker: BreakerIncident? = null,
     val control: AssistantTurnControl? = null,
     val controls: List<AssistantTurnControl> = emptyList(),
+    val replyEngine: ActiveEngineSpec? = null,
 )
 
 /** POST /api/assistant/send → {ok, id?, msg}；dispatch-role → {ok, msg, taskId?}；choose → {ok, msg} */
@@ -924,7 +934,7 @@ data class AgentState(
     val alive: Boolean = false,
     val partial: String = "",
     val pending: List<PendingPerm> = emptyList(),
-    val backend: String = "claude",
+    val backend: String = "",
     val providerId: String? = null,
     val control: String = "ownward", // ownward | external | observing
     val queued: List<QueuedView> = emptyList(),
@@ -950,6 +960,8 @@ data class AgentState(
     val approvalMode: String? = null,
     val fullAccess: Boolean = false,
     val cwd: String = "",
+    val forkUnavailableReason: String? = null,
+    val quotaUnavailable: Boolean = false,
 ) {
     val hasActiveDeliveryReceipt: Boolean
         get() = messages.any { it.role == "system" && it.name == "delivery-receipt" && it.receipt?.isActive == true }
@@ -979,6 +991,7 @@ data class ProviderUsage(
     val windows: List<UsageWindow> = emptyList(),
     val plan: String? = null,
     val fetchedAt: String? = null,
+    val nonDefaultAccount: Boolean = false,
 )
 
 @Serializable
@@ -986,6 +999,7 @@ data class ProvidersUsage(
     val claude: ProviderUsage? = null,
     val codex: ProviderUsage? = null,
     val agy: ProviderUsage? = null,
+    val ok: Boolean = true,
 ) {
     /** 会话是谁的引擎就取谁的额度；codebuddy 之类没有额度源返回 null */
     fun forProvider(providerId: String): ProviderUsage? = when (providerId) {
@@ -1130,6 +1144,7 @@ data class AgentRole(
     val dirs: List<String> = emptyList(), // 本机工作目录：派任务时第一个当主目录，其余当附加目录
     val conflict: Boolean = false,      // 同 id 两份 / 同项目两个在岗专家：服务端一概拒绝操作
     val conflictMsg: String = "",
+    val draftEngine: ActiveEngineSpec? = null,
 )
 
 /** GET /api/roles。dispatchRole=true 才说明 /api/work 收 role 键——老 daemon 也有这个接口，但给它发 role 会整包 400 */
@@ -1328,6 +1343,7 @@ data class RoleDetailFull(
     val model: String? = null,
     val effort: String? = null,
     val mainTaskId: String? = null,
+    val draftEngine: ActiveEngineSpec? = null,
 )
 
 @Serializable

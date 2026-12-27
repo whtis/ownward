@@ -1,10 +1,15 @@
 // 会话交互网关（消息流、发送、队列、接力/分叉/重配、中断、输入权、附件、Runner 状态与外部会话旁观）路由（挂载于 workbench.ts）。
 import { existsSync, readFileSync, realpathSync, statSync } from "fs";
 import { basename, isAbsolute, join } from "path";
+import { trackStartupSettings } from "../config/loaded-settings.ts";
+import { canReplyWithQuote, parseMessageQuote, withQuoteIds, QUOTE_MISMATCH, QUOTE_TEXT_REQUIRED } from "../message-quote.ts";
 import { loadTasks } from "../dispatch.ts";
 import { createSessionService } from "../session-service.ts";
+import { forkUnavailableReason, quotaUnavailable } from "./session-indicators.ts";
 import { DATA, cfg, expandHome } from "../util.ts";
 import { json, jsonWithEtag, readLimitedBody, sessionError, sessionService } from "../workbench.ts";
+
+const pendingSettings = trackStartupSettings(cfg, "daemon");
 
 /** 忙时输入队列：GET 投影；POST {action:"remove",queueId} 按稳定 queueId 撤回尚未发出的消息。 */
 export async function queueRouteResponse(
@@ -64,7 +69,7 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
     try {
       const service = (await sessionService(id)).service;
       const state = url.searchParams.get("refresh") === "1" ? await service.refreshHistory(id) : await service.state(id);
-      const task = loadTasks().find((t) => t.id === id) as any;
+      const task = loadTasks().find((t) => t.id === id);
       let cwd = task?.cwd || task?.projectDir || "", extraDirs = task?.extraDirs ?? [];
       let session: import("../sessions/repository.ts").SessionRecord | null = null;
       try {
@@ -90,13 +95,18 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
         const index = sessionIndex().locateMessage(id, url.searchParams.get("indexKey") || "", around, shown.messages || [], state.lineage);
         if (index < 0) return json({ ok: false, msg: "未找到这条消息" }, 404);
         const omitted = Math.max(0, index - 24);
-        return json({ messages: shown.messages.slice(omitted, index + 25), omitted, matchedOrd: index });
+        return json({ messages: withQuoteIds(id, shown.messages.slice(omitted, index + 25)), omitted, matchedOrd: index });
       }
       if (task?.subscriptions?.length || task?.threadInbox?.length) shown = { ...shown, threads: { keys: task.subscriptions ?? [], inbox: (task.threadInbox ?? []).length } };
       const breaker = state.control === "ownward" && state.operability !== "read-only"
         ? (await import("../heartbeat-breaker.ts")).getBreakerIncident()
         : null;
-      return jsonWithEtag(req, tailMessages({ ...shown, cwd, extraDirs, ...(breaker && { breaker }) }, tail));
+      const page = tailMessages({
+        ...shown, cwd, extraDirs, ...(breaker && { breaker }),
+        forkUnavailableReason: forkUnavailableReason(task, session, cfg.providers?.codex?.fork === true),
+        ...(quotaUnavailable(session) && { quotaUnavailable: true }),
+      }, tail);
+      return jsonWithEtag(req, { ...page, messages: withQuoteIds(id, page.messages ?? []) });
     } catch (e) { return sessionError(e); }
   }
 
@@ -114,10 +124,10 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
       const { RunnerClient } = await import("../runner/client.ts");
       client = new RunnerClient(DATA, 1_000);
       const reply = await client.request("ping", {});
-      runner = { ok: true, required: true, draining: reply.body.draining === true, activeRunCount: Array.isArray(reply.body.activeRuns) ? reply.body.activeRuns.length : 0, providers: Array.isArray(reply.body.providers) ? reply.body.providers : [] };
+      runner = { ok: true, required: true, pendingSettings: reply.body.pendingSettings, draining: reply.body.draining === true, activeRunCount: Array.isArray(reply.body.activeRuns) ? reply.body.activeRuns.length : 0, providers: Array.isArray(reply.body.providers) ? reply.body.providers : [] };
     } catch { runner = { ok: false, required: true, errorCode: "RUNNER_UNAVAILABLE", providers: [] }; }
     finally { client?.close(); }
-    return json({ scope: "all", runner });
+    return json({ scope: "all", runner, pendingSettings: pendingSettings() });
   }
   if (p === "/api/system/session-command") {
     const commandId = url.searchParams.get("id") || "";
@@ -178,11 +188,23 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
     if (declared > MAX_IMAGE_BODY_BYTES) return json({ ok: false, msg: `请求体太大（${(declared / 1048576).toFixed(1)}MB）：少发几张图或先压缩` }, 413);
     const raw = await readLimitedBody(req, MAX_IMAGE_BODY_BYTES);
     if (!raw.ok) return json({ ok: false, msg: "请求体太大：少发几张图或先压缩" }, 413);
-    let body: { id: string; text: string; images?: { media_type: string; data: string }[]; clientMutationId?: string; uploadScope?: string; reopen?: boolean };
+    let body: { id: string; text: string; images?: { media_type: string; data: string }[]; clientMutationId?: string; uploadScope?: string; reopen?: boolean; quote?: unknown };
     try { body = JSON.parse(raw.bin.toString("utf8")); }
     catch { return json({ ok: false, msg: "请求 JSON 不合法" }, 400); }
-    if (loadTasks().some((t) => t.id === body?.id && t.kind === "role-main" && t.mainNoRepo)) {
+    const target = loadTasks().find((t) => t.id === body?.id);
+    if (target?.workflowAttemptId) return json({ ok: false, msg: "工作流节点只读，请在需求箱中处理" }, 409);
+    if (target?.kind === "role-main" && target.mainNoRepo) {
       return json({ ok: false, msg: "旧无仓库角色主会话仅保留只读历史，请新建对话继续。" }, 409);
+    }
+    const quote = parseMessageQuote(body.quote);
+    if (body.quote !== undefined) {
+      if (!quote) return json({ ok: false, msg: QUOTE_MISMATCH }, 400);
+      if (!canReplyWithQuote(body.text)) return json({ ok: false, msg: QUOTE_TEXT_REQUIRED }, 400);
+      // 无效引用不得消费上传目录或为当前会话增加目录授权。
+      if (body.uploadScope) {
+        try { (await sessionService(body.id)).service.checkQuote(body.id, quote); }
+        catch (e) { return sessionError(e); }
+      }
     }
     let uploadTrailerText = "";
     if (body.uploadScope) {
@@ -217,7 +239,7 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
       const service = (await sessionService(body.id)).service;
       const text = (body.text || "") + uploadTrailerText;
       const task = loadTasks().find((t) => t.id === body.id);
-      const ordinary = task?.engine && task.roleId && !task.kind && !task.verticalId;
+      const ordinary = task?.engine && task.roleId && !task.kind && !task.verticalId && !task.workflowAttemptId;
       if (ordinary) {
         const { SessionRepository } = await import("../sessions/repository.ts"), { grantAgentTools } = await import("../agent-mcp.ts"), { loadAgentTools } = await import("../agent-tool-registry.ts");
         const session = new SessionRepository(DATA).getByTaskId(task.id);
@@ -230,14 +252,14 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
         const { peekThreadInbox, acknowledgeThreadInbox } = await import("../pr-watch-runner.ts");
         const { delegationOutgoing } = await import("../delegation.ts");
         const inbox = peekThreadInbox(task.id);
-        const identity = JSON.stringify({ text: body.text, images: body.images ?? [], uploadScope: body.uploadScope ?? "", reopen: !!body.reopen });
+        const identity = JSON.stringify({ text: body.text, images: body.images ?? [], uploadScope: body.uploadScope ?? "", reopen: !!body.reopen, quote });
         const out = ordinary
           ? delegationOutgoing(task, inbox.text + text, DATA, body.clientMutationId, identity, inbox.keys)
           : delegationOutgoing(task, inbox.text, DATA, body.clientMutationId, identity, inbox.keys, "thread");
         outgoing = ordinary ? out.text : out.text + text;
         sent = () => { out.commit(); acknowledgeThreadInbox(task.id, out.inboxKeys); };
       }
-      const r = await service.send(body.id, { text: outgoing, images: body.images || [], ...(ordinary ? { solo: true } : {}), ...(body.clientMutationId ? { clientMutationId: body.clientMutationId } : {}) });
+      const r = await service.send(body.id, { text: outgoing, images: body.images || [], ...(quote && { quote }), ...(ordinary ? { solo: true } : {}), ...(body.clientMutationId ? { clientMutationId: body.clientMutationId } : {}) });
       sent?.();
       (await import("../work-items.ts")).clearManualUnread([body.id]);
       const { archivedSessions, restoreSession } = await import("../archived-sessions.ts");
@@ -264,10 +286,12 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
     } catch (e) { return sessionError(e); }
   }
   if (req.method === "POST" && p === "/api/dev/fork") {
-    const body = await req.json().catch(() => ({})) as { id?: string };
-    if (!body.id) return json({ ok: false, msg: "缺 id" }, 400);
-    if (loadTasks().some((t) => t.id === body.id && (t.kind === "role-main" || t.kind === "org-main"))) return json({ ok: false, msg: "主会话不能分叉，要开新活让它开任务" }, 400);
-    try { const { forkTask } = await import("../dispatch.ts"); const task = await forkTask(body.id); return json({ ok: true, msg: "已分叉到新会话，原会话不受影响", task }); } catch (e) { return sessionError(e); }
+    const body = await req.json().catch(() => ({})) as { id?: string; inheritCodexServiceTier?: unknown };
+    const tier = body?.inheritCodexServiceTier;
+    if (tier !== undefined && tier !== "default" && tier !== "priority") return json({ ok: false, msg: "分叉服务档位无效" }, 400);
+    if (!body?.id || typeof body.id !== "string") return json({ ok: false, msg: "缺 id" }, 400);
+    if (loadTasks().some((t) => t.id === body.id && (t.kind === "role-main" || t.kind === "org-main" || t.workflowAttemptId))) return json({ ok: false, msg: "主会话和工作流节点不能分叉" }, 400);
+    try { const { forkTask } = await import("../dispatch.ts"); const task = await forkTask(body.id, tier === "default" || tier === "priority" ? tier : undefined); return json({ ok: true, msg: "已分叉到新会话，原会话不受影响", task }); } catch (e) { return sessionError(e); }
   }
   if (req.method === "POST" && p === "/api/dev/reconfigure") {
     const body = await req.json().catch(() => ({})) as { id?: string; model?: string; effort?: string };

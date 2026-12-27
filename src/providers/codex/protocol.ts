@@ -1,4 +1,6 @@
+import { workflowStartFields } from "../../agent-tools.ts";
 import { isAbsolute } from "path";
+import { codexHomeDir, codexServiceTier, type CodexServiceTier } from "../../codex-catalog.ts";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
 import { isCodexEffort, isCodexModelEffortPair, MODEL_ID_RE, type CodexEffort } from "../../session-options.ts";
 
@@ -15,7 +17,7 @@ export type CodexHome = { kind: "default" } | { kind: "path"; path: string };
 export type CodexImage = { mediaType: string; blob: RunnerAttachmentRef };
 export type CodexOptions = { model?: string; effort?: CodexEffort; access: CodexAccess; extraDirs: string[]; home: CodexHome };
 /** forkFrom：分叉首轮的原会话 thread id（不进 options——options 键序是 Session 身份） */
-export type CodexStartInput = { text: string; cwd: string; images: CodexImage[]; options: CodexOptions; forkFrom?: string };
+export type CodexStartInput = { workflowAttemptId?: string; text: string; cwd: string; images: CodexImage[]; options: CodexOptions; forkFrom?: string; forkServiceTier?: CodexServiceTier };
 export type CodexSendInput = { text: string; images: CodexImage[]; cwd?: string; options?: CodexOptions; nativeRef?: string };
 
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -35,7 +37,13 @@ function images(v: unknown): CodexImage[] {
     return { mediaType, blob: { ref: x.blob.ref, sha256: x.blob.sha256, bytes: x.blob.bytes as number } };
   });
 }
-export function parseCodexOptions(v: unknown): CodexOptions {
+/** 只有语法合规但目录不认可的组合才值得让 Runner 重新探测。 */
+export class CodexCatalogMismatch extends Error {
+  constructor(readonly home: string, readonly model: string, readonly effort: CodexEffort) {
+    super("model/effort 组合非法");
+  }
+}
+export function parseCodexOptions(v: unknown, defaultHome?: string): CodexOptions {
   if (!plain(v)) throw new Error("options 非法"); exact(v, ["model", "effort", "access", "extraDirs", "home"], "options");
   if (v.access !== "workspace-write" && v.access !== "full-access") throw new Error("access 非法");
   if (!Array.isArray(v.extraDirs) || v.extraDirs.length > 32) throw new Error("extraDirs 非法");
@@ -46,18 +54,24 @@ export function parseCodexOptions(v: unknown): CodexOptions {
   else throw new Error("home 非法");
   const parsedModel = v.model === undefined ? undefined : model(v.model);
   const parsedEffort = v.effort === undefined ? undefined : effort(v.effort);
-  if (!isCodexModelEffortPair(parsedModel, parsedEffort)) throw new Error("model/effort 组合非法");
+  const catalogHome = home.kind === "path" ? home.path : defaultHome ?? codexHomeDir();
+  if (!isCodexModelEffortPair(parsedModel, parsedEffort, catalogHome)) {
+    if (parsedModel && parsedEffort) throw new CodexCatalogMismatch(catalogHome, parsedModel, parsedEffort);
+    throw new Error("model/effort 组合非法");
+  }
   return { access: v.access, extraDirs: [...new Set(v.extraDirs.map((d) => absolute(d, "extraDir")))].sort(), home, ...(parsedModel === undefined ? {} : { model: parsedModel }), ...(parsedEffort === undefined ? {} : { effort: parsedEffort }) };
 }
-export function parseCodexStartInput(input: string): CodexStartInput {
-  const v = JSON.parse(input) as unknown; if (!plain(v)) throw new Error("Codex start input 非法"); exact(v, ["text", "cwd", "images", "options", "forkFrom"], "Codex start input");
-  return { text: text(v.text, "text", 1024 * 1024, true), cwd: absolute(v.cwd, "cwd"), images: images(v.images), options: parseCodexOptions(v.options), ...(v.forkFrom === undefined ? {} : { forkFrom: codexNativeRef(v.forkFrom) }) };
+export function parseCodexStartInput(input: string, defaultHome?: string): CodexStartInput {
+  const v = JSON.parse(input) as unknown; if (!plain(v)) throw new Error("Codex start input 非法"); exact(v, ["text", "cwd", "images", "options", "forkFrom", "forkServiceTier", "workflowAttemptId"], "Codex start input");
+  const forkServiceTier = codexServiceTier(v.forkServiceTier);
+  if (v.forkServiceTier !== undefined && (!forkServiceTier || !v.forkFrom)) throw new Error("forkServiceTier 非法");
+  return { ...workflowStartFields(v), text: text(v.text, "text", 1024 * 1024, true), cwd: absolute(v.cwd, "cwd"), images: images(v.images), options: parseCodexOptions(v.options, defaultHome), ...(v.forkFrom === undefined ? {} : { forkFrom: codexNativeRef(v.forkFrom) }), ...(forkServiceTier ? { forkServiceTier } : {}) };
 }
-export function parseCodexSendInput(input: string): CodexSendInput {
+export function parseCodexSendInput(input: string, defaultHome?: string): CodexSendInput {
   const v = JSON.parse(input) as unknown; if (!plain(v)) throw new Error("Codex send input 非法"); exact(v, ["text", "images", "cwd", "options", "nativeRef"], "Codex send input");
   const recovery = v.cwd !== undefined || v.options !== undefined || v.nativeRef !== undefined;
   if (recovery && (v.cwd === undefined || v.options === undefined || v.nativeRef === undefined)) throw new Error("恢复续聊必须同时提供 cwd/options/nativeRef");
-  return { text: text(v.text, "text", 1024 * 1024, true), images: images(v.images), ...(recovery ? { cwd: absolute(v.cwd, "cwd"), options: parseCodexOptions(v.options), nativeRef: codexNativeRef(v.nativeRef) } : {}) };
+  return { text: text(v.text, "text", 1024 * 1024, true), images: images(v.images), ...(recovery ? { cwd: absolute(v.cwd, "cwd"), options: parseCodexOptions(v.options, defaultHome), nativeRef: codexNativeRef(v.nativeRef) } : {}) };
 }
 export function parseCodexAddDir(input: string): string { const v = JSON.parse(input); if (!plain(v)) throw new Error("add-dir input 非法"); exact(v, ["dir"], "add-dir input"); return absolute(v.dir, "dir"); }
 export function parseCodexAccess(input: string): CodexAccess { const v = JSON.parse(input); if (!plain(v)) throw new Error("set-access input 非法"); exact(v, ["access"], "set-access input"); if (v.access !== "workspace-write" && v.access !== "full-access") throw new Error("access 非法"); return v.access; }
@@ -69,10 +83,10 @@ export function parseCodexSetOptions(input: string): CodexSetOptionsInput {
   return out;
 }
 /** 键序是 Session 身份的一部分（sameOptions 按 JSON.stringify 比对），合并后必须按 parseCodexOptions 的顺序重建；顺带校验 model/effort 组合 */
-export function withCodexOptions(options: CodexOptions, patch: CodexSetOptionsInput): CodexOptions {
+export function withCodexOptions(options: CodexOptions, patch: CodexSetOptionsInput, defaultHome?: string): CodexOptions {
   const { effort: patchEffort, ...rest } = patch;
   const merged = { ...options, ...rest, ...(patchEffort === null ? { effort: undefined } : patchEffort !== undefined ? { effort: patchEffort } : {}) };
-  return parseCodexOptions(merged);
+  return parseCodexOptions(merged, defaultHome);
 }
 export function parseCodexNewSession(input: string): void { const v = JSON.parse(input); if (!plain(v) || Object.keys(v).length) throw new Error("new-session input 必须为空对象"); }
 

@@ -112,6 +112,10 @@ html[data-wp] .nx-set, html[data-wp] .nx-set-nav { background: transparent; }
 .nx-set-group { border: 1px solid var(--border-subtle); border-radius: var(--radius-control); }
 .nx-set-group[data-enabled="false"] > .nx-set-field { opacity: .62; }
 .nx-set-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); font-size: 13px; }
+.nx-set-group-head > div { min-width: 0; }
+.nx-set-group-head > .nx-set-inline { flex-shrink: 0; max-width: 55%; justify-content: flex-end; }
+.nx-set-group-head:is(:hover, :focus-within) .nx-set-ptr { opacity: 1; }
+.nx-set-help > .nx-set-inline { margin-top: 8px; }
 .nx-set-group-head:last-child { border-bottom: 0; }
 .nx-set-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 6px 16px; padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); }
 .nx-set-field:last-child { border-bottom: 0; }
@@ -138,6 +142,7 @@ html[data-wp] .nx-set, html[data-wp] .nx-set-nav { background: transparent; }
 .nx-set-chipbox .nx-set-chip-in:focus-visible { outline: none; }
 .nx-set-field-r { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .nx-set-field-r .nx-select, .nx-set-field-r .nx-set-input { flex: 1 1 180px; }
+.nx-set-field-r > .nx-select { min-width: 0; max-width: 100%; box-sizing: border-box; }
 .nx-set-field-acts { display: inline-flex; gap: 4px; }
 .nx-set-input {
   min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-control);

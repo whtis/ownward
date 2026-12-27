@@ -2,7 +2,7 @@
 export type PaneKind = "draft" | "dir" | "assistant" | "cc" | "pr" | "roles" | "role-chat" | "room";
 export function paneKind(item: string | null | undefined): PaneKind | null {
   if (!item) return null;
-  if (item === "new:room" || item.startsWith("room:")) return "room";
+  if (item === "new:room" || item === "new:workflow" || item.startsWith("room:")) return "room";
   if (item.startsWith("role-chat:")) return "role-chat";
   if (item === "new:dir") return "dir";
   if (item.startsWith("new:role:")) return "draft";

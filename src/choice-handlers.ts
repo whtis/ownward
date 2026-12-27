@@ -135,6 +135,16 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
       },
     },
     {
+      name: "workflow-release",
+      match: a => a.source === "room" && a.id.startsWith("workflow-release:"),
+      ownsNotice: () => true,
+      async handle(a, option, ctx) {
+        if (!HUMAN_VIA.has(ctx.via) || !isRoomsLabEnabled()) return fail("工作流上线须本人在协作室确认", 403);
+        const { workflows } = await import("./workflows/runtime.ts");
+        return ok(workflows.handleReleaseChoice(a.id, option, ctx.via));
+      },
+    },
+    {
       name: "delivery",
       match: (a) => a.id.startsWith("deliver:") && a.source === "delivery",
       ownsNotice: (_a, o) => o !== "暂不发布",

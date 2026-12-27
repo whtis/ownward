@@ -1536,6 +1536,7 @@ export function applyRoomsProjection(
   const childTaskIds = new Set<string>();
   const roomCards: WorkItem[] = [];
   for (const r of rooms) {
+    for (const id of r.workflowTaskIds ?? []) childTaskIds.add(id);
     for (const p of r.participants) {
       if (p.taskId && (enabled || p.taskId !== r.sourceTaskId)) childTaskIds.add(p.taskId);
     }

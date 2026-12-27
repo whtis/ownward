@@ -1,6 +1,7 @@
 // 协作室与一键交付前端 API 客户端（复用 web/src/api.ts 的鉴权与错误信封）
 import { getJSON, postResult, type PostResult } from "../api.ts";
 import type { DecisionView } from "../types.ts";
+import type { WorkflowItem } from "./workflow-model.ts";
 
 export type RoomSeat = "spec" | "dev" | "qa" | "guest";
 export type RoomStage = "spec" | "dev" | "verify" | "deliver" | "done";
@@ -47,6 +48,7 @@ export interface RoomSummaryView {
 }
 
 export interface RoomViewModel {
+  workflowId?: string;
   id: string;
   title: string;
   goal: string;
@@ -167,6 +169,7 @@ export interface RoomAvailableRoleView {
 }
 
 export interface RoomDetailResponse {
+  workflow?: WorkflowItem | null;
   ok: boolean;
   room: RoomViewModel;
   timeline: RoomTimelineEventView[];
@@ -189,6 +192,7 @@ export interface RoomPresetsResponse {
 }
 
 export interface TaskDeliveryInfo {
+  workflowId?: string;
   ok: boolean;
   taskId: string;
   branch: string;

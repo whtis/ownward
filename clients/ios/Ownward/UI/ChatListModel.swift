@@ -303,7 +303,7 @@ func unreadItems(_ thread: AssistantThread, work: [WorkItem], pending: Set<Strin
     }.map(\.id)
 }
 
-/// 同一份草稿丢包重试沿用幂等键，修改文字、模型或附件后必须另取新键。
+/// 同一份草稿丢包重试沿用幂等键，修改文字、引用、模型或附件后必须另取新键。
 struct AssistantDraftRetry {
     private struct Draft: Equatable {
         let text: String
@@ -311,12 +311,13 @@ struct AssistantDraftRetry {
         let uploadScope: String?
         let uploads: [AssistantUpload]
         let engine: ActiveEngineSpec?
+        let quote: MessageQuote?
     }
     private var previous: Draft?
     private var id = ""
 
-    mutating func key(text: String, images: [UUID], uploadScope: String?, uploads: [AssistantUpload], engine: ActiveEngineSpec?) -> String {
-        let draft = Draft(text: text, images: images, uploadScope: uploadScope, uploads: uploads, engine: engine)
+    mutating func key(text: String, images: [UUID], uploadScope: String?, uploads: [AssistantUpload], engine: ActiveEngineSpec?, quote: MessageQuote? = nil) -> String {
+        let draft = Draft(text: text, images: images, uploadScope: uploadScope, uploads: uploads, engine: engine, quote: quote)
         if previous != draft { previous = draft; id = mutationId() }
         return id
     }

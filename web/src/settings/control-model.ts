@@ -41,13 +41,13 @@ export function groupFields(fields: Field[]): [string, Field[]][] {
 }
 
 const GROUP_NAMES: Record<string, string> = {
-  lark: "飞书", github: "GitHub", owner: "身份", vault: "知识库", quietHours: "静默时段", providers: "Provider",
+  lark: "飞书", github: "GitHub", vault: "知识库", quietHours: "静默时段", providers: "Provider",
   dispatch: "任务派发", defaults: "派发默认值", architecture: "架构权限", heartbeat: "心跳", triage: "事件分流", timezone: "时区",
   notify: "通知", dashboard: "Dashboard", llm: "后台 AI", engine: "会话引擎", verticals: "扩展",
   approval: "审批策略", precheck: "Codex 预审", assistant: "主助手",
   watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", prerelease: "预发布", connectors: "连接器",
-  "claude-code": "Claude Code", codex: "Codex", agy: "Antigravity", pi: "pi", activeEngine: "当前活跃引擎",
+  "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", pi: "pi", activeEngine: "当前活跃引擎",
   share: "外部分享", gitHygiene: "Git 清理提醒", labs: "实验室", memory: "记忆提取", dailyExtract: "每日记忆提取", autoTriage: "记忆分级自动处理", autoStatus: "自动项目现状",
 };
 /** 按整段 key 的分组名：同一个末段在不同父节点下意思不同 */
@@ -69,7 +69,6 @@ const LEAF_LABELS: Record<string, string> = {
 const POINTER_LABELS: Record<string, string> = {
   // 脱离组头也看得懂（2026-11-09 重排）：⌘K、搜索结果、审阅 diff 里只剩这一行字，「启用」「开始」「间隔（分钟）」单拿出来不知道是谁的。
   // control-model.test.ts 守住可编辑字段的标签两两不重复
-  "/owner/name": "你的称呼",
   "/quietHours/start": "静默开始",
   "/quietHours/end": "静默结束",
   "/heartbeat/enabled": "启用心跳",
@@ -89,6 +88,8 @@ const POINTER_LABELS: Record<string, string> = {
   "/approval/precheck/enabled": "启用审批预审",
   "/approval/precheck/timeoutSec": "审批预审超时（秒）",
   "/assistant/lark/enabled": "飞书私聊转给主助手",
+  "/assistant/lark/workflowDraftRoleId": "需求草稿的项目 Owner ID（留空关闭）",
+  "/assistant/lark/workflowDraftBotId": "需求草稿的主助手机器人 ID（留空关闭）",
   "/providers/claude-code/enabled": "启用 Claude Code",
   "/providers/codex/enabled": "启用 Codex",
   "/providers/agy/enabled": "启用 Antigravity",
@@ -97,15 +98,17 @@ const POINTER_LABELS: Record<string, string> = {
   "/connectors/lark/inboxSync": "飞书夜间私聊与群消息收割",
   "/connectors/lark/bots": "飞书机器人绑定清单",
   "/connectors/github/enabled": "启用 GitHub",
+  "/connectors/github/repositories": "GitHub 通知仓库范围",
   "/connectors/github/pollMin": "GitHub 轮询间隔（分钟）",
   "/dashboard/port": "工作台端口",
   "/dashboard/listen": "工作台监听范围",
   "/architecture/allowedRoots": "完整访问授权目录",
   "/assistant/name": "主助手的名字",
-  "/assistant/mode": "主助手工作方式（session 主会话 / simple 一次性分派）",
+  "/assistant/mode": "主助手工作方式",
   "/assistant/provider": "主助手引擎",
   "/assistant/model": "主助手模型",
-  "/lang": "界面语言",
+  "/lang": "实例默认语言",
+  "/assistant/consultTimeoutSec": "主助手工具等待时间（秒）",
   "/notify/macos": "桌面系统通知",
   "/notify/lark": "飞书通知",
   "/notify/larkUserId": "飞书接收人 ID",
@@ -143,6 +146,10 @@ const POINTER_LABELS: Record<string, string> = {
   "/gitHygiene/cooldownDays": "同类 Git 提醒冷却期（天）",
   "/gitHygiene/postToAssistant": "Git 清理提醒同步发到助手会话",
   "/llm/engine": "后台 AI 引擎",
+  "/llm/fallbackEngine": "后台 AI 备用引擎",
+  "/llm/agyBin": "后台 Antigravity 程序路径（自定义引擎命令优先）",
+  "/llm/codebuddyBin": "CodeBuddy 后台命令路径",
+  "/llm/piBin": "pi 探测命令路径",
   "/llm/claudeBin": "Claude 命令路径",
   "/llm/claudeModel": "后台 Claude 模型",
   "/llm/codexBin": "Codex 命令路径",
@@ -165,20 +172,23 @@ const POINTER_LABELS: Record<string, string> = {
   "/engine/compactByProvider/agy": "Antigravity 压缩上限（0 沿用默认）",
   "/engine/compactByProvider/codex": "Codex 压缩上限（0 沿用默认）",
   "/engine/compactByProvider/codebuddy": "CodeBuddy 压缩上限（0 沿用默认）",
-  "/providers/claude-code/version": "版本",
   "/providers/claude-code/command": "Claude Code 启动命令",
   "/providers/claude-code/defaultModel": "Claude Code 默认模型",
   "/providers/claude-code/defaultEffort": "Claude Code 默认思考深度",
-  "/providers/codex/version": "版本",
   "/providers/codex/command": "Codex 启动命令",
-  "/providers/codex/fork": "Codex 分叉续聊",
+  "/providers/codex/fork": "Codex 会话分叉",
+  "/providers/codex/serviceTier": "Codex 加速（Fast）",
+  "/providers/codebuddy/enabled": "启用 CodeBuddy",
+  "/providers/codebuddy/command": "CodeBuddy 启动命令",
+  "/providers/codebuddy/defaultModel": "CodeBuddy 默认模型",
+  "/providers/codebuddy/defaultEffort": "CodeBuddy 默认思考深度",
   "/providers/codex/defaultModel": "Codex 默认模型",
   "/providers/codex/defaultEffort": "Codex 默认思考深度",
-  "/providers/agy/version": "版本",
+  "/providers/agy/mcpServers": "Antigravity 本地 MCP 服务",
+  "/providers/agy/idleTtlMs": "Antigravity 空闲回收时间",
   "/providers/agy/command": "Antigravity 启动命令",
   "/providers/agy/defaultModel": "Antigravity 默认模型",
   "/providers/agy/defaultEffort": "Antigravity 默认思考深度",
-  "/providers/pi/version": "版本",
   "/providers/pi/command": "pi 启动命令",
   "/providers/pi/defaultModel": "pi 默认模型",
   "/providers/pi/defaultEffort": "pi 默认思考深度",
@@ -200,12 +210,13 @@ export function fieldLabel(pointer: string, tr: (k: string, ...a: Array<string |
 /** 这个字段有没有人话名（没有就退回键名，界面上照样能用，但要补表） */
 export const hasLabel = (pointer: string) => leafLabel(pointer) !== pointerParts(pointer).pop();
 
-/** 界面上显示的值：草稿优先（remove = 回默认），否则生效值 */
+/** 界面上显示的值：草稿优先（移除覆盖时回到下一层，部署层下面可能还有本机配置），否则生效值 */
 export function shownValue(f: Pick<Field, "pointer" | "default">, draft: Draft, snap: SettingsSnapshot | null | undefined): unknown {
   const p = draft.get(f.pointer);
   if (p?.op === "set") return p.value;
-  if (p?.op === "remove") return f.default;
-  return valueAt(snap?.effective || {}, f.pointer);
+  const value = valueAt(p?.op === "remove" ? snap?.inherited : snap?.effective, f.pointer);
+  // null 可表示服务端无法无损展示的旧结构，不能当成缺失后再用空列表覆盖。
+  return value === undefined ? f.default : value;
 }
 
 /** 稳定序列化：对象键排序后比，{a,b} 与 {b,a} 视为同值 */
@@ -227,24 +238,21 @@ export function withRemove(draft: Draft, pointer: string): Draft { const next = 
 export function withoutPointer(draft: Draft, pointer: string): Draft { const next = new Map(draft); next.delete(pointer); return next; }
 export const patchesOf = (draft: Draft): SettingsPatch[] => [...draft.values()];
 
-/** 输入框里的字符串 → 字段类型。数组 / 对象按 JSON 解析；解析不了返回 error，不猜 */
-export function parseInput(type: Field["type"], raw: string | boolean): { ok: true; value: unknown } | { ok: false; error: string } {
-  if (type === "boolean") return { ok: true, value: raw === true || raw === "true" };
-  const s = String(raw);
-  if (type === "number") { const n = Number(s); return s.trim() !== "" && Number.isFinite(n) ? { ok: true, value: n } : { ok: false, error: "请输入数字" }; }
-  if (type === "array") { try { const v = JSON.parse(s); return Array.isArray(v) ? { ok: true, value: v } : { ok: false, error: "请输入合法 JSON 数组" }; } catch { return { ok: false, error: "请输入合法 JSON 数组" }; } }
-  if (type === "object") { try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? { ok: true, value: v } : { ok: false, error: "请输入合法 JSON 对象" }; } catch { return { ok: false, error: "请输入合法 JSON 对象" }; } }
-  return { ok: true, value: s };
+/** 标量输入框只接收数值或文字。布尔、数组和对象由专用控件直接写入草稿。 */
+export function parseInput(type: "number" | "string", raw: string): { ok: true; value: number | string } | { ok: false; error: string } {
+  if (type === "string") return { ok: true, value: raw };
+  const n = Number(raw);
+  return raw.trim() !== "" && Number.isFinite(n) ? { ok: true, value: n } : { ok: false, error: "请输入数字" };
 }
 
-/** 元素是对象的数组（schema 默认可能是空数组，看不出元素类型）：一律留给 JSON 文本框 */
-const OBJECT_ARRAYS = new Set(["/connectors/lark/eventKeys", "/connectors/lark/bots"]);
+/** 默认值为空的数组也由路径决定要用哪种编辑器 */
+const SPECIAL_LISTS = new Set(["/connectors/lark/eventKeys", "/connectors/lark/bots", "/connectors/github/repositories", "/providers/agy/mcpServers", "/vault/projectRoutes"]);
 const allStrings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
-/** argv（/providers/<id>/command 这类）：有序、允许重复（`-c a=1 -c b=2`），芯片的增删语义会改坏它——留 JSON 文本框 */
+/** argv（/providers/<id>/command 这类）：有序、允许重复（`-c a=1 -c b=2`），芯片的拆分会改坏它，改用参数列表 */
 const isArgv = (pointer: string) => /\/command$/.test(pointer);
 /** 这个数组字段用芯片编辑器吗：当前值与默认值都是纯字符串数组，且不是对象数组 / argv */
 export function isChipField(f: Pick<Field, "pointer" | "type" | "default">, value: unknown): boolean {
-  return f.type === "array" && !OBJECT_ARRAYS.has(f.pointer) && !isArgv(f.pointer) && allStrings(value ?? []) && allStrings(f.default ?? []);
+  return f.type === "array" && !SPECIAL_LISTS.has(f.pointer) && !isArgv(f.pointer) && allStrings(value ?? []) && allStrings(f.default ?? []);
 }
 /** 芯片输入：只按换行拆（粘贴多行 = 多项），去首尾空白、丢空串。不按逗号拆：glob（`**\/*.{pem,key}`）、带逗号的命令本身就是一项 */
 export const splitChips = (raw: string) => raw.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
@@ -264,7 +272,7 @@ export function footerState(draftCount: number, v: (SettingsValidation & { state
   if (!v.valid) return { canReview: false, tone: "bad", text: `${v.issues?.length || 1} 项需要处理` };
   const n = v.normalizedPatches?.length ?? draftCount;
   if (!n) return { canReview: false, tone: "ok", text: "配置已同步 · 没有有效修改" };
-  return { canReview: true, tone: "ask", text: `${n} 项待应用 · 点击保存实时生效` };
+  return { canReview: true, tone: "ask", text: `${n} 项待应用 · 审阅后保存` };
 }
 
 /** 冻结：任何一笔设置事务停在 manual-repair（要人修），控制面全部写操作禁用 */
@@ -276,6 +284,9 @@ export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   engine: [["claude", "Claude Code"], ["codex", "Codex"], ["agy", "Antigravity"], ["codebuddy", "CodeBuddy"]],
   provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["pi", "pi"]],
   permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
+  mode: [["session", "主会话"], ["simple", "一次性分派"]],
+  memoryMode: [["core", "核心记忆"], ["full", "完整记忆"]],
+  groupPolicy: [["unmuted", "私聊和未静音群"], ["p2p", "仅私聊"], ["all", "私聊和所有群"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
   defaultVisibility: [["passcode", "凭码访问（/share/code/…）"], ["link", "持链免登（/share/link/…）"], ["private", "私密 · 仅本人（/share/private/…）"]],
   frequency: [["weekly", "每周一次"], ["weekdays", "仅工作日（周一至周五）"], ["daily", "每天"]],
@@ -294,7 +305,9 @@ export const TZ_LIST = ["Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/S
 
 const CONFIRMATION_LABELS: Record<string, string> = {
   "dashboard-origin-change": "修改工作台监听范围或端口（需重启服务生效）",
-  "command-execution": "修改外部命令或启动参数（影响引擎执行）",
+  "command-execution": "修改外部命令或启动参数，已确认程序和参数可信",
+  "github-all-repositories": "将 GitHub 通知范围扩大到全部仓库",
+  "high-risk-setting": "修改高风险设置，已核对变更范围",
   "full-access": "允许完整访问权限（放开工作区目录限制）",
 };
 export function confirmationLabel(code: string, tr: (k: string) => string): string {
@@ -309,6 +322,3 @@ export function diffValue(v: unknown, tr: (k: string) => string): { text: string
   if (Array.isArray(v) && v.length === 0) return { text: "[]", empty: true };
   return { text: JSON.stringify(v) };
 }
-
-/** 显示用：值转成一行字 */
-export const jsonText = (v: unknown) => (typeof v === "string" ? (v === "" ? "（空）" : v) : v === undefined || v === null ? "（空）" : JSON.stringify(v));

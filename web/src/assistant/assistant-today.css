@@ -29,7 +29,64 @@
 .nx-as-greeting img { border-radius: 14px; }
 .nx-as-greeting h2 { margin: 0; font-size: 24px; font-weight: 600; line-height: 1.35; color: var(--text-primary); }
 .nx-as-recipient { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
-.nx-as-new .nx-input { min-height: 72px; }
+.nx-as-new .nx-input { min-height: 72px; padding: 14px 16px 4px; }
+/* 输入和工具栏共用外框。保留按钮自己的键盘焦点。 */
+.nx-as-new .nx-input:focus-visible { outline: none; }
+.nx-as-new .nx-composer-box:has(.nx-input:focus-visible):not([data-drag]) { border-color: var(--focus-ring); }
+.nx-as-new .nx-composer-bar {
+  --tool-size: 32px; gap: 4px; padding: 4px 10px 10px 8px;
+}
+.nx-as-new .nx-composer-bar :is(.nx-attach, .nx-eng-chip, .nx-send, .nx-composer-quota) {
+  min-height: var(--tool-size); border-radius: var(--radius-row); font-size: 12.5px; line-height: 1.4;
+}
+.nx-as-new .nx-composer-bar .nx-attach { width: var(--tool-size); padding: 0; }
+.nx-as-new .nx-attach svg { width: 18px; height: 18px; }
+/* 给型号与参数预留可读宽度，放不下时让额度和发送整体换行。 */
+.nx-as-new .nx-composer-bar .nx-pop-anchor { flex: 1 1 0; }
+.nx-as-new .nx-composer-bar:has(.nx-composer-quota) .nx-pop-anchor {
+  flex-basis: min(200px, calc(100% - var(--tool-size) - 4px));
+}
+.nx-start-actions { display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: auto; }
+.nx-as-new .nx-composer-bar .nx-eng-chip {
+  max-width: min(100%, 360px); gap: 8px; padding: 0 8px; background: transparent;
+}
+.nx-as-new .nx-eng-chip:is(:hover, [aria-expanded="true"]):not(:disabled) { background: var(--surface-hover); }
+.nx-as-new .nx-start-model { color: var(--text-primary); font-size: 13px; font-weight: 500; }
+.nx-as-new [data-override="true"] .nx-start-model { color: color-mix(in srgb, var(--accent) 60%, var(--text-primary)); }
+.nx-as-new .nx-start-effort, .nx-as-new .nx-start-fast { flex: none; }
+.nx-as-new .nx-start-fast { display: inline-flex; align-items: center; gap: 2px; }
+.nx-as-new .nx-start-fast svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.nx-as-new :is(.nx-eng-chip, .nx-composer-quota)::after {
+  content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+/* 触发器只省略型号，菜单中可读到包括后缀在内的全名。 */
+.nx-as-new .nx-etp-pop { max-height: min(420px, calc(100dvh - var(--nx-etp-offset) - 10px)); }
+.nx-as-new .nx-etp-models { min-height: 48px; }
+.nx-as-new .nx-etp-model { height: auto; padding-block: 6px; line-height: 1.4; }
+.nx-as-new .nx-etp-model-t { white-space: normal; overflow-wrap: anywhere; }
+.nx-as-new .nx-composer-quota { gap: 8px; padding: 2px 8px; }
+.nx-start-windows { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
+.nx-start-window { display: inline-flex; align-items: center; gap: 6px; text-align: left; }
+.nx-start-window b { color: var(--text-primary); font-weight: 600; white-space: nowrap; }
+.nx-start-window svg { stroke-width: 2.5; stroke-linecap: butt; }
+.nx-as-new .nx-composer-bar .nx-send { flex: none; padding: 0 14px; font-size: 13px; font-weight: 600; }
+.nx-as-new .nx-composer-bar .nx-send:focus-visible { outline-offset: 2px; }
+.nx-as-new .nx-send kbd { padding: 0; margin: 0; background: none; }
+.nx-as-new .nx-send svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+/* 深色壁纸的自定义强调色有时较暗，提亮底色以衬托反色按钮文字。 */
+html[data-wp]:not([data-theme="light"]) .nx-as-new .nx-send {
+  background: color-mix(in srgb, var(--accent) 75%, var(--text-primary)); border-color: transparent;
+}
+html[data-wp]:not([data-theme="light"]) .nx-as-new .nx-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 60%, var(--text-primary));
+}
+@media (max-width: 759px), (pointer: coarse) {
+  .nx-as-new .nx-composer-bar { --tool-size: 44px; }
+}
+@container composer (max-width: 260px) {
+  .nx-as-new .nx-start-fast { display: none; }
+}
 .nx-as-new .nx-item-head { flex-wrap: wrap; padding-block: 8px; }
 .nx-as-focus .nx-rr-head { flex-wrap: wrap; }
 @media (max-width: 640px) {

@@ -40,3 +40,11 @@ test("角色建议等本人确认且执行任务已建立，才具备交接条�
   expect(target([done], "proposal")).toBe("task-2");
   expect(target([dispatched, done], "proposal")).toBeUndefined();
 });
+
+test("引用与重发引用即使只有一条派发也留在原话题", () => {
+  const quoted: AssistantMsg = { ...user, id: "u2", threadId: "u1", quote: { messageId: answer.id, role: "assistant", text: answer.text } };
+  const sent: AssistantMsg = { ...dispatched, id: "d2", replyTo: "u2" };
+  expect(target([answer, quoted, sent], "u2")).toBeUndefined();
+  expect(target([answer, { ...quoted, resendOf: "failed" }, sent], "u2")).toBeUndefined();
+  expect(target([answer, { ...quoted, quote: undefined }, sent], "u2")).toBe("task-1");
+});

@@ -18,6 +18,7 @@ import { RoleAv } from "../roles/bits.tsx";
 import { loadRoles, roles } from "../roles/store.ts";
 import { capOf, caps, defaultProvider, dialogChoice, modelDisplayName, providerEfforts, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
 import { DirPicker } from "./DirPicker.tsx";
+import { ComposerQuota } from "../work/meters.tsx";
 import { DraftHead } from "./Draft.tsx";
 import { dirsKey, dispatchBody, MATCHING_MSG, PICK_MSG, pickCandidates, roleHint, roleOptions, roleSubmit, validateDispatch } from "./dispatch-model.ts";
 import { addUploads, clearUploads, kb, removeUpload, uploadsFor } from "./uploads.ts";
@@ -75,6 +76,10 @@ export function DispatchForm() {
 
   const rl = roles.value || [];
   const ctx = { choice, preview: preview.p, previewTask: preview.task, previewDirs: preview.dirs, dirs: key };
+  // 自动匹配已确定角色时可以预览其额度，不把预览结果写入提交参数。
+  const resolvedRole = roleSubmit(ctx, task.trim());
+  const roleId = "role" in resolvedRole ? (resolvedRole.role === "auto" ? preview.p?.auto?.roleId : resolvedRole.role) : undefined;
+  const quota = provider ? { provider, model: ch.model } : rl.find(r => r.id === roleId)?.draftEngine;
   const hint = preview.err ? { text: preview.err, tone: "warn" as const } : roleHint(ctx, rl, !!dir.trim(), t);
   const cands = pickCandidates(ctx);
   const cross = choice === "auto" && preview.p?.cross && !crossSkip.includes(preview.p.cross.slugs.join("+")) ? preview.p.cross : null;
@@ -225,6 +230,7 @@ export function DispatchForm() {
           <div class="nx-dim">{remote ? t("远程客户端仅支持后台运行（默认 worktree 隔离）") : t("后台任务默认 worktree 隔离；terminal 模式会在本机拉起终端窗口")}</div>
           {fail && <div class="nx-alert" data-kind="error" role="alert">{t("没派出去：{0}", fail)}</div>}
           <div class="nx-f-acts">
+            {(bg || remote) && quota && <ComposerQuota provider={quota.provider} model={quota.model} showProvider={!provider} />}
             <button type="button" class="nx-btn ghost" onClick={() => navigate({ item: null })}>{t("取消")}</button>
             <button type="submit" class="nx-btn primary" disabled={busy || uploading > 0}>{t(busy ? "派发中…" : "派发")}</button>
           </div>

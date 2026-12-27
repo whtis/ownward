@@ -327,6 +327,8 @@ describe("界面 payload 截断（评审 W10-S）", () => {
     const long = "文".repeat(PAYLOAD_TEXT + 100);
     const m: AssistantMsg = { id: "u1", role: "user", text: long, ts: "2026-11-05T00:00:00Z" };
     const c = clipPayload(m);
+    const edge = clipPayload({ ...m, text: "文".repeat(PAYLOAD_TEXT - 1) + "😀" });
+    expect(edge.text).not.toMatch(/[\uD800-\uDFFF]/u);
     expect(c.text.length).toBeLessThan(long.length);
     expect(c.text).toContain(`原文共 ${long.length} 字`);
     const ask: AssistantMsg = { id: "a1", role: "assistant", text: "谁来？", ts: "2026-11-05T00:00:01Z", replyTo: "u1", ask: { options: [{ roleId: "r", name: "R" }], instruction: long } };

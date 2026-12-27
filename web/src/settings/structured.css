@@ -1,0 +1,26 @@
+/* 命令、仓库和单条项目规则在窄分栏中也保留独立的操作区。 */
+.nx-set-editor, .nx-set-record { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0; box-sizing: border-box; }
+.nx-set-record { padding: 12px; border-radius: var(--radius-row); border: 1px solid var(--border-subtle); }
+.nx-set-field:has(.nx-set-record) { grid-template-columns: minmax(0, 1fr); }
+.nx-set-editor { container-type: inline-size; }
+.nx-set-editor > button, .nx-set-record > button { justify-self: start; }
+.nx-set-record > .nx-set-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap: 8px; }
+.nx-set-record label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: 12.5px; color: var(--text-secondary); }
+.nx-set-help { flex: 1 0 100%; font-size: 12.5px; color: var(--text-secondary); line-height: 1.45; }
+.nx-set-line { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.nx-set-line .nx-btn { min-width: 28px; padding-inline: 6px; }
+.nx-set-line .mono { font-size: 12px; }
+.nx-set-line .nx-select { flex: 0 1 auto; }
+.nx-set-line .nx-set-input { flex: 1 1 0; width: 0; }
+.nx-set-editor .nx-select, .nx-set-editor .nx-set-input { max-width: 100%; min-width: 0; box-sizing: border-box; }
+@container (max-width: 460px) {
+  .nx-set-record > .nx-set-cols label:nth-child(3) { grid-column: 1 / -1; }
+}
+@container (max-width: 300px) {
+  .nx-set-line:has(button + button) { flex-wrap: wrap; }
+  .nx-set-line:has(button + button) .nx-set-input { flex-basis: calc(100% - 26px); }
+}
+@media (max-width: 760px) {
+  .nx-set-editor :is(.nx-set-input, .nx-select, .nx-btn), .nx-set-line :is(.nx-set-input, .nx-select, .nx-btn) { min-height: 44px; }
+  .nx-set-line .nx-btn { min-width: 44px; }
+}

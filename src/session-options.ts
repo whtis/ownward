@@ -22,12 +22,12 @@ export function effortsForProvider(providerId: "claude" | "codebuddy"): readonly
 
 /** Codex 各型号支持的思考深度：真相在官方缓存（codex-catalog.ts），这里只是同一张表的查询入口。
  *  未知型号返回 undefined——调用方必须拒绝而不是猜一档：CLI 不认识的档位下发出去就是 400。 */
-export function codexEffortsForModel(model: string | undefined): readonly CodexEffort[] | undefined {
-  return codexCatalogModel(model)?.efforts;
+export function codexEffortsForModel(model: string | undefined, home?: string): readonly CodexEffort[] | undefined {
+  return codexCatalogModel(model, home)?.efforts;
 }
-export function isCodexModelEffortPair(model: string | undefined, effort: string | undefined): boolean {
+export function isCodexModelEffortPair(model: string | undefined, effort: string | undefined, home?: string): boolean {
   if (effort === undefined) return true;
-  return isCodexEffort(effort) && codexEffortsForModel(model)?.includes(effort) === true;
+  return isCodexEffort(effort) && codexEffortsForModel(model, home)?.includes(effort) === true;
 }
 /** Provider 侧统一校验（Kernel 与 Runner consumer 共用，两边不许各写一份）：非法直接抛 Error */
 export function assertProviderOptions(providerId: "claude" | "codex" | "codebuddy" | "agy" | "pi", model?: string, effort?: string): void {

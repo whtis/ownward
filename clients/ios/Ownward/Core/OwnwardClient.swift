@@ -294,12 +294,20 @@ final class OwnwardClient: Sendable {
     /// 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null）
     func usage() async throws -> ProvidersUsage { try await get("/api/usage") }
     func agyUsage() async throws -> ProvidersUsage { try await get("/api/usage?provider=agy") }
-    func devSend(id: String, text: String, images: [OutImage] = [], uploadScope: String? = nil, clientMutationId: String? = nil) async throws -> OkMsg {
+    private static func quoteJSON(_ quote: MessageQuote) -> JSONValue {
+        .object(["messageId": .string(quote.messageId), "role": .string(quote.role), "text": .string(quote.text)])
+    }
+
+    static func devSendBody(id: String, text: String, images: [OutImage] = [], uploadScope: String? = nil, clientMutationId: String? = nil, quote: MessageQuote? = nil) -> [String: JSONValue] {
         var body: [String: JSONValue] = ["id": .string(id), "text": .string(text)]
         if !images.isEmpty { body["images"] = Self.imagesJSON(images) }
         if let uploadScope, !uploadScope.isEmpty { body["uploadScope"] = .string(uploadScope) }
         if let clientMutationId, !clientMutationId.isEmpty { body["clientMutationId"] = .string(clientMutationId) }
-        return try await post("/api/dev/send", body)
+        if let quote { body["quote"] = quoteJSON(quote) }
+        return body
+    }
+    func devSend(id: String, text: String, images: [OutImage] = [], uploadScope: String? = nil, clientMutationId: String? = nil, quote: MessageQuote? = nil) async throws -> OkMsg {
+        try await post("/api/dev/send", Self.devSendBody(id: id, text: text, images: images, uploadScope: uploadScope, clientMutationId: clientMutationId, quote: quote))
     }
 
     // MARK: - 仓库改动（改动抽屉页）
@@ -310,6 +318,7 @@ final class OwnwardClient: Sendable {
         try await get("/api/dev/repo/diff?id=" + Self.enc(id) + "&turn=" + Self.enc(turn))
     }
     func devInterrupt(id: String) async throws -> OkMsg { try await post("/api/dev/interrupt", ["id": .string(id)]) }
+    func devFork(id: String) async throws -> DispatchResult { try await post("/api/dev/fork", ["id": .string(id)]) }
 
     /// 跨引擎接力或同引擎重配：保留历史，下一轮使用新的 provider/model/effort。
     /// 旧 Run 结果未知时服务端回 errorCode=SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED，
@@ -439,12 +448,13 @@ final class OwnwardClient: Sendable {
     /// resendOf：「重发」那句的 id——GET /api/assistant 下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底）
     /// answers：ask_user 卡上点「提交」——{askId, picks:[{id, labels}]}；服务端按 picks 重新生成正文（text 照带作兜底），
     /// 同一张卡答过了回 {ok:true, msg:"这张卡已经答过了"}（幂等，不再发给主会话）
-    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, threadId: String? = nil, newThread: Bool = false, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) -> [String: JSONValue] {
+    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, threadId: String? = nil, newThread: Bool = false, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, answers: (askId: String, picks: [AskPick])? = nil, quote: MessageQuote? = nil) -> [String: JSONValue] {
         var b: [String: JSONValue] = ["text": .string(text)]
         if let clientMutationId, !clientMutationId.isEmpty { b["clientMutationId"] = .string(clientMutationId) }
         if let resendOf, !resendOf.isEmpty { b["resendOf"] = .string(resendOf) }
         if let threadId, !threadId.isEmpty { b["threadId"] = .string(threadId) }
         if newThread && threadId == nil && resendOf == nil && answers == nil { b["newThread"] = .bool(true) }
+        if let quote { b["quote"] = quoteJSON(quote) }
         if let engine {
             b["engine"] = .object(["provider": .string(engine.provider), "model": .string(engine.model), "effort": .string(engine.effort)])
         }
@@ -458,8 +468,8 @@ final class OwnwardClient: Sendable {
         }
         return b
     }
-    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, threadId: String? = nil, newThread: Bool = false, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) async throws -> AssistantSendResult {
-        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, threadId: threadId, newThread: newThread, engine: engine, images: images, uploadScope: uploadScope, answers: answers))
+    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, threadId: String? = nil, newThread: Bool = false, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, answers: (askId: String, picks: [AskPick])? = nil, quote: MessageQuote? = nil) async throws -> AssistantSendResult {
+        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, threadId: threadId, newThread: newThread, engine: engine, images: images, uploadScope: uploadScope, answers: answers, quote: quote))
     }
 
     static func assistantImagePath(msgId: String, index: Int) -> String {

@@ -795,6 +795,35 @@ describe("Kernel SessionService fork", () => {
     new SessionRepository(root).bind({ taskId: "fork", providerId: "claude", nativeRef: "fork-ref", cwd });
     const bound = inputForRunner(root, new SessionRepository(root).getById("fork")!, { text: "next" }); expect(bound).toMatchObject({ nativeRef: "fork-ref" }); expect("forkFrom" in bound).toBe(false);
   });
+  test("Codex 档位读原生线程设置，只有明确要求且匹配父档时才通过首轮快照继承", async () => {
+    const root = fresh(), home = join(root, "home"), dir = join(home, "sessions", "2026", "12", "26");
+    mkdirSync(dir, { recursive: true });
+    const ref = "00000000-0000-4000-8000-0000000000aa", file = join(dir, `rollout-2026-12-26-${ref}.jsonl`);
+    const model = "gpt-5.5";
+    const repo = new SessionRepository(root);
+    repo.reserve({ taskId: "origin", providerId: "codex", cwd: root, providerHome: home, model });
+    repo.bind({ taskId: "origin", providerId: "codex", nativeRef: ref, cwd: root, providerHome: home });
+    const service = new KernelSessionService(root, { roots: [root] }, { require() {} } as any);
+    const grants = { roots: [root], access: "workspace" as const };
+    const previous = cfg.providers.codex.fork;
+    try {
+      cfg.providers.codex.fork = true;
+      writeFileSync(join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: model, visibility: "list", service_tiers: [{ id: "priority" }] }] }));
+      writeFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "thread_settings_applied", thread_id: ref, thread_settings: { service_tier: "priority" } } }) + "\n");
+      expect((await service.states(["origin"])).get("origin")?.codexServiceTier).toBeUndefined();
+      expect((await service.state("origin")).codexServiceTier).toBe("priority");
+      expect((await service.states(["origin"])).get("origin")?.codexServiceTier).toBe("priority");
+      await expect(service.fork("origin", { taskId: "stale", inheritCodexServiceTier: "default" }, grants)).rejects.toMatchObject({ code: "SESSION_FORK_TIER_CHANGED" });
+      expect(repo.getByTaskId("stale")).toBeFalsy();
+      await service.fork("origin", { taskId: "regular" }, grants);
+      expect(inputForRunner(root, repo.getByTaskId("regular")!, { text: "go" })).not.toHaveProperty("forkServiceTier");
+      await service.fork("origin", { taskId: "fork", inheritCodexServiceTier: "priority" }, grants);
+      expect((await service.state("fork")).codexServiceTier).toBeUndefined();
+      expect(inputForRunner(root, repo.getByTaskId("fork")!, { text: "go" })).toMatchObject({ forkFrom: ref, forkServiceTier: "priority" });
+      repo.bind({ taskId: "fork", providerId: "codex", nativeRef: "00000000-0000-4000-8000-0000000000bb", providerHome: home, cwd: root });
+      expect(inputForRunner(root, repo.getByTaskId("fork")!, { text: "next" })).not.toHaveProperty("forkServiceTier");
+    } finally { cfg.providers.codex.fork = previous; }
+  });
   test("分叉首轮经 Runner 以 start-run 携带 forkFrom，session-updated 绑定新 ref 后原会话仍是原 ref", async () => {
     const root = fresh(), { cwd } = origin(root), calls: { kind: string; input: string }[] = [];
     const provider: RunnerProvider = { async *execute(command, input) { calls.push({ kind: command.kind, input }); const base = { commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId };

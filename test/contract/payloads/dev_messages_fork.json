@@ -1,0 +1,13 @@
+{
+  "messages": [],
+  "turn": "idle",
+  "alive": false,
+  "partial": "",
+  "pending": [],
+  "backend": "codex",
+  "providerId": "codex",
+  "control": "ownward",
+  "resume": null,
+  "forkUnavailableReason": "disabled",
+  "quotaUnavailable": true
+}

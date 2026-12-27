@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -19,6 +20,23 @@ class OwnwardClientHandoffTest {
     }
 
     @After fun tearDown() = server.shutdown()
+
+    @Test fun forkPostsOnlyTheSourceTaskAndRequiresANewId() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"task":{"id":"new-task","project":"example"}}"""))
+        assertEquals("new-task", client.devFork("old-task"))
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/dev/fork", req.path)
+        assertEquals("""{"id":"old-task"}""", req.body.readUtf8())
+        for (body in listOf("""{"ok":true}""", """{"ok":true,"task":{"id":null}}""",
+            """{"ok":true,"task":{"id":"old-task"}}""", """{"ok":false,"task":{"id":"new-task"}}""")) {
+            server.enqueue(MockResponse().setBody(body))
+            assertTrue(runCatching { client.devFork("old-task") }.exceptionOrNull() is ApiException)
+        }
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"ok":false,"msg":"分叉未启用"}"""))
+        assertEquals("分叉未启用", runCatching { client.devFork("old-task") }.exceptionOrNull()?.message)
+        assertEquals(6, server.requestCount)
+    }
 
     @Test fun handoffPostsProviderAndManualReason() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"ok":true,"msg":"ok"}"""))

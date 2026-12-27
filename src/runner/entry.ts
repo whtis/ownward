@@ -5,6 +5,7 @@ import { CodexRunnerProvider } from "../providers/codex/adapter.ts";
 import { AgyRunnerProvider } from "../providers/agy/adapter.ts";
 import { PiRunnerProvider } from "../providers/pi/adapter.ts";
 import { parseAgyExtraMcpServers } from "../agent-tools.ts";
+import { trackStartupSettings } from "../config/loaded-settings.ts";
 import { compactConfig } from "../compact-policy.ts";
 import { cfg, rotateLogFile, startConfigWatch } from "../util.ts";
 import { emitCoreLog } from "../kernel/observability/contracts.ts";
@@ -16,7 +17,7 @@ if (process.env.OWNWARD_RUNNER_ALLOW_FAKE === "1") throw new Error("生产 Runne
 const command=(id:"claude-code"|"codex"|"codebuddy"|"agy"|"pi",fallback:string):string[]=>{const value=cfg.providers?.[id]?.command;if(!Array.isArray(value)||!value.length||value.some((part:unknown)=>typeof part!=="string"||!part))return[fallback];return[...value];};
 const providers=new Map<string,ClaudeCodeRunnerProvider|CodexRunnerProvider|AgyRunnerProvider|PiRunnerProvider>();
 if(cfg.providers?.["claude-code"]?.enabled!==false){const provider=new ClaudeCodeRunnerProvider(command("claude-code","claude"),process.env,{dataRoot});providers.set(provider.id,provider);}
-if(cfg.providers?.codex?.enabled!==false){const provider=new CodexRunnerProvider(command("codex","codex"),process.env,{dataRoot,compactConfig:()=>compactConfig(cfg.engine)});providers.set(provider.id,provider);}
+if(cfg.providers?.codex?.enabled!==false){const provider=new CodexRunnerProvider(command("codex","codex"),process.env,{dataRoot,compactConfig:()=>compactConfig(cfg.engine),serviceTier:()=>cfg.providers?.codex?.serviceTier});providers.set(provider.id,provider);}
 // CodeBuddy（腾讯）：CLI 是 Claude Code 协议克隆，复用同一 adapter 换命令即可。
 // opt-in（enabled===true 才启）：默认装机没有这个 CLI，别让 resolver 报「未注册」变成常态
 if(cfg.providers?.codebuddy?.enabled===true){const provider=new ClaudeCodeRunnerProvider(command("codebuddy","codebuddy"),process.env,{dataRoot,providerId:"codebuddy"});providers.set(provider.id,provider);}
@@ -30,7 +31,7 @@ const resolver: RunnerProviderResolver = (providerId) => {
 // 它的 OWNWARD_DATA_ROOT 可能与 daemon 的 SOURCE_ROOT/data 口径分叉。
 // 生产 launchd 下两者是同一个绝对路径，breaker.json 因此和 daemon 写方共享。
 const breaker = createBreaker(join(dataRoot, "heartbeat"), { log: (m) => console.log(new Date().toISOString(), m) });
-const server = new RunnerServer(dataRoot, resolver, { breaker });for(const provider of providers.values())server.registerProvider(provider);server.start();
+const server = new RunnerServer(dataRoot, resolver, { breaker, pendingSettings: trackStartupSettings(cfg, "runner") });for(const provider of providers.values())server.registerProvider(provider);server.start();
 let shuttingDown = false;
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => { if (shuttingDown) return; shuttingDown = true; void server.shutdown(5_000).then(() => process.exit(0), (error) => { emitCoreLog({ event: "runner-shutdown-failed", moduleType: "runner", moduleId: "session-runner", operation: "shutdown", errorClass: (error as any)?.code || "UNKNOWN", msg: "runner shutdown failed" }); process.exit(1); }); });
 // runner.log 也是 launchd 一路追加，之前完全没有轮转：Provider 帧日志一天能写出几百 MB

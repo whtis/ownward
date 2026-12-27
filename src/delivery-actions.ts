@@ -946,6 +946,7 @@ export async function openDeliveryCard(
 } | { ok: false; msg: string }> {
   const t = deliveryDeps.task(taskId);
   if (!t) return { ok: false, msg: `找不到任务 ${taskId}` };
+  if (t.workflowAttemptId) return { ok: false, msg: "研发工作流任务只能在对应流程中放行" };
   const blocked = comparisonBlock(t, deliveryDeps.dataRoot);
   if (blocked) return { ok: false, msg: blocked };
   const cap = deliveryDeps.capability(t.projectDir);
@@ -1153,6 +1154,7 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
   }
   const t = deliveryDeps.task(input.taskId);
   if (!t) return { ok: false, msg: `任务 ${input.taskId} 不存在`, status: 404 };
+  if (t.workflowAttemptId) return { ok: false, msg: "研发工作流任务只能在对应流程中放行" };
   const blocked = comparisonBlock(t, deliveryDeps.dataRoot);
   if (blocked) return { ok: false, msg: blocked, status: 409 };
   const cap = deliveryDeps.capability(t.projectDir);

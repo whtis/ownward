@@ -60,12 +60,8 @@ test("四道门四格、策略四行是真开关、已记住的授权表：范�
   expect([...root.querySelectorAll<HTMLInputElement>(".nx-set-policy input[type='checkbox']")].map((x) => [x.getAttribute("data-ptr"), x.checked]))
     .toEqual([["/approval/precheck/enabled", false], ["/approval/mobileQuickAllow", true], ["/approval/oneAtATime", true]]);
   expect((root.querySelector(".nx-set-policy input[data-ptr='/approval/precheck/timeoutSec']") as HTMLInputElement).value).toBe("45");
-  // 预审引擎只住「模型」一节（2026-11-09）：这里一行只读，点了去模型节定位那一项
-  const ref = root.querySelector(".nx-set-modelref") as HTMLElement;
-  expect(ref.textContent).toContain("用的引擎：codex");
+  expect(root.querySelector(".nx-set-policy")?.textContent).toContain("预审引擎固定为 Codex");
   expect(root.querySelector(".nx-set-policy-row[data-field~='/approval/precheck/timeoutSec']")).toBeTruthy();
-  await click(ref.querySelector("button"));
-  expect(location.search).toBe("?tab=settings&item=models&field=%2Fapproval%2Fprecheck%2Fengine");
   const rows = [...root.querySelectorAll(".nx-set-rules tbody tr")];
   expect(rows.length).toBe(3);
   expect(rows.map((r) => r.querySelector(".nx-set-scope")?.getAttribute("data-scope"))).toEqual(["global", "session", "window"]);

@@ -1,7 +1,7 @@
 // Codex 会话分叉：codex exec 没有可验证的原生分叉命令，复制原会话 rollout 到一个新 thread id，
 // 之后对新 id 走普通 `exec resume`。原文件只读不写——原会话照常续聊，也不会撞它的 writer 锁
 // （锁按 thread id 分，见 ~/.codex/thread-writer-locks/<uuid>.lock）。
-// 未在真 CLI 上验证：新版 codex 还有 state_5.sqlite 线程表，若 resume 只认数据库，复制件会找不到，
+// 在 CLI 0.180.0-alpha.5.1 隔离验证过复制件可恢复。若后续版本只认数据库，复制件会找不到，
 // adapter 的 resume_not_found / nativeRef 漂移检查会让这一轮明确失败，原会话不受影响。默认由 providers.codex.fork 关着。
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from "fs";
 import { fsyncSync } from "../../fs-durable.ts";

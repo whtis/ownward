@@ -397,7 +397,7 @@ func threadBriefTitle(_ g: AssistantThread) -> String {
         }
     }
     let raw = g.user?.text ?? g.items.first?.text ?? ""
-    let rawLine = raw.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+    let rawLine = linkLabels(raw.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? "")
     let line = g.user == nil
         ? rawLine.replacingOccurrences(of: #"^#{1,6}\s*"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
         : rawLine
@@ -785,7 +785,7 @@ func activeTurnCompactSummary(_ active: AssistantActiveTurn, nowMs: Double = Dat
 /// 仅在本次访问刚刚发出的一轮触发。目标唯一性必须覆盖整个话题，不能在第二次派发落盘前抢跑。
 func singleHandoffTarget(_ g: AssistantThread, _ st: AssistantState, action: String?) -> String? {
     guard let action, !action.isEmpty, st.breaker == nil, !isThreadArchived(g, st),
-          let turn = g.turns.last, turn.items.contains(where: { m in
+          let turn = g.turns.last, turn.user?.quote == nil, turn.items.contains(where: { m in
               (m.dispatch != nil && (turn.user?.id == action || m.resolves == action)) ||
               (m.roleProposal?.id == action && m.roleProposal?.status == "dispatched" && m.roleProposal?.taskId != nil)
           }),

@@ -1,5 +1,19 @@
 package ai.ownward.app.ui
 
+import android.widget.Toast
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
@@ -34,15 +49,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -155,42 +167,122 @@ private fun parseBlocks(src: String): List<MdBlock> {
     return blocks
 }
 
-private val INLINE_MD_PATTERN = Regex("(\\*\\*(.+?)\\*\\*)|(\\*(.+?)\\*)|(`([^`]+)`)|(\\[([^\\]]+)]\\((https?://[^)\\s]+)\\))")
+// 只解析一层强调内的链接；代码始终是字面量。URL 不经 decode/encode，保留 query、+ 和 #code。
+internal val LocalLibraryBase = androidx.compose.runtime.staticCompositionLocalOf { "" }
+private const val TARGET = """(?:https?://|/share/|/library(?=[/?#]))(?:[^\s()<>]++|\([^\s()<>]*\))++"""
+private val rich = Regex("""\*\*(.+?)\*\*|\*(.+?)\*|`([^`]+)`|\[([^\[\]\n]+)\]\(($TARGET)\)|(https?://[^\s<>`\uFF0C\u3002\uFF01\uFF1F\uFF1B\u3001\uFF09]+)""", RegexOption.IGNORE_CASE)
 
-/** 行内语法：**粗** *斜* `代码` [文字](https://链接) */
-private fun inline(text: String, codeBg: androidx.compose.ui.graphics.Color, linkColor: androidx.compose.ui.graphics.Color): AnnotatedString =
-    buildAnnotatedString {
-        var rest = text
-        while (true) {
-            val m = INLINE_MD_PATTERN.find(rest) ?: break
-            append(rest.substring(0, m.range.first))
-            val g = m.groupValues
-            when {
-                g[2].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(g[2]) }
-                g[4].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(g[4]) }
-                g[6].isNotEmpty() -> withStyle(
-                    SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp)
-                ) { append(g[6]) }
-
-                g[8].isNotEmpty() -> {
-                    val link = LinkAnnotation.Url(
-                        g[9],
-                        TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-                    )
-                    withLink(link) { append(g[8]) }
-                }
-            }
-            rest = rest.substring(m.range.last + 1)
-        }
-        append(rest)
-    }
-
-@Composable
-private fun rememberInline(
+internal fun inline(
     text: String,
     codeBg: androidx.compose.ui.graphics.Color,
     linkColor: androidx.compose.ui.graphics.Color,
-): AnnotatedString = remember(text, codeBg, linkColor) { inline(text, codeBg, linkColor) }
+    base: String = "",
+    plain: Boolean = false,
+): AnnotatedString = buildAnnotatedString {
+    fun addLink(label: String, target: String) {
+        val url = libraryUrl(target, base)
+        val strong = label.startsWith("**") && label.endsWith("**") && label.length > 4
+        val style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline,
+            fontWeight = if (strong) FontWeight.Bold else null)
+        val start = length
+        withStyle(style) { append(if (strong) label.drop(2).dropLast(2) else label) }
+        addStringAnnotation("url", url, start, length)
+    }
+    fun parse(value: String, nested: Boolean) {
+        var cursor = 0
+        for (m in rich.findAll(value)) {
+            append(value.substring(cursor, m.range.first))
+            val g = m.groupValues
+            when {
+                g[4].isNotEmpty() -> if (g[5].startsWith('/') && base.isEmpty()) append(m.value) else addLink(g[4], g[5])
+                g[6].isNotEmpty() -> {
+                    var url = g[6].trimEnd('.', ',', ';', '!', ']', '}', '"')
+                    if (url.endsWith(')') && url.count { it == ')' } > url.count { it == '(' }) url = url.dropLast(1)
+                    addLink(url, url)
+                    append(g[6].drop(url.length))
+                }
+                g[3].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, fontSize = 13.sp)) {
+                    append(if (plain) m.value else g[3])
+                }
+                nested || (plain && !m.value.contains("](") && !m.value.contains("://")) -> append(m.value)
+                else -> {
+                    val bold = g[1].isNotEmpty()
+                    withStyle(if (bold) SpanStyle(fontWeight = FontWeight.Bold) else SpanStyle(fontStyle = FontStyle.Italic)) {
+                        parse(if (bold) g[1] else g[2], true)
+                    }
+                }
+            }
+            cursor = m.range.last + 1
+        }
+        append(value.substring(cursor))
+    }
+    parse(text, false)
+}
+
+@Composable
+internal fun rememberInline(
+    text: String,
+    codeBg: androidx.compose.ui.graphics.Color = ownwardColors.Surface3,
+    linkColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.primary,
+    plain: Boolean = false,
+): AnnotatedString {
+    val base = LocalLibraryBase.current
+    return remember(text, codeBg, linkColor, base, plain) { inline(text, codeBg, linkColor, base, plain) }
+}
+
+// Compose 当前版本的 LinkAnnotation 会吞掉长按并在松手时打开浏览器。
+// 不消费 down，让 SelectionContainer 和滚动容器优先；只响应字形范围内的短按。
+@Composable
+internal fun InlineText(
+    text: AnnotatedString,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight? = null,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+) {
+    val links = remember(text) { text.getStringAnnotations("url", 0, text.length) }
+    if (links.isEmpty()) {
+        Text(text, modifier, color = color, style = style, fontWeight = fontWeight, maxLines = maxLines, overflow = overflow)
+        return
+    }
+    val handler = LocalUriHandler.current
+    val context = LocalContext.current
+    val layout = remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    fun open(url: String): Boolean = try {
+        handler.openUri(url)
+        true
+    } catch (_: IllegalArgumentException) {
+        Toast.makeText(context, tr("无法打开链接", "Could not open link"), Toast.LENGTH_SHORT).show()
+        false
+    }
+
+    Text(text, style = style, color = color, fontWeight = fontWeight, maxLines = maxLines, overflow = overflow,
+        onTextLayout = { layout.value = it },
+        modifier = modifier.semantics {
+            customActions = links.map { link ->
+                val title = text.text.substring(link.start, link.end)
+                CustomAccessibilityAction(tr("打开 $title", "Open $title")) { open(link.item) }
+            }
+        }.pointerInput(text, handler) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+                if (up.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis ||
+                    (up.position - down.position).getDistance() > viewConfiguration.touchSlop) return@awaitEachGesture
+                val result = layout.value ?: return@awaitEachGesture
+                // getOffsetForPosition 给的是最近的插入点，字形右半边会返回下一个 offset。
+                val offset = result.getOffsetForPosition(up.position)
+                val index = (offset downTo offset - 1).firstOrNull {
+                    it in text.indices && result.getBoundingBox(it).contains(up.position)
+                } ?: return@awaitEachGesture
+                val link = links.firstOrNull { index in it.start until it.end } ?: return@awaitEachGesture
+                up.consume()
+                open(link.item)
+            }
+        })
+}
 
 @Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier) {
@@ -213,7 +305,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                 )
             }
             when (block) {
-                is MdBlock.Heading -> Text(
+                is MdBlock.Heading -> InlineText(
                     rememberInline(block.text, codeBg, linkColor),
                     style = when (block.level) {
                         1 -> MaterialTheme.typography.titleLarge
@@ -222,7 +314,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                     },
                 )
 
-                is MdBlock.Paragraph -> Text(
+                is MdBlock.Paragraph -> InlineText(
                     rememberInline(block.text, codeBg, linkColor),
                     style = MaterialTheme.typography.bodyLarge,
                 )
@@ -236,7 +328,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                             .fillMaxHeight()
                             .background(MaterialTheme.colorScheme.outline)
                     )
-                    Text(
+                    InlineText(
                         rememberInline(block.lines.joinToString("\n"), codeBg, linkColor),
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -247,12 +339,15 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                 is MdBlock.ListBlock -> Column {
                     block.items.forEachIndexed { n, item ->
                         Row(Modifier.padding(top = if (n > 0) 4.dp else 0.dp)) {
-                            Text(
-                                if (block.ordered) "${n + 1}. " else "•  ",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
+                            // 排版生成的项目符号不属于正文，避免送回无法匹配的选区。
+                            DisableSelection {
+                                Text(
+                                    if (block.ordered) "${n + 1}. " else "•  ",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            InlineText(
                                 rememberInline(item, codeBg, linkColor),
                                 style = MaterialTheme.typography.bodyLarge,
                             )
@@ -299,12 +394,14 @@ private fun CodeBlock(lang: String, code: String) {
                 .padding(start = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                lang.ifBlank { "code" },
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                color = ownwardColors.TextDim,
-            )
+            DisableSelection {
+                Text(
+                    lang.ifBlank { "code" },
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = ownwardColors.TextDim,
+                )
+            }
             Spacer(Modifier.weight(1f))
             IconButton(
                 onClick = {
@@ -354,7 +451,7 @@ private fun MdTable(
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 (0 until cols).forEach { c ->
-                    Text(
+                    InlineText(
                         rememberInline(table.header.getOrElse(c) { "" }, codeBg, linkColor),
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
@@ -366,7 +463,7 @@ private fun MdTable(
                 Box((if (wide) Modifier.width(colWidth * cols + 20.dp) else Modifier.fillMaxWidth()).height(1.dp).background(ownwardColors.OutlineFaint))
                 Row((if (wide) Modifier else Modifier.fillMaxWidth()).padding(horizontal = 10.dp, vertical = 8.dp)) {
                     (0 until cols).forEach { c ->
-                        Text(
+                        InlineText(
                             rememberInline(r.getOrElse(c) { "" }, codeBg, linkColor),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = (if (wide) Modifier.width(colWidth) else Modifier.weight(1f)).padding(end = 6.dp),

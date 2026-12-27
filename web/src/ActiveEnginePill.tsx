@@ -1,5 +1,5 @@
 // 低调「派发默认引擎」入口：
-// 宽栏和窄轨都用同一个派发引擎标注账号额度，切换模型不切换额度来源。
+// 这里只设置默认值，当前会话额度留在输入框。
 // 点击统一按需加载轻量无按钮菜单（挂到 document.body 防裁切）。
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -9,7 +9,6 @@ import { t } from "./i18n.ts";
 import { toastImportError } from "./lazy.tsx";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
-import { QuotaBars } from "./work/meters.tsx";
 
 export const ENGINE_SHORT: Record<string, string> = {
   claude: "Claude",
@@ -25,7 +24,7 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [Picker, setPicker] = useState<FunctionComponent<EngineTuplePickerProps> | null>(null);
-  // 以整行定位菜单，避免宽栏左侧的短按钮被当成窄轨，弹层向右盖住额度。
+  // 以整行定位菜单，避免宽栏左侧的短按钮被当成窄轨。
   const rowRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -73,7 +72,8 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
     : t("派发默认引擎：跟随角色（点击切换）");
 
   return (
-    <div class="nx-quota" ref={rowRef}>
+    <div class="nx-default-engine" ref={rowRef}>
+      {!slim && <span>{t("派发默认引擎")}</span>}
       <button
         type="button"
         class={slim ? "nx-rail-engine" : "nx-sb-engine"}
@@ -87,7 +87,6 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
         <span class={slim ? "nx-rail-engine-val" : "nx-sb-engine-v"}>{shortLabel}</span>
         <span class="nx-sb-engine-chev" aria-hidden="true">▾</span>
       </button>
-      <QuotaBars provider={activeProvider} />
       {open && Picker && (
         <Picker
           mode="global"

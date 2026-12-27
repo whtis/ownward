@@ -4,7 +4,7 @@
 // 规则存 data/approval-rules.json，审计存 data/approval-audit.jsonl。
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
-import { DATA, cfg, ensureDir, log } from "./util.ts";
+import { DATA, cfg, dashboardPort, ensureDir, log } from "./util.ts";
 import { splitShell } from "./verify-commands.ts";
 
 export type RuleScope = "session" | "global";
@@ -98,9 +98,9 @@ const CURL_SH = /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b/;
 const OPT_END = "(?=\\s|$|['\"])";
 // daemon 自己的接口（评审第 2 条）：一条「总是允许 curl」不能顺带放行 curl 127.0.0.1:4517/api/decisions/…
 const SELF_PORT = Number(cfg.dashboard?.port) || 4517;
-const SELF_API = new RegExp(`(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|0\\.0\\.0\\.0)\\s*:\\s*(?:${[...new Set([SELF_PORT, 4517])].join("|")})(?!\\d)`, "i");
+const selfApi = () => new RegExp(`(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|0\\.0\\.0\\.0)\\s*:\\s*(?:${[...new Set([SELF_PORT, 4517, Number(dashboardPort()), Number(cfg.dashboard?.port)])].filter(Number.isSafeInteger).join("|")})(?!\\d)`, "i");
 const RISKY_KEYS: { re: RegExp; key: string }[] = [
-  { re: SELF_API, key: "ownward api" },
+  { get re() { return selfApi(); }, key: "ownward api" },
   { re: CURL_SH, key: "curl | sh" },
   // git push 允许中间夹 -C <dir>/其它 flag；force-push 单独成规则：--force*、组合短选项（-f / -uf / -fu）、+refspec
   { re: new RegExp(`\\bgit\\b[^\\n]*\\bpush\\b[^\\n]*(?:\\s--force[\\w-]*${OPT_END}|\\s-[a-zA-Z]*f[a-zA-Z]*${OPT_END}|\\s['"]?\\+[^\\s'"])`), key: "git push --force" },

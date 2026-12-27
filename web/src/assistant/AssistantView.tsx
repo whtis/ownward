@@ -1,7 +1,7 @@
 // 新会话只提供一个草稿。as:<id> 展示这一项的完整历史，只有本页刚发出的单派发会自动交给执行会话。
 import { Fragment } from "preact";
 import { signal, useComputed } from "@preact/signals";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { focusFor, type SearchFocus } from "../palette/focus.ts";
 import { useLocate } from "../palette/locate.ts";
 import { ApiError, getJSON, mutationId, postResult } from "../api.ts";
@@ -28,6 +28,7 @@ import {
 import { FileAttachmentCards, Md, Sq, uploadFileCards, UserText } from "../work/bits.tsx";
 import { JumpLatest, useFollow } from "../work/follow.tsx";
 import { BackButton } from "../work/BackButton.tsx";
+import { QuoteButton, QuotePreview, ReplyScope } from "../work/ReplyQuote.tsx";
 import { Composer, focusComposer, type ComposerSend } from "../work/Composer.tsx";
 import { Dock } from "../work/Dock.tsx";
 import { Collaboration } from "../work/Collaboration.tsx";
@@ -152,10 +153,12 @@ function Report({ m, go, selected }: { m: AssistantMsg; selected?: SearchFocus; 
   const r = m.report!;
   const status = ({ done: "有结论", interrupted: "被停掉了", unknown: "结果未知", cancelled: "没有下发" } as Record<string, string>)[r.outcome] || "没办成";
   return (
-    <div class="nx-role-report" data-search-hit={!!selected || undefined} data-outcome={r.outcome}>
+    <div class="nx-role-report" data-search-hit={!!selected || undefined} data-outcome={r.outcome}
+      data-share-report={selected ? "" : undefined} data-role={selected ? "assistant" : undefined}>
       <div class="nx-rr-head">
         <b>{r.roleName || r.project || t("角色")}</b>
         <span class="nx-rr-st">{t(status)} · {hhmm(m.ts)}</span>
+        {selected && <QuoteButton messageId={m.id} role="assistant" text={m.text} />}
         <button type="button" class="nx-link" onClick={() => go(r.taskId)}>{t("查看结果并继续 ›")}</button>
       </div>
       {selected && <Md outputFiles text={m.text} />}
@@ -276,7 +279,8 @@ function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnsw
         <div class="nx-msg" data-role="user" data-search-hit={u.id === matchId || undefined}>
           <Sq me name={t("我")} />
           <div class="nx-cv-body nx-cv-mine">
-            <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(u.ts)}</span></div>
+            <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(u.ts)}</span><QuoteButton messageId={u.id} role="user" text={u.text} /></div>
+            {u.quote && <QuotePreview quote={u.quote} />}
             <UserText text={u.text} clamp={long && !qOpen} />
             {(u.images || []).length > 0 && <div class="nx-imgs">{(u.images || []).map((_, k) => <a key={k} class="nx-img" href={`/api/assistant/image?msg=${encodeURIComponent(u.id)}&i=${k}`} target="_blank" rel="noopener"><img src={`/api/assistant/image?msg=${encodeURIComponent(u.id)}&i=${k}`} alt={t("附图")} loading="lazy" /></a>)}</div>}
             {(u.uploads || []).length > 0 && (
@@ -298,13 +302,18 @@ function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnsw
         return isRealErrorMsg(m) && !m.roleProposal && !m.report ? <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-alert" data-kind="error" role="alert">{bodyText}
           {(m.delivery === "breaker-rejected" || m.delivery === "engine-rejected") && u && canRetry && <button type="button" class="nx-btn sm ghost" disabled={!!st.breaker} onClick={() => onResend(u.id)}>{t("重发")}</button>}
         </div>
-        : isShiftAlertMsg(m) && !m.roleProposal ? <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-alert nx-as-shift-alert" data-kind="warning" role="status"><Md text={bodyText} class="nx-doc" /></div>
+        : isShiftAlertMsg(m) && !m.roleProposal ? <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-alert nx-as-shift-alert" data-kind="warning" role="status" data-share-report="" data-role="assistant">
+            <QuoteButton messageId={m.id} role="assistant" text={bodyText} />
+            <Md text={bodyText} class="nx-doc" />
+          </div>
         : m.report ? <Report key={m.id} selected={m.id === matchId ? match : undefined} m={m} go={go} />
         : (
           <div key={m.id} data-search-hit={m.id === matchId || undefined} class="nx-msg" data-role="assistant">
             <Sq assistant name={assistantName()} />
             <div class="nx-cv-body">
-              <div class="nx-cv-who"><b>{assistantName()}</b><span class="mono">{hhmm(m.ts)}</span>{m.mode === "simple" && <span class="nx-as-simple" title={t(SIMPLE_WHY)}>{t("简化模式")}</span>}</div>
+              <div class="nx-cv-who"><b>{assistantName()}</b><span class="mono">{hhmm(m.ts)}</span>{m.mode === "simple" && <span class="nx-as-simple" title={t(SIMPLE_WHY)}>{t("简化模式")}</span>}
+                {!m.askUser && !m.roleProposal && <QuoteButton messageId={m.id} role="assistant" text={bodyText} />}
+              </div>
               {m.roleProposal ? <RoleProposal m={m} go={go} onDispatch={onDispatch} /> : m.askUser ? <AskUser m={m} onAnswer={onAnswer} /> : <Md outputFiles text={bodyText} class="nx-doc" />}
               {m.dispatch && <DispatchCard d={m.dispatch} go={go} />}
               {m.ask && <AskCard m={m} resolved={resolved.has(m.id)} onChoose={onChoose} />}
@@ -318,12 +327,13 @@ function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnsw
 
 function ThreadView({
   g, st, consults, asking, decisions,
-  onSendReply, onChoose, onResend, onAnswer, onDispatch, onArchive, onShare,
+  onSendReply, onQuote, onChoose, onResend, onAnswer, onDispatch, onArchive, onShare,
 }: {
   g: Thread; st: AssistantState;
   consults?: AssistantActivity[];
   asking: string[];
   decisions: DecisionView[];
+  onQuote: () => void;
   onSendReply: (threadKey: string, ...message: Parameters<ComposerSend>) => Promise<boolean>;
   onChoose: (a: string, r: string) => void;
   onResend: (id: string) => void;
@@ -416,6 +426,7 @@ function ThreadView({
         </div>
       </header>
       {progress && <Collaboration view={progress} selected={parentId} />}
+      <ReplyScope scope={parentId} enabled={!decisions.length} focus={onQuote}>
       <div class="nx-chat nx-main" ref={focusScrollRef} onScroll={follow.onScroll} data-follow="">
         <div class="nx-chat-col nx-main-col nx-as-focus-col">
           {(hasTurn || asking.length > 0) && (
@@ -467,6 +478,7 @@ function ThreadView({
         item={pseudoItem(`assistant:${g.key}`, assistantName())}
         target={{ kind: "assistant" }}
         dev={null}
+        defaultEngine={st.replyEngine || {}}
         breaker={st.breaker}
         onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
         above={<>
@@ -493,6 +505,7 @@ function ThreadView({
           return ok;
         }}
       />
+      </ReplyScope>
     </section>
   );
 }
@@ -592,9 +605,11 @@ function StartConversation({ itemId, st, onSend }: { itemId: string; st: Assista
           )}
           {assistantError.value && <div class="nx-stale" role="alert">{t("主助手暂时无法载入：{0}", assistantError.value)}</div>}
           <Composer
+            startPage
             item={pseudoItem(itemId, assistantName())}
             target={{ kind: "assistant" }}
             dev={null}
+            defaultEngine={daemonState.value?.assistantEngine || st?.replyEngine || {}}
             breaker={st?.breaker}
             onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
             above={
@@ -602,10 +617,12 @@ function StartConversation({ itemId, st, onSend }: { itemId: string; st: Assista
                 <span>{t("发给 {0}", assistantName())}</span>
                 {st?.mode === "simple" && <span class="nx-chip nx-as-mode" title={t(SIMPLE_WHY)}>{t("简化模式")}</span>}
                 <span class="nx-spacer" />
-                {roomsLabEnabled() && (
+                {roomsLabEnabled() && <>
+                  <button type="button" class="nx-btn sm" data-act="new-workflow"
+                    onClick={() => navigate({ item: "new:workflow", turn: null })}>{t("需求箱")}</button>
                   <button type="button" class="nx-btn sm" data-act="new-room"
                     onClick={() => navigate({ item: "new:room", turn: null })}>{t("新建协作室")}</button>
-                )}
+                </>}
                 <button type="button" class="nx-btn sm" data-act="choose-role" onClick={openPicker}>{t("选角色")}</button>
               </div>
             }
@@ -687,29 +704,35 @@ export function AssistantView({ itemId }: { itemId: string }) {
       for (const event of events) document.removeEventListener(event, cancel, true);
     };
   }, []);
+  const quoteHere = useCallback(() => {
+    // 引用是留在这张卡继续聊的明确选择。即使随后取消引用，之前的派发也不再自动带走用户。
+    revision.current++;
+    setHandoff(null);
+    focusComposer();
+  }, []);
   const snapshot = () => ({ from: route.peek(), revision: revision.current });
   const current = (visit: Omit<Handoff, "id">) => visit.from === route.peek() && visit.revision === revision.current && !document.hidden && !focusFor(itemId);
   useEffect(() => {
     if (!handoff || !focused || !st || decisions.length || handoff.from.item !== itemId || !current(handoff)) return;
     const taskId = singleHandoffTarget(focused, st, handoff.id);
-    if (!taskId || getDraft(`assistant:${focused.key}`) || document.querySelector(".nx-as-focus .nx-thumbs")) return;
+    if (!taskId || getDraft(`assistant:${focused.key}`) || document.querySelector(".nx-as-focus .nx-thumbs, .nx-as-focus .nx-composer .nx-quote")) return;
     setHandoff(null);
     navigate({ item: taskId, view: "chat", turn: null, drawer: null }, { replace: true });
     void refreshWork();
   }, [st, handoff, itemId, decisions.length]);
 
-  const send = async (key: string, ...[text, imgs, cmid, engine, uploadScope]: Parameters<ComposerSend>) => {
+  const send = async (key: string, ...[text, imgs, cmid, engine, uploadScope, quote]: Parameters<ComposerSend>) => {
     if (!imgs.length && !uploadScope && /^\/(new|clear)$/.test(text.trim())) {
       navigate({ item: "assistant", turn: null, drawer: null });
       if (!key) focusComposer();
       return true;
     }
     const visit = snapshot();
-    const res = await sendToAssistant(text, cmid, imgs, key, engine, uploadScope);
+    const res = await sendToAssistant(text, cmid, imgs, key, engine, uploadScope, quote);
     if (!res.ok) return false;
     if (res.id && current(visit)) {
       if (!key) navigate({ item: `as:${res.id}`, turn: null, drawer: null }, { replace: true });
-      setHandoff({ ...snapshot(), id: res.id });
+      setHandoff(quote ? null : { ...snapshot(), id: res.id });
     } else if (!key) {
       toast(t("会话已创建，请在列表中查看"));
     }
@@ -778,7 +801,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
     const visit = snapshot();
     const r = await postResult<{ id?: string; msg?: string }>("/api/assistant/send", { text: m.text, clientMutationId: cmid, threadId: focused?.key, resendOf: id });
     if (r.ok) resendIds.delete(id);
-    if (r.ok && r.id && current(visit)) setHandoff({ ...visit, id: r.id });
+    if (r.ok && r.id && current(visit)) setHandoff(m.quote ? null : { ...visit, id: r.id });
     toast(r.ok ? t("已重发") : t(r.msg || "没发出去"), r.ok ? "info" : "bad");
     await refreshAssistant();
   };
@@ -841,6 +864,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
       consults={consults}
       asking={runningRoles({ activity: consults })}
       onSendReply={send}
+      onQuote={quoteHere}
       onChoose={(a, r) => void choose(a, r)}
       onResend={(id) => void resend(id)}
       onAnswer={answer}

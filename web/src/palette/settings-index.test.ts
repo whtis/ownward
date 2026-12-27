@@ -25,3 +25,15 @@ test("输「卡住」直达「启用卡住巡检」，英文译文也能搜", ()
   expect(filterLocal(all, "/watchdog/enabled").map((x) => x.key)).toEqual(["field:/watchdog/enabled"]);
   expect(filterLocal(all, "watchdog").length).toBe(0);   // pointer 不以 / 开头时不参与匹配
 });
+
+test("分叉和加速在 ⌘K 里可以按名称、旧名和路径定位", () => {
+  const all = localItems({ sections: [], work: [], settings: settingItems(schema, tr) });
+  for (const [leaf, queries] of [
+    ["fork", ["分叉续聊", "会话分叉", "providers.codex.fork", "/providers/codex/fork"]],
+    ["serviceTier", ["Fast", "加速", "providers.codex.serviceTier", "service_tier"]],
+  ] as const) for (const query of queries) {
+    expect(filterLocal(all, query).find(x => x.key === "field:/providers/codex/" + leaf)?.target).toEqual({
+      route: { tab: "settings", item: "models", field: "/providers/codex/" + leaf },
+    });
+  }
+});

@@ -153,6 +153,7 @@ describe("V4 staging mode in daemon & workbench", () => {
 
   test("stage-smoke parses console uncaught/resource failures cleanly", () => {
     expect(SMOKE_PAGES[0].path).toBe("/");
+    expect(SMOKE_PAGES).toContainEqual({ label: "next-workflow", path: "/?tab=work&item=new:workflow" });
     expect(SMOKE_PAGES.some((p) => p.path.startsWith("/legacy"))).toBe(false);
     const stderr = [
       '[1:2:0922/1:INFO:CONSOLE:1] "Uncaught TypeError: x is null", source: http://127.0.0.1:4519/notes.js (12)',

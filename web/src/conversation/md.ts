@@ -5,7 +5,7 @@
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
-const unescBasic = (s: string): string => s.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+const unescBasic = (s: string): string => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
 const LINE_FRAG_RE = /^L(\d+)(?:-L?(\d+))?$/i;
 
@@ -88,7 +88,7 @@ function renderLocalFilePill(parsed: ParsedFileUri, escapedLabel: string, output
     `<span class="nx-lf-name">${escapedLabel}</span>${badge}</button>`;
 }
 
-const MD_FILE_LINK_RE = /\[([^\]]+)\]\((file:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/gi;
+const MD_FILE_LINK_RE = /\[([^\]]+)\]\(((?:file:\/\/|\/(?!\/)|[a-z]:[\\/])(?:[^()\s]|\([^()\s]*\))+)\)/gi;
 const BARE_FILE_URI_RE = /file:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'\u0000\u0001　-〿＀-￯-])+/gi;
 
 // Codex 交付标记只认 path 与 purpose 两个引号属性。这里的路径是文件名原文，
@@ -96,7 +96,10 @@ const BARE_FILE_URI_RE = /file:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'\u0000\u0001�
 const CITATION_RE = /(?<![\\\w]):codex-file-citation\{[ \t]*(path|purpose)[ \t]*=[ \t]*"((?:[^"\\]|\\.)*)"[ \t]+(path|purpose)[ \t]*=[ \t]*"((?:[^"\\]|\\.)*)"[ \t]*\}/g;
 function outputFile(raw: string): ParsedFileUri | null {
   // 同时兼容 JSON 式双反斜杠与 Windows 原始路径。不可把 \t、\n 等目录前缀当转义字符。
-  const path = raw.replace(/\\(["\\])/g, "$1");
+  return absoluteFile(raw.replace(/\\(["\\])/g, "$1"));
+}
+
+function absoluteFile(path: string): ParsedFileUri | null {
   if (path.length > 4096 || path.trim() !== path || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(path)) return null;
   // 后端会把行号片段从本地路径剥离，不能以这个文件名提示保存另一个文件。
   if (/#L\d+(?:-L?\d+)?$/i.test(path)) return null;
@@ -105,6 +108,16 @@ function outputFile(raw: string): ParsedFileUri | null {
   const segments = path.slice(win ? 3 : 1).split(/[\\/]/);
   if (segments.some(p => !p || p === "." || p === "..")) return null;
   return { path, name: segments.at(-1)! };
+}
+
+// 助手常省略 file://。只在显式 Markdown 目标中补齐，复用 URI 的解码和行号逻辑。
+// 排除站内路由、查询串和非行号锚点，解码后再检查目录段，访问权仍由 daemon 判定。
+function absoluteLink(target: string): ParsedFileUri | null {
+  if (target.includes("?") || /#(?!L\d+(?:-L?\d+)?$)/i.test(target)) return null;
+  const uriPath = target.startsWith("/") ? target : "/" + target.replace(/\\/g, "/");
+  const file = parseLocalFileUri("file://" + uriPath);
+  if (!file || !absoluteFile(file.path) || /^\/(?:api|share|library|notes|verticals)(?:\/|$)/i.test(file.path)) return null;
+  return file;
 }
 
 function inlineMarkup(raw: string, outputLabel?: string): string {
@@ -129,11 +142,15 @@ function inlineMarkup(raw: string, outputLabel?: string): string {
   // 护住已组装的 <a> / 文件标签，免得裸链接规则再把属性里的 URL 包一层
   s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, t: string, u: string) =>
     `\u0001${links.push(m.includes("\u0001") ? literal(m) : `<a href="${u}" target="_blank" rel="noopener">${t}</a>`) - 1}\u0001`);
-  // 本地 file:// 链接（Claude / Codex / AGY 常输出 [name](file:///abs/path#L10)）：渲染成可点击的文件按钮，由工作台就地预览/下载/访达定位
+  // 绝对路径只在助手回答中识别，避免把外部消息或文档里的站点相对链接当作本机文件。
   s = s.replace(MD_FILE_LINK_RE, (m, t: string, u: string) => {
+    const uri = /^file:\/\//i.test(u);
+    if (!uri && !outputLabel) return m;
     if (m.includes("\u0001")) return `\u0001${links.push(literal(m)) - 1}\u0001`;
     const label = t.replace(/\u0000(\d+)\u0000/g, (__, n: string) => codes[+n]);
-    const parsed = parseLocalFileUri(unescBasic(u));
+    const target = unescBasic(u);
+    const parsed = uri ? parseLocalFileUri(target) : absoluteLink(target);
+    if (!parsed && !uri) return m;
     if (!parsed) return `\u0001${links.push(`<code>${label}</code>`) - 1}\u0001`;
     return `\u0001${links.push(renderLocalFilePill(parsed, label)) - 1}\u0001`;
   });

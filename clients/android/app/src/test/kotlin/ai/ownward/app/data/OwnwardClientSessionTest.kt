@@ -1,6 +1,8 @@
 package ai.ownward.app.data
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -8,6 +10,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OwnwardClientSessionTest {
+    @Test fun `引用与本次正文和发送目标分开，重发和新话题不携带引用`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val client = OwnwardClient(server.url("/").toString(), "tok")
+            val quote = MessageQuote("q-1", "assistant", "/new")
+            val text = "当时为何建议这个命令？"
+            repeat(2) { server.enqueue(MockResponse().setBody("""{"ok":true}""")) }
+            client.devSend("task", text, clientMutationId = "m", quote = quote)
+            client.assistantSend(text, "m", threadId = "thread", quote = quote)
+            for ((path, key, target) in listOf(Triple("dev", "id", "task"), Triple("assistant", "threadId", "thread"))) {
+                val request = server.takeRequest()
+                assertEquals("/api/$path/send", request.path)
+                val body = AppJson.parseToJsonElement(request.body.readUtf8()).jsonObject
+                assertEquals(setOf("text", key, "clientMutationId", "quote"), body.keys)
+                assertEquals(target, body[key]?.jsonPrimitive?.content)
+                assertEquals(text, body["text"]?.jsonPrimitive?.content)
+                assertEquals("""{"messageId":"q-1","role":"assistant","text":"/new"}""", body["quote"].toString())
+            }
+            assertTrue(runCatching { client.assistantSend(text, quote = quote) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching { client.assistantSend(text, threadId = "thread", resendOf = "u", quote = quote) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching { client.devSend("task", " /clear", quote = quote) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching { client.devSend("task", " ", uploadScope = "file", quote = quote) }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun `devMessagesIfChanged 支持 ETag 与 304 短路，devSend 带 uploadScope 与 clientMutationId`() = runBlocking {
         val server = MockWebServer()
         server.start()

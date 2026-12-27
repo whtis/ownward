@@ -24,6 +24,7 @@ export type DaemonState = {
   approval?: ApprovalPolicyState;
   /** 主助手的显示名（config assistant.name）。老 daemon 没有 → Ownward */
   assistantName?: string;
+  assistantEngine?: { provider: string; model?: string; effort?: string };
   activeEngine?: { provider: string; model: string; effort: string };
   /** 实验室功能开关（config.labs，默认关闭）。老 daemon 没有 → 全关 */
   labs?: Record<string, boolean>;

@@ -8,7 +8,7 @@ import { asThreadState, isThreadArchived, threadTaskIds, visibleTurnControls, ty
 export function singleHandoffTarget(g: Thread, st: AssistantState, id: string): string | undefined {
   if (!id || isThreadArchived(g, st) || st.breaker) return;
   const turn = g.turns.at(-1);
-  if (!turn || !turn.items.some((m) =>
+  if (!turn || turn.user?.quote || !turn.items.some((m) =>
     (m.dispatch && (turn.user?.id === id || m.resolves === id)) ||
     (m.roleProposal?.id === id && m.roleProposal.status === "dispatched" && m.roleProposal.taskId))) return;
   const tasks = threadTaskIds(g);

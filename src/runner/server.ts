@@ -132,7 +132,7 @@ export class RunnerServer {
   private readonly providerObservations = new Map<string,{lastSuccessAt:string|null;lastFailureAt:string|null;errorClass:string|null}>();
   readonly metrics: RunnerMetrics = { eventsAttempted: 0, observationalAppended: 0, observationalDropped: 0, pushDropped: 0, criticalAppendFailures: 0, providerTimeouts: 0, appendLatencyMsTotal: 0, appendLatencyMsMax: 0 };
   private draining = false;
-  constructor(readonly dataRoot: string, private readonly resolveProvider: RunnerProviderResolver, private readonly hooks: { beforeDispatchAppend?: () => void; beforeShutdownUnknownAppend?: () => void; providerNoProgressMs?: number; breaker?: Breaker } = {}) {
+  constructor(readonly dataRoot: string, private readonly resolveProvider: RunnerProviderResolver, private readonly hooks: { pendingSettings?: () => string[]; beforeDispatchAppend?: () => void; beforeShutdownUnknownAppend?: () => void; providerNoProgressMs?: number; breaker?: Breaker } = {}) {
     this.commands = new RunnerCommandJournal(dataRoot); this.events = new RunnerEventJournal(dataRoot);
   }
   registerProvider(provider:RunnerProvider):void{this.providers.add(provider);const id=provider.id??"unknown";if(!this.providerObservations.has(id))this.providerObservations.set(id,{lastSuccessAt:null,lastFailureAt:null,errorClass:null});}
@@ -201,7 +201,7 @@ export class RunnerServer {
     connection.authed = true;
     let body;
     try { body = parseRunnerRequestBody(request); } catch (error) { const code = (error as any)?.code === "RUNNER_INPUT_TOO_LARGE" ? "RUNNER_INPUT_TOO_LARGE" : "RUNNER_REQUEST_INVALID"; this.write(connection, response(request, "error", { code, message: error instanceof Error ? error.message : "request 非法" })); return; }
-    if (request.kind === "ping") { this.write(connection, response(request, "pong", { pid: process.pid, runnerApiVersion: RUNNER_API_VERSION, capabilities: ["quiesce", "resume"], buildIdentity: process.env.OWNWARD_RUNNER_BUILD_IDENTITY || "0".repeat(64), draining: this.draining, activeRuns: [...this.active.keys()], metrics: { ...this.metrics }, providers:this.providerHealth(), providerMetrics: Object.fromEntries([...this.providers].map((provider) => [provider.id ?? "unknown", provider.getMetrics?.() ?? {}])) })); return; }
+    if (request.kind === "ping") { this.write(connection, response(request, "pong", { pid: process.pid, pendingSettings: this.hooks.pendingSettings?.(), runnerApiVersion: RUNNER_API_VERSION, capabilities: ["quiesce", "resume"], buildIdentity: process.env.OWNWARD_RUNNER_BUILD_IDENTITY || "0".repeat(64), draining: this.draining, activeRuns: [...this.active.keys()], metrics: { ...this.metrics }, providers:this.providerHealth(), providerMetrics: Object.fromEntries([...this.providers].map((provider) => [provider.id ?? "unknown", provider.getMetrics?.() ?? {}])) })); return; }
     if (request.kind === "quiesce") { this.draining = true; this.write(connection, response(request, "accepted", { draining: true, activeRuns: [...this.active.keys()] })); return; }
     if (request.kind === "resume") { this.draining = false; this.write(connection, response(request, "accepted", { draining: false, activeRuns: [...this.active.keys()] })); return; }
     if (request.kind === "query-command") {

@@ -1,7 +1,7 @@
-# Ownward for iOS 4.12.0
+# Ownward for iOS 4.13.0
 
-Build 202612261.
+Build 202612271.
 
-- Improved cross-day task handoff: pending requests stay visible across days and jump straight to the source session, with single-dispatch handoff.
-- Displays official Antigravity (`agy`) per-model-group quota usage and reset times for 5-hour and weekly windows.
-- Engine pickers now use each engine's configured real default model and reasoning effort without ambiguous placeholder entries.
+- Added mobile session forking and moved live per-session / per-role engine quota usage and reset times into the composer.
+- Fixed Markdown links inside bold spans and Library relative/preview URLs (preserving `#code` fragments), cleaned Markdown from conversation titles, and upgraded selection and whole-message copy with native text views.
+- Added editable, redacted local share card previews across main-assistant, task, and observed sessions (hiding share links, passcodes, and credentials).

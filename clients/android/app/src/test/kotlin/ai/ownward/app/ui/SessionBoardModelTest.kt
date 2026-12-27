@@ -107,6 +107,8 @@ class SessionBoardModelTest {
         val base = AssistantState(messages = listOf(user, answer))
         fun target(state: AssistantState, id: String? = "u1") = singleHandoffTarget(asThreads(state).first(), state, id)
         assertEquals("task", target(base))
+        val quoted = user.copy(quote = MessageQuote("prior", "assistant", "已有派发"))
+        assertNull(target(base.copy(messages = listOf(quoted, answer))))
         assertNull(target(base, null))
         assertNull(target(base, "other"))
         assertNull(target(base.copy(busy = listOf("u1"))))

@@ -34,7 +34,8 @@ const GLYPH = { ok: "✓", bad: "✕", wait: "◆" } as const;
 
 export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; data: WorkItemDetailResponse | null; model: ConvModel | null; sessionId: string }) {
   const task: WorkItemDetail | null = data?.item || null;
-  const [deliverInfo, setDeliverInfo] = useState<TaskDeliveryInfo | null>(null);
+  const [delivery, setDeliverInfo] = useState<TaskDeliveryInfo | null>(null);
+  const deliverInfo = delivery?.taskId === sessionId ? delivery : null;
   const [deliverBusy, setDeliverBusy] = useState(false);
   const roomsOn = roomsLabEnabled();
   useEffect(() => { if (sessionId) void loadRepo(sessionId); }, [sessionId, task?.endedAt]);
@@ -46,7 +47,7 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
     return () => { live = false; };
   }, [sessionId, task?.branch, task?.endedAt, roomsOn, workTick]);
   const runDeliver = async (action: DeliveryActionKind) => {
-    if (!sessionId || deliverBusy) return;
+    if (!sessionId || deliverBusy || !deliverInfo || deliverInfo.workflowId) return;
     setDeliverBusy(true);
     const res = await deliverTaskApi(sessionId, action);
     setDeliverBusy(false);
@@ -133,13 +134,13 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
       <div class="nx-report-acts">
         <button type="button" class="nx-act" onClick={() => openDrawer("changes")}>{t("看改动")}</button>
         {prUrl && <a class="nx-act" href={safeUrl(prUrl)} target="_blank" rel="noopener">{t("打开 PR")}</a>}
-        {task?.branch && deliverInfo?.capability?.hasStageShip && (
+        {task?.branch && !deliverInfo?.workflowId && deliverInfo?.capability?.hasStageShip && (
           <button type="button" class="nx-act" disabled={deliverBusy} data-act="deliver-ship" onClick={() => void runDeliver("stage-ship")}>{t("预发布上线")}</button>
         )}
-        {task?.branch && !prUrl && deliverInfo?.capability?.isGit && (
+        {task?.branch && !deliverInfo?.workflowId && !prUrl && deliverInfo?.capability?.isGit && (
           <button type="button" class="nx-act" disabled={deliverBusy} data-act="deliver-pr" onClick={() => void runDeliver("pr")}>{t("开 PR")}</button>
         )}
-        {task?.branch && roomsOn && (
+        {task?.branch && roomsOn && deliverInfo && (!deliverInfo.workflowId || deliverInfo.roomId) && (
           <button type="button" class="nx-act" disabled={deliverBusy} data-act="upgrade-room" onClick={() => void upgradeRoom()}>
             {deliverInfo?.roomId ? t("打开协作室") : t("升为协作室")}
           </button>

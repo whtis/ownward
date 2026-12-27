@@ -48,6 +48,8 @@ export type SessionReceipt = {
 export type ToolOutcome = "ok" | "error" | "partial" | "denied" | "unknown";
 
 export type Msg = {
+  quoteId?: string;
+  quote?: import("./reply.ts").MessageQuote;
   role: string;
   name?: string;
   text?: string;

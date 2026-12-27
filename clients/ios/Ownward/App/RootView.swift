@@ -12,6 +12,7 @@ struct RootView: View {
     var body: some View {
         if let client = settings.client {
             MainShell(client: client)
+                .environment(\.libraryBase, client.base)
                 .id(settings.config)
                 .id(settings.langRevision)
         } else {
@@ -281,25 +282,25 @@ struct MainShell: View {
                 .toolbar(.hidden, for: .tabBar)
         case .task(let id):
             TaskDetailView(client: client, taskId: id) { nextId in
-                if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
+                if path.wrappedValue.last == route, !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
             }
         case .taskThread(let id, let n):
             TaskDetailView(client: client, taskId: id, threadIndex: n) { nextId in
-                if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
+                if path.wrappedValue.last == route, !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
             }
         case .item(let id, let view):
             if let t = threadParts(id) {
                 TaskDetailView(client: client, taskId: t.taskId, threadIndex: t.index, initialView: view) { nextId in
-                    if !nextId.isEmpty && nextId != t.taskId { path.wrappedValue.append(.task(nextId)) }
+                    if path.wrappedValue.last == route, !nextId.isEmpty && nextId != t.taskId { path.wrappedValue.append(.task(nextId)) }
                 }
             } else {
                 TaskDetailView(client: client, taskId: id, initialView: view) { nextId in
-                    if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
+                    if path.wrappedValue.last == route, !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
                 }
             }
         case .decision(let taskId, let requestId):
             TaskDetailView(client: client, taskId: taskId, initialView: .chat, focusRequestId: requestId) { nextId in
-                if !nextId.isEmpty && nextId != taskId { path.wrappedValue.append(.task(nextId)) }
+                if path.wrappedValue.last == route, !nextId.isEmpty && nextId != taskId { path.wrappedValue.append(.task(nextId)) }
             }
         case .today, .todayDraft:
             EmptyHint(text: tr("今日", "Today"))

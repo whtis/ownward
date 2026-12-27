@@ -15,7 +15,6 @@ import { lazyPage } from "../lazy.tsx";
 import type { Item as ItemView } from "./Item.tsx";
 import { composeTarget } from "./list-model.ts";
 import { Capsule } from "./Peek.tsx";
-import { startUsage } from "./meters.tsx";
 import { Workspace } from "../role-workspace/Workspace.tsx";
 import { syncSessionFromWork } from "./session-optimistic.ts";
 
@@ -54,7 +53,7 @@ export function WorkPage({ desktopSidebar = false }: { desktopSidebar?: boolean 
   const wRef = useRef(listW), wrap = useRef<HTMLDivElement>(null);
   wRef.current = listW;
 
-  useEffect(() => { startSelected(); startUsage(); if (!workItems.value) void refreshWork(); }, []);
+  useEffect(() => { startSelected(); if (!workItems.value) void refreshWork(); }, []);
   // 通知点击或桌面端唤醒落在工作页（含同路由重聚焦）：立刻刷新看板、待审与当前会话，确保最新回复/审批坞立即可见
   useEffect(() => {
     const onRefocus = () => {

@@ -129,6 +129,7 @@ struct DispatchView: View {
     @State private var dir = ""
     @State private var task = ""
     @State private var provider = "claude"
+    @State private var timezone: String?
     @State private var model = ""            // "" = 引擎默认
     @State private var effort = ""           // "" = Provider 默认
     @State private var permission = "safe"   // safe | bypass
@@ -295,6 +296,9 @@ struct DispatchView: View {
                 }
             }
             Section("任务描述") {
+                if defaultsApplied {
+                    LiveQuotaButton(client: client, engine: ActiveEngineSpec(provider: provider, model: model, effort: effort), timezone: timezone)
+                }
                 TextField("要做什么？留空=先开一个待命会话，进会话再说", text: $task, axis: .vertical)
                     .font(.owBody).lineLimit(4...12)
                 imageRow
@@ -636,6 +640,7 @@ struct DispatchView: View {
         if let p = try? await client.providerCatalogModels() { providers = p }
         do {
             let s = try await client.state()
+            timezone = s.timezone
             allowFullAccess = s.allowFullAccess
             let d = s.dispatchDefaults
             if !defaultsApplied {

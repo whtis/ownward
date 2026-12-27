@@ -1,9 +1,11 @@
 import { statSync } from "fs";
+import { hasWorkflowTools } from "../../agent-tools.ts";
 import type { RunnerWriteGuard } from "../../runner/client.ts";
 import type { SessionRecord, SessionRepository } from "../../sessions/repository.ts";
 import { KernelSessionPolicyError } from "./runner-consumer.ts";
 
-export function assertOperable(s: SessionRecord): void {
+export function assertOperable(s: SessionRecord, workflowOperation?: "turn" | "stop" | "approval"): void {
+  if (s.workflowAttemptId && !workflowOperation) throw new KernelSessionPolicyError("SESSION_WORKFLOW_LOCKED", "工作流节点由调度器管理，不能修改、接力或分叉");
   if (s.isolated) throw new KernelSessionPolicyError("SESSION_RECORD_UNOPERABLE", "历史 Codex Session 身份非法，仅供读取本地历史");
   if (s.archive) throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY", "归档 Session 仅供审计和读取历史，禁止运行态操作");
 }
@@ -30,17 +32,17 @@ export class SessionInputAuthority {
 
   forQueue(sessionId: string, expected?: SessionRecord): SessionRecord | null {
     const s = this.repo.getById(sessionId);
-    if (!s || s.archive || s.isolated) return null;
+    if (!s || s.archive || s.isolated || s.workflowAttemptId) return null;
     const current = this.recoverHistoryReset(s);
     if (current.pendingHistoryReset || current.control !== "ownward") return null;
     return this.check(current, expected);
   }
 
   private check(s: SessionRecord, expected?: SessionRecord, taskId?: string): SessionRecord {
-    assertOperable(s);
+    assertOperable(s, "turn");
     if (s.pendingHistoryReset) throw new KernelSessionPolicyError("SESSION_HISTORY_RESET_PENDING", "新会话切换尚未收敛，拒绝恢复旧 Provider ref");
     if (s.control !== "ownward") throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED", "未持有输入权，请先接管");
-    if (expected && (s.id !== expected.id || s.providerId !== expected.providerId
+    if (expected && (s.id !== expected.id || s.providerId !== expected.providerId || s.workflowAttemptId !== expected.workflowAttemptId
       || s.controlVersion !== expected.controlVersion || s.historyResetCommandId !== expected.historyResetCommandId
       || (taskId && !s.taskIds.includes(taskId)))) throw changed();
     let available = false;
@@ -54,6 +56,7 @@ export class SessionInputAuthority {
     return (write) => this.repo.withLockedSession(taskId, (current) => {
       if (!current) throw changed();
       this.check(current, expected, taskId);
+      if (current.workflowAttemptId && !hasWorkflowTools(this.repo.dataRoot, current.id, current.workflowAttemptId)) throw changed();
       if (current.nativeRef !== expected.nativeRef || current.cwd !== expected.cwd || current.providerHome !== expected.providerHome
         || current.access !== expected.access || current.model !== expected.model || current.effort !== expected.effort
         || JSON.stringify(current.extraDirs) !== JSON.stringify(expected.extraDirs)) throw changed();

@@ -1,4 +1,5 @@
 {
+  "replyEngine": { "provider": "claude", "model": "sonnet" },
   "messages": [
     {
       "id": "fixture-1",
@@ -23,6 +24,14 @@
         ],
         "instruction": "契约快照预置的一问"
       }
+    },
+    {
+      "id": "fixture-quote",
+      "role": "user",
+      "threadId": "fixture-1",
+      "quote": { "messageId": "fixture-1", "role": "user", "text": "预置的一问" },
+      "text": "这句话指什么？",
+      "ts": "2026-11-04T09:00:05.000Z"
     },
     {
       "id": "contract-role-domain",

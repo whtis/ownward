@@ -340,7 +340,9 @@ private fun LarkChatView(client: OwnwardClient, chat: LarkChat, timezone: String
                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Surface(shape = MaterialTheme.shapes.medium,
                         color = if (m.mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface) {
-                        Text(m.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        MessageBody(m.text, Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            InlineText(rememberInline(m.text, plain = true), style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
             }

@@ -1,5 +1,5 @@
 // W8-B3 设置字段冒烟（happy-dom）：人话标签在前、pointer 退成次级 mono；字符串数组是芯片编辑器（回车加、粘贴逗号分隔自动拆、× 删、
-// 退格删最后一个），对象数组仍是 JSON 文本框；高风险是芯片。改了只进草稿（draft），保存与校验流程不变。
+// 退格删最后一个），未知结构保留只读；高风险是芯片。改了只进草稿（draft），保存与校验流程不变。
 // 装法照同目录 gaps-dom-smoke.test.ts；verify.sh 在 web/ 下单独一个进程跑（文件名以 dom-smoke.test.ts 结尾）。
 import { expect, test } from "bun:test";
 import { useDomHarness } from "../../test/dom-harness.ts";
@@ -32,7 +32,7 @@ const field = (root: Element, ptr: string) => [...root.querySelectorAll(".nx-set
 const key = (el: Element, k: string) => pressKey(k, el, {}, 5);
 const type = (el: Element, v: string) => inputValue(el, v, "input", 5);
 
-test("标签是人话、pointer 在次级 mono；高风险是芯片；字符串数组是芯片编辑器，对象数组留 JSON 文本框", async () => {
+test("标签是人话、pointer 在次级 mono；高风险是芯片；字符串数组是芯片编辑器，命令参数逐行编辑", async () => {
   const { ControlFields } = await import("./ControlFields.tsx");
   const { draft } = await import("./control-store.ts");
   const root = await mount(h(ControlFields, { roots: ["notify", "vault", "llm", "support", "providers"] }));
@@ -42,9 +42,10 @@ test("标签是人话、pointer 在次级 mono；高风险是芯片；字符串�
   const bin = field(root, "/llm/claudeBin");
   expect(bin.querySelector("label")?.textContent).toBe("Claude 命令路径高风险");
   expect(bin.querySelector(".nx-set-risk")?.textContent).toBe("高风险");
-  expect(field(root, "/support/excluded").querySelector("textarea")).toBeTruthy();
+  expect(field(root, "/support/excluded").querySelector(".nx-set-issue")?.textContent).toContain("已保留原配置");
   // argv 不走芯片（有序、允许重复）
-  expect(field(root, "/providers/codex/command").querySelector("textarea")).toBeTruthy();
+  expect(field(root, "/providers/codex/command").querySelector("textarea")).toBeNull();
+  expect(field(root, "/providers/codex/command").querySelectorAll("input[type=password]")).toHaveLength(2);
   expect(field(root, "/providers/codex/command").querySelector(".nx-set-chipbox")).toBeNull();
   const skipSources = field(root, "/notify/larkSkipSources");
   expect(skipSources.querySelector("label")?.textContent).toBe("不发飞书的来源");

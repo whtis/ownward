@@ -626,6 +626,7 @@ describe("交付动作卡与一键发布执行器", () => {
     // 外部普通 shell 不应命中 inside_prod_daemon
     const outside = Bun.spawnSync(["bash", "-c", `
       OWNWARD_STAGE_PROD_ROOT="$1" OWNWARD_DAEMON_LABEL="ai.ownward.test.nonexistent.daemon" XPC_SERVICE_NAME="" source "$2"
+      launchctl() { return 113; }
       if inside_prod_daemon; then exit 10; else exit 0; fi
     `, "_", stageRepo, scriptPath]);
     expect(outside.exitCode).toBe(0);
@@ -643,6 +644,7 @@ describe("交付动作卡与一键发布执行器", () => {
     const fakeDaemon = join(stageRepo, "src", "daemon.ts");
     writeFileSync(fakeDaemon, `#!/bin/bash
       OWNWARD_STAGE_PROD_ROOT="${stageRepo}" OWNWARD_DAEMON_LABEL="ai.ownward.test.nonexistent.daemon" XPC_SERVICE_NAME="" source "${scriptPath}"
+      launchctl() { return 113; }
       if inside_prod_daemon; then exit 0; else exit 11; fi
     `, { mode: 0o755 });
     const inside = Bun.spawnSync(["/bin/bash", fakeDaemon]);
@@ -654,6 +656,7 @@ describe("交付动作卡与一键发布执行器", () => {
     const fakeDevDaemon = join(devRepo, "src", "daemon.ts");
     writeFileSync(fakeDevDaemon, `#!/bin/bash
       OWNWARD_STAGE_PROD_ROOT="${stageRepo}" OWNWARD_STAGE_DEV_ROOT="${devRepo}" OWNWARD_DAEMON_LABEL="ai.ownward.test.nonexistent.daemon" XPC_SERVICE_NAME="" source "${scriptPath}"
+      launchctl() { return 113; }
       if inside_prod_daemon; then exit 13; else exit 0; fi
     `, { mode: 0o755 });
     const insideDev = Bun.spawnSync(["/bin/bash", fakeDevDaemon], { cwd: devRepo });

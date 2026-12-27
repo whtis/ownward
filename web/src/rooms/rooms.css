@@ -553,3 +553,44 @@ html[data-wp] .nx-rm-board { background: transparent; }
     box-shadow: var(--shadow-popover);
   }
 }
+
+/* 研发工作流。节点在单列内按执行顺序排列，展开才显示各轮证据。 */
+.nx-wf {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+  container-type: inline-size;
+}
+.nx-wf .nx-rm-row { gap: 8px; }
+.nx-wf .nx-rm-row > * { min-width: 0; }
+.nx-wf textarea { resize: vertical; line-height: inherit; }
+.nx-wf-model { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 6px; align-items: center; }
+.nx-wf-text { white-space: pre-wrap; max-height: 16em; overflow: auto; }
+.nx-wf-steps { margin: 0; padding: 0 0 0 22px; }
+.nx-wf-steps li { padding: 8px 0; border-top: 1px solid var(--border-subtle); }
+.nx-wf-steps li::marker, .nx-wf-steps summary, .nx-wf [data-wf-state] { color: var(--text-secondary); }
+.nx-wf-steps li[aria-current="step"]::marker,
+.nx-wf [data-wf-state="running"],
+.nx-wf [data-wf-state="done"],
+.nx-wf [data-wf-state="passed"] { color: var(--accent); }
+.nx-wf [data-wf-state="approval"], .nx-wf [data-wf-state="blocked"] { color: var(--attention-ink); }
+.nx-wf [data-wf-state="unknown"], .nx-wf [data-wf-state="failed"] { color: var(--danger); }
+.nx-wf-steps summary { cursor: pointer; padding: 4px 0; }
+.nx-wf-steps summary:hover { color: var(--text-primary); }
+.nx-wf-check { margin-top: 8px; }
+.nx-rm-wrap[data-workflow] .nx-rm-dock-why { max-height: min(18vh, 220px); overflow: auto; overflow-wrap: anywhere; }
+@container (max-width: 420px) {
+  .nx-wf .nx-rm-form { padding: 12px; }
+  .nx-wf-model { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .nx-wf.nx-rm-new { padding: 0 0 24px; margin-top: 0; }
+  .nx-wf :is(.nx-btn, .nx-link, summary, select), [data-act="sb-workflow"] { min-height: 44px; }
+  .nx-wf :is(textarea, select) { font-size: 16px; }
+  .nx-rm-wrap[data-workflow] .nx-rm-head { padding-inline: 8px; gap: 4px; }
+  .nx-rm-wrap[data-workflow] .nx-rm-head :is(.nx-pin-btn, .nx-head-archive) span {
+    position: absolute; width: 1px; height: 1px; clip-path: inset(50%);
+  }
+  .nx-rm-wrap[data-workflow] :is(.nx-rm-head, .nx-rm-dock) .nx-btn { min-height: 40px; }
+}

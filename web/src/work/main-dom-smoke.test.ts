@@ -47,6 +47,42 @@ async function open(id: string, it: Record<string, unknown>, task: Record<string
   return root;
 }
 
+test("任务最终回答：列表和段落中的本地链接只显示标题，点击打开对应的文件分栏", async () => {
+  const { sidePaneState, closeAllSideTabs } = await import("../side-pane/signals.ts");
+  const base = "/Users/dev/workspace/demo/pipeline";
+  const links = [
+    ["公众号填稿插件", base + "/wechat-extension"],
+    ["安装到手机.command", base + "/android-handoff/安装到手机.command"],
+    ["完整安装及使用说明", base + "/docs/draft-desk.md"],
+  ];
+  const [folder, script, docs] = links.map(([label, path]) => `[${label}](${path})`);
+  const answer = `- 首次加载 ${folder}。\n- 新建空白图文。\n\n运行一次 ${script}。\n\n${docs}`;
+  const msgs = [
+    { role: "user", text: "如何使用？", ts: ts(0) },
+    { role: "tool", name: "Read", text: "说明", ts: ts(1) },
+    { role: "assistant", text: answer, ts: ts(2) },
+  ];
+  const id = "local-links";
+  const root = await open(id, item(id, "done"), taskOf(id, { final: answer }), devOf(msgs), { drawer: "off" });
+  try {
+    const msg = root.querySelector(".nx-chat .nx-msg[data-role='assistant'] .nx-doc")!;
+    expect(msg.querySelector("li")?.textContent).toBe("首次加载 公众号填稿插件。");
+    expect([...msg.querySelectorAll(".md-p")].map(p => p.textContent)).toEqual(["运行一次 安装到手机.command。", "完整安装及使用说明"]);
+    const buttons = [...msg.querySelectorAll("button.nx-local-file")];
+    expect(buttons.map(b => [b.textContent, b.getAttribute("data-local-file")])).toEqual(links);
+    expect(msg.querySelector("a, [data-file-purpose]")).toBeNull();
+    for (const [i, button] of buttons.entries()) {
+      await click(button.querySelector(".nx-lf-name"));
+      const pane = sidePaneState.value;
+      expect(pane.open).toBe(true);
+      expect(pane.tabs.find(tab => tab.id === pane.activeId)).toMatchObject({ kind: "file", title: links[i][0], path: links[i][1], output: false });
+    }
+  } finally {
+    render(null, root);
+    closeAllSideTabs();
+  }
+});
+
 test("有结论：标题用 headline、原话作副标题、芯片行；汇报卡头行 ✓ 可发布 + 指标 + 流水线一行；对话里没有审批卡；「看改动」开面板改动页", async () => {
   replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t1", dirty: 0, ahead: 1, behind: 0, statusShort: "", diffStat: " 2 files changed, 31 insertions(+), 2 deletions(-)", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
   replies["/api/dev/repo/diff"] = { status: 200, body: { ok: true, text: DIFF } };
@@ -85,7 +121,7 @@ test("有结论：标题用 headline、原话作副标题、芯片行；汇报�
   expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("工具记录 2 条");
   expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("✓ verify");
   expect(root.querySelector(".nx-composer-bar .nx-ctx")?.textContent).toBe("上下文 40k · 4%");
-  expect(root.querySelector(".nx-composer-bar")?.textContent).not.toContain("额度");
+  expect(root.querySelector(".nx-composer-quota")?.getAttribute("aria-label")).toContain("Claude");
   // 看改动 → 面板改动页
   await click([...root.querySelectorAll(".nx-act")].find((b) => b.textContent === "看改动") || null);
   expect(location.search).toContain("drawer=changes");
@@ -905,5 +941,118 @@ test("已归档会话发追问：回车立刻撤销归档态、派发滚底事�
     resetArchivedIndexForTests();
     delete replies["/api/dev/messages?id=t-arch-send&tail=1000"];
     navigate({ item: null, drawer: null, turn: null });
+  }
+});
+
+test("任务抽屉确认共享目录再分叉，使用原任务 id，新会话不自动发送", async () => {
+  const id = "fork-source";
+  replies["/api/dev/fork"] = { status: 200, body: { ok: true, task: { id: "fork-target" } } };
+  const root = await open(id, item(id, "done"), taskOf(id), devOf([]), { drawer: "task" });
+  const posts = () => calls.filter(c => c.path === "/api/dev/fork");
+  await click(await until(() => root.querySelector("[data-act=fork]")));
+  expect(root.querySelector(".nx-fork-confirm")?.textContent).toContain("共用工作目录");
+  expect(posts()).toHaveLength(0);
+  await click(root.querySelector("[data-act=confirm-fork]"));
+  expect(posts().map(c => c.body)).toEqual([{ id }]);
+  expect(location.search).toContain("fork-target");
+  expect(calls.some(c => c.path === "/api/dev/send" && (c.body as any)?.id === "fork-target")).toBeFalse();
+  render(null, root);
+});
+
+test("Codex 分叉未开启时展示原因，非默认账号不会显示其他账号的额度", async () => {
+  const id = "fork-disabled";
+  const root = await open(id, item(id, "done"), taskOf(id),
+    devOf([], { providerId: "codex", backend: "codex", quotaUnavailable: true, forkUnavailableReason: "disabled" }), { drawer: "task" });
+  const button = await until(() => root.querySelector<HTMLButtonElement>("[data-act=fork]"));
+  expect(button.disabled).toBeTrue();
+  expect(root.textContent).toContain("Codex 会话分叉尚未启用");
+  expect(root.querySelector("[data-act=open-fork-settings]")?.textContent).toBe("去开启");
+  expect(root.querySelector(".nx-composer-quota")).toBeNull();
+  expect(root.querySelector(".nx-quota-detail")).toBeNull();
+  render(null, root);
+});
+
+test("Codex 线程显示 Fast，确认分叉时勾选父档才提交继承参数", async () => {
+  const { caps } = await import("../new/catalog.ts");
+  const id = "fork-tier";
+  replies["/api/dev/fork"] = { status: 200, body: { ok: true, task: { id: "fork-priority" } } };
+  const root = await open(id, item(id, "done"), taskOf(id),
+    devOf([], { providerId: "codex", backend: "codex", model: "example", codexServiceTier: "priority" }), { drawer: "task" });
+  const old = caps.value;
+  try {
+    caps.value = { ...old, codexFast: { example: true } };
+    await until(() => root.querySelector(".nx-composer .nx-tier-badge"));
+    await click(await until(() => root.querySelector("[data-act=fork]")));
+    const box = await until(() => root.querySelector<HTMLInputElement>(".nx-fork-confirm .nx-fork-tier input"));
+    expect(box.checked).toBe(false);
+    await click(box);
+    expect(box.checked).toBe(true);
+    await click(root.querySelector("[data-act=confirm-fork]"));
+    expect(calls.filter(c => c.path === "/api/dev/fork").at(-1)?.body).toEqual({ id, inheritCodexServiceTier: "priority" });
+  } finally { render(null, root); caps.value = old; }
+});
+
+test("划选引用仅限单条消息正文，保留分享，送出时带选字与原消息身份，不嵌套历史引用", async () => {
+  const id = "task-quote";
+  const msgs = [
+    { role: "user", text: "/new", ts: ts(1), quoteId: "user-1", quote: { messageId: "old", role: "assistant", text: "旧的历史引用" } },
+    { role: "assistant", text: "头部**并发风险**尾部", ts: ts(2), quoteId: "assistant-1" },
+  ];
+  const root = await open(id, item(id, "done"), taskOf(id), devOf(msgs), { drawer: "off" });
+  const chat = root.querySelector<HTMLElement>(".nx-chat")!;
+  chat.getBoundingClientRect = () => ({ left: 12, top: 24, right: 400, bottom: 500 } as DOMRect);
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [{ left: 40, top: 35, bottom: 56, right: 200, width: 160, height: 21 }] });
+  const select = (start: Node, end: Node) => act(async () => {
+    const range = document.createRange();
+    range.setStart(start, 0); range.setEnd(end, end.textContent!.length);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges(); selection.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    await sleep(250);
+  });
+  const post = () => calls.filter(c => c.url === "/api/dev/send");
+  const preview = () => root.querySelector(".nx-composer .nx-quote");
+  const quoteSelection = () => root.querySelector('[data-act="quote-selection"]');
+  try {
+    calls.length = 0;
+    expect(root.querySelector(".nx-msg .nx-quote")?.textContent).toContain("旧的历史引用");
+    await click(root.querySelector('[data-quote-id="user-1"]'));
+    expect(preview()?.textContent).toContain("/new");
+    expect(preview()?.textContent).not.toContain("旧的历史引用");
+    const user = chat.querySelector(".nx-msg[data-role=user] .md-p")!.firstChild!;
+    const risk = chat.querySelector(".nx-msg[data-role=assistant] strong")!.firstChild!;
+    await select(user, risk);
+    expect(quoteSelection()).toBeNull();
+    expect(root.querySelector('[data-act="share-selection"]')).not.toBeNull();
+    await select(risk, risk);
+    expect(root.querySelector('[data-act="share-selection"]')).not.toBeNull();
+    await click(quoteSelection());
+    expect(preview()?.textContent).toContain("并发风险");
+    expect(preview()?.textContent).not.toContain("头部");
+    expect(post()).toHaveLength(0);
+    const input = root.querySelector<HTMLTextAreaElement>(".nx-input")!;
+    input.value = "举个例子";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await click(root.querySelector(".nx-send"));
+    expect(post()).toHaveLength(1);
+    expect(post()[0].body).toMatchObject({ id, text: "举个例子", quote: { messageId: "assistant-1", role: "assistant", text: "并发风险" } });
+    expect(preview()).toBeNull();
+  } finally {
+    if (original) Object.defineProperty(Range.prototype, "getClientRects", original);
+    else Reflect.deleteProperty(Range.prototype, "getClientRects");
+    document.getSelection()?.removeAllRanges();
+    render(null, root); root.remove();
+  }
+});
+
+test("旁观、等审批或缺消息身份时没有引用操作", async () => {
+  const id = "task-no-quote";
+  for (const extra of [{ control: "observing" }, { operability: "read-only" }, { pending: [{ id: "p" }] }, {}]) {
+    const msg = { role: "user", text: "原话", ts: ts(1), quoteId: Object.keys(extra).length ? "m1" : undefined };
+    const root = await open(id, item(id, "done"), taskOf(id), devOf([msg], extra), { drawer: "off" });
+    try {
+      expect(root.querySelector('[data-act="quote-message"]')).toBeNull();
+    } finally { render(null, root); root.remove(); }
   }
 });

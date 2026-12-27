@@ -1,13 +1,15 @@
 // 控制面的状态与请求（旧 web/settings.js loadSettings / validateDraft / applySettings / pollSettingsOperation 的移植）。
 // 草稿只在本页内存里：切分节不丢，离开设置页（组件卸载）也不丢，整页刷新才丢——和旧 web 一样，beforeunload 时有草稿就拦一下。
 import { computed, signal } from "@preact/signals";
+import { t } from "../i18n.ts";
+import { effectLabel, refreshLoadedSettings } from "./effects.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import { capOf, caps, knownDefaultEffort, preferredDefaultModel, providerEfforts, refreshCatalog } from "../new/catalog.ts";
-import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withRemove, withValue, type Draft, type Field } from "./control-model.ts";
+import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withRemove, withoutPointer, withValue, type Draft, type Field } from "./control-model.ts";
 import { PROVIDER_DEFAULT_META } from "./model-options.ts";
 import { rawGet, rawPost } from "./net.ts";
-import type { SettingsOperation, SettingsSchema, SettingsSnapshot, SettingsValidation } from "./types.ts";
+import type { SettingEffect, SettingsOperation, SettingsSchema, SettingsSnapshot, SettingsValidation } from "./types.ts";
 
 export type Validation = (SettingsValidation & { state?: "validating"; stale?: boolean }) | null;
 
@@ -19,7 +21,13 @@ export const validation = signal<Validation>(null);
 export const operation = signal<SettingsOperation | null>(null);
 export const fields = computed<Field[]>(() => flattenSchema(schema.value));
 export const frozen = computed(() => isFrozen(operation.value));
-export const footer = computed(() => footerState(draft.value.size, validation.value, operation.value, frozen.value));
+export const localIssues = new Map<string, string>();
+export const footer = computed(() => {
+  const d = draft.value, v = validation.value;
+  return footerState(d.size || localIssues.size, !localIssues.size || v?.stale ? v : {
+    valid: false, issues: [...localIssues].map(([path, message]) => ({ path, message })),
+  }, operation.value, frozen.value);
+});
 /** 审阅弹窗开着没有 / 提交到哪一步了 */
 export const review = signal<{ open: boolean; busy: "" | "approving" | "applying"; error: string; checked: string[] }>({ open: false, busy: "", error: "", checked: [] });
 
@@ -31,9 +39,12 @@ export function loadControl(force = false): Promise<void> {
   }
   if (loaded && !force) return Promise.resolve();
   loading = (async () => {
+    void refreshLoadedSettings();
     const [s, e, cur] = await Promise.all([rawGet<SettingsSchema>("/api/settings/schema"), rawGet<SettingsSnapshot>("/api/settings/effective"), rawGet<{ operation: SettingsOperation | null }>("/api/settings/operations/current")]);
     if (s.ok) schema.value = s.body;
-    if (e.ok) snap.value = e.body;
+    // MCP 参数等保留标记依赖原始位置，不得把草稿或确认项自动移植到外部更新的配置上。
+    if (e.ok && draft.value.size && snap.value && e.body.sourceDigest !== snap.value.sourceDigest) markStale();
+    else if (e.ok) snap.value = e.body;
     loadErr.value = !s.ok ? `设置结构读不到：${s.message}` : !e.ok ? `生效配置读不到：${e.message}` : "";
     if (cur.ok && cur.body?.operation) { operation.value = cur.body.operation; if (!isTerminal(cur.body.operation)) pollOperation(); }
     loaded = s.ok && e.ok;
@@ -50,16 +61,27 @@ export function applyControlSnapshot(next: SettingsSnapshot): void {
 }
 
 let vTimer: ReturnType<typeof setTimeout> | undefined;
+function markStale() {
+  clearTimeout(vTimer);
+  validation.value = { valid: false, stale: true, issues: [] };
+  review.value = { open: false, busy: "", error: "", checked: [] };
+}
 function scheduleValidate() {
   clearTimeout(vTimer);
+  if (review.value.open && !review.value.busy) closeReview();
+  if (validation.value?.stale) {
+    if (draft.value.size) return;
+    void loadControl(true);
+  }
   validation.value = draft.value.size ? { valid: false, issues: [], state: "validating" } : null;
   if (draft.value.size) vTimer = setTimeout(() => void validateNow(), 300);
 }
 async function validateNow() {
-  const sent = draft.value;
-  const r = await rawPost<SettingsValidation>("/api/settings/validate", { sourceDigest: snap.value?.sourceDigest, patches: patchesOf(sent) });
-  if (draft.value !== sent) return;   // 校验途中又改了：以下一轮为准
-  validation.value = r.ok ? r.body : { valid: false, stale: r.status === 409, issues: (r.body as any)?.issues || [{ path: "", message: r.message }] };
+  const sent = draft.value, sourceDigest = snap.value?.sourceDigest;
+  const r = await rawPost<SettingsValidation>("/api/settings/validate", { sourceDigest, patches: patchesOf(sent) });
+  if (draft.value !== sent || snap.value?.sourceDigest !== sourceDigest || validation.value?.stale) return;
+  if (r.status === 409 || (r.body?.sourceDigest && r.body.sourceDigest !== sourceDigest)) return markStale();
+  validation.value = r.ok ? r.body : { valid: false, issues: (r.body as any)?.issues || [{ path: "", message: r.message }] };
 }
 
 function cascadeProviderTuple(
@@ -130,8 +152,9 @@ export function setField(pointer: string, value: unknown) {
 export function resetField(pointer: string) {
   let d = withRemove(draft.value, pointer);
   const clearDependent = (dep: string) => {
-    if (!shown(dep, d)) return;
-    d = snap.value?.provenance?.[dep] === "override" ? withRemove(d, dep) : withValue(d, dep, "", snap.value);
+    // 只清除当前层的依赖覆盖（包括显式空串）。没有覆盖则只撤销草稿，保留下层模型与深度。
+    const layer = snap.value?.writeLayer === "overlay" ? "overlay" : "override";
+    d = snap.value?.provenance?.[dep] === layer ? withRemove(d, dep) : withoutPointer(d, dep);
   };
   if (pointer === "/activeEngine/provider") {
     clearDependent("/activeEngine/model");
@@ -146,17 +169,17 @@ export function resetField(pointer: string) {
     if (provDef?.kind === "model") {
       const curEffort = String(shown(provDef.effortPointer, d) || "");
       const cap = capOf(caps.value, provDef.provider);
-      const allowed = providerEfforts(caps.value, provDef.provider, cap.cliDefault?.model || cap.models[0] || "");
+      const allowed = providerEfforts(caps.value, provDef.provider, String(shown(pointer, d) || cap.cliDefault?.model || cap.models[0] || ""));
       if (curEffort && !allowed.includes(curEffort)) clearDependent(provDef.effortPointer);
     }
   }
   draft.value = d; scheduleValidate();
 }
 export function setDraft(d: Draft) { draft.value = d; scheduleValidate(); }
-export function discardDraft() { draft.value = new Map(); validation.value = null; }
+export function discardDraft() { localIssues.clear(); setDraft(new Map()); }
 function shown(pointer: string, d: Draft = draft.value): unknown {
   const p = d.get(pointer);
-  return p?.op === "set" ? p.value : p?.op === "remove" ? "" : valueAt(snap.value?.effective || {}, pointer);
+  return p?.op === "set" ? p.value : p?.op === "remove" ? (valueAt(snap.value?.inherited, pointer) ?? "") : valueAt(snap.value?.effective || {}, pointer);
 }
 export const shownAt = (pointer: string) => shown(pointer);
 
@@ -170,15 +193,20 @@ export function toggleConfirmation(item: string, on: boolean) {
 /** V4 热更新：直接原子写入 config.json 并在当前进程热重载生效，无需 osascript 弹窗或进程重启 */
 export async function approveAndApply() {
   const v = validation.value, need = v?.risk?.confirmations || [];
+  if (!review.value.open || review.value.busy || !footer.value.canReview || !v?.valid || v.stale) return;
+  if (v.sourceDigest && v.sourceDigest !== snap.value?.sourceDigest) return markStale();
   if (need.some((x) => !review.value.checked.includes(x))) { review.value = { ...review.value, error: "请逐项确认高风险影响" }; return; }
   const payload = { sourceDigest: snap.value?.sourceDigest, patches: patchesOf(draft.value), confirmations: review.value.checked };
   review.value = { ...review.value, busy: "applying", error: "" };
-  const r = await rawPost<{ ok?: boolean; restartRequired?: boolean; operation?: SettingsOperation }>("/api/config", payload);
+  const r = await rawPost<{ ok?: boolean; restartRequired?: boolean; effects?: SettingEffect[]; operation?: SettingsOperation }>("/api/config", payload);
+  if (r.status === 409 && r.code === "STALE_DIGEST") return markStale();
   if (!r.ok) { review.value = { ...review.value, busy: "", error: `${r.code || "保存失败"}：${r.message}` }; return; }
   if (r.body?.operation) operation.value = r.body.operation;
   review.value = { open: false, busy: "", error: "", checked: [] };
   discardDraft();
-  toast(r.body?.restartRequired ? "设置已保存，重启 daemon 后生效（令牌见 data/secrets/api-token.txt）" : "设置已实时生效");
+  const effects = r.body.effects ?? v?.effects ?? (r.body.restartRequired ? ["restart" as const] : []);
+  toast(effects.length ? t("设置已保存 · {0}", effects.map(effectLabel).join(" · ")) : t("设置已保存"));
+  if (effects.includes("restart")) setTimeout(() => void refreshLoadedSettings(), 1400);
   await loadControl(true);
   const nextActive = (snap.value?.effective as { activeEngine?: { provider?: unknown; model?: unknown; effort?: unknown } } | undefined)?.activeEngine;
   if (daemonState.value && nextActive) {

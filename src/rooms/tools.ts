@@ -7,7 +7,7 @@ import { registerAgentTool, type ToolCaller } from "../agent-tool-registry.ts";
 import { openDeliveryCard } from "../delivery-actions.ts";
 import { isRoomsLabEnabled, labDisabledMessage } from "../labs.ts";
 import type { Scope } from "../paths.ts";
-import { DATA, cfg, expandHome } from "../util.ts";
+import { DATA, dashboardPort, expandHome } from "../util.ts";
 import {
   handoffRole,
   openRoom,
@@ -19,7 +19,7 @@ import { findRoomByTaskId, getRoom, listRoomSummaries, readBlackboard, readTimel
 import type { DevHandoffArtifact, QaReportArtifact } from "./types.ts";
 
 function roomUrl(roomId: string): string {
-  const port = cfg.server?.port || 4517;
+  const port = dashboardPort();
   return `http://127.0.0.1:${port}/?tab=work&item=${encodeURIComponent(`room:${roomId}`)}`;
 }
 

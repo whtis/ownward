@@ -171,6 +171,7 @@ async function findOpenPrUrlForBranch(cwd: string, branch: string): Promise<stri
 export async function repoAct(id: string, action: RepoAction, msg?: string): Promise<string> {
   const task = taskCwd(id);
   const { cwd, projectDir } = task;
+  if (task.workflowAttemptId) throw new Error("研发工作流任务只能通过指定版本放行");
   if (task.comparisonId && action !== "clean") {
     const blocked = comparisonBlock(task, DATA);
     if (blocked) throw new Error(blocked);

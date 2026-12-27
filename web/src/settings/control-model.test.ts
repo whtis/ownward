@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { addChips, confirmationLabel, diffValue, fieldsUnder, flattenSchema, footerState, groupFields, groupKeyOf, groupLabel, hasLabel, isChipField, jsonText, leafLabel, splitChips, parseInput, patchesOf, pointerParts, SELECT_OPTIONS, shownValue, withRemove, withValue, type Draft } from "./control-model.ts";
+import { addChips, confirmationLabel, diffValue, fieldsUnder, flattenSchema, footerState, groupFields, groupKeyOf, groupLabel, hasLabel, isChipField, leafLabel, splitChips, parseInput, patchesOf, pointerParts, SELECT_OPTIONS, shownValue, withRemove, withValue, type Draft } from "./control-model.ts";
 import type { SettingsSchema, SettingsSnapshot } from "./types.ts";
 
 const meta = (risk = "low") => ({ editable: true, sensitive: false, restart: "paired-release", risk }) as any;
@@ -38,20 +38,31 @@ test("草稿：改了记 set、改回原值自动撤掉；沿用默认 = remove�
   d = withRemove(d, "/connectors/lark/groupPolicy");
   expect(patchesOf(d)).toEqual([{ op: "remove", path: "/connectors/lark/groupPolicy" }]);
   expect(shownValue({ pointer: "/connectors/lark/groupPolicy", default: "all" }, d, SNAP)).toBe("all");
+  const snap = { ...SNAP, inherited: { connectors: { lark: { groupPolicy: "p2p" } } } };
+  expect(shownValue({ pointer: "/connectors/lark/groupPolicy", default: "all" }, d, snap)).toBe("p2p");
 });
 
-test("输入解析：数字 / 数组 JSON 解析不了就报错，不猜", () => {
+test("异常 MCP 结构的 null 标记在当前层和恢复预览都保留，仅缺少值时回退空列表", () => {
+  const field = { pointer: "/providers/agy/mcpServers", default: [] };
+  const layer = { providers: { agy: { mcpServers: null } } };
+  const empty: Draft = new Map(), removing = withRemove(empty, field.pointer);
+  expect(shownValue(field, empty, { ...SNAP, effective: layer })).toBeNull();
+  expect(shownValue(field, removing, { ...SNAP, inherited: layer })).toBeNull();
+  expect(shownValue(field, empty, SNAP)).toEqual([]);
+  expect(shownValue(field, removing, SNAP)).toEqual([]);
+});
+
+test("标量输入框拒绝无效数字，保留文本原值", () => {
   expect(parseInput("number", "12")).toEqual({ ok: true, value: 12 });
   expect(parseInput("number", "")).toEqual({ ok: false, error: "请输入数字" });
-  expect(parseInput("array", '["a"]')).toEqual({ ok: true, value: ["a"] });
-  expect(parseInput("array", "a,b").ok).toBe(false);
-  expect(parseInput("boolean", true)).toEqual({ ok: true, value: true });
+  expect(parseInput("number", "NaN").ok).toBe(false);
+  expect(parseInput("string", " [a,b] ")).toEqual({ ok: true, value: " [a,b] " });
 });
 
 test("能不能点「审阅并应用」", () => {
   expect(footerState(0, null, null, false).canReview).toBe(false);
   expect(footerState(1, { valid: false, issues: [], state: "validating" }, null, false).text).toContain("正在校验");
-  expect(footerState(1, { valid: true, issues: [], normalizedPatches: [{ op: "set", path: "/x", value: 1 }] }, null, false)).toEqual({ canReview: true, tone: "ask", text: "1 项待应用 · 点击保存实时生效" });
+  expect(footerState(1, { valid: true, issues: [], normalizedPatches: [{ op: "set", path: "/x", value: 1 }] }, null, false)).toEqual({ canReview: true, tone: "ask", text: "1 项待应用 · 审阅后保存" });
   expect(footerState(1, { valid: true, issues: [], stale: true }, null, false).canReview).toBe(false);
   expect(footerState(1, { valid: false, issues: [{ path: "/x", message: "坏" }] }, null, false).text).toBe("1 项需要处理");
   expect(footerState(1, { valid: true, issues: [] }, { id: "o", phase: "installing", createdAt: "", updatedAt: "" }, false).canReview).toBe(false);
@@ -98,7 +109,7 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(splitChips("a, b，c")).toEqual(["a, b，c"]);
     expect(addChips(["codex", "-c", "a=1"], ["-c"])).toEqual(["codex", "-c", "a=1", "-c"]);
   });
-  test("芯片编辑器只给纯字符串数组；对象数组（哪怕默认是空数组）与 argv（…/command）留 JSON 文本框", () => {
+  test("芯片编辑器只给纯字符串数组；对象数组（哪怕默认是空数组）与 argv（…/command）使用专门编辑器", () => {
     const f = (pointer: string, def: unknown) => ({ pointer, type: "array" as const, default: def });
     expect(isChipField(f("/notify/larkSkipSources", ["lark"]), ["lark", "github"])).toBe(true);
     expect(isChipField(f("/gitHygiene/includeRoots", []), [])).toBe(true);
@@ -106,6 +117,9 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(isChipField(f("/providers/codex/command", ["codex"]), ["codex"])).toBe(false);
     expect(isChipField(f("/providers/claude-code/command", ["claude"]), ["claude", "--verbose"])).toBe(false);
     expect(isChipField(f("/connectors/lark/eventKeys", []), [])).toBe(false);
+    for (const path of ["/vault/projectRoutes", "/providers/agy/mcpServers", "/connectors/github/repositories"]) {
+      expect(isChipField(f(path, []), [])).toBe(false);
+    }
     expect(isChipField(f("/x/mixed", []), [{ a: 1 }])).toBe(false);
     expect(isChipField({ pointer: "/x", type: "string", default: "" }, "a")).toBe(false);
   });
@@ -122,7 +136,6 @@ describe("配置审阅 diffValue 与高风险确认文案", () => {
     expect(diffValue(false, id)).toEqual({ text: "已关闭" });
     expect(diffValue("high", id)).toEqual({ text: "high" });
     expect(diffValue(["a", "b"], id)).toEqual({ text: '["a","b"]' });
-    expect(jsonText("")).toBe("（空）");
   });
   test("已知高风险确认码映射为明确中文说明，未知码原样保留", () => {
     expect(confirmationLabel("dashboard-origin-change", id)).toContain("监听范围或端口");

@@ -229,6 +229,7 @@ const PLACE: Record<Tab, string> = { work: "收件箱", today: "今日", roles: 
 const PANE_PLACE: Record<string, string> = { assistant: "主助手", cc: "旁观", roles: "角色", dir: "新建", draft: "新建", pr: "PR", today: "今日", "role-chat": "角色会话" };
 /** 一个地址叫什么（来处的名字）：工作页按中间栏画的是哪种页，别的 tab 就是 tab 名 */
 export function placeOf(r: Route): string {
+  if (r.tab === "work" && r.item === "new:workflow") return "需求箱";
   if (r.tab === "work") return PANE_PLACE[paneKind(r.item) || ""] || "收件箱";
   if (r.todayView === "calendar") return "日历";
   if (r.todayView === "board") return "会话看板";

@@ -1,7 +1,15 @@
 {
   "messages": [
     {
+      "role": "assistant",
+      "text": "修改已通过测试",
+      "quoteId": "q-sample",
+      "ts": "2026-11-04T08:59:15.000Z"
+    },
+    {
       "role": "user",
+      "quoteId": "q-reply",
+      "quote": { "messageId": "q-sample", "role": "assistant", "text": "通过测试" },
       "text": "契约快照预置：推一下",
       "ts": "2026-11-04T08:59:20.000Z"
     }

@@ -92,7 +92,9 @@ describe("codex catalog", () => {
 describe("Codex CLI defaults (~/.codex/config.toml)", () => {
   test("only top-level keys count, a selected profile overrides them, other tables are ignored", () => {
     expect(parseCodexConfigDefaults('service_tier = "priority"\nmodel = "gpt-6-astra"   # 顶层\nmodel_reasoning_effort = "high"\n[sandbox_workspace_write]\nmodel = "gpt-5.5"\n'))
-      .toEqual({ model: "gpt-6-astra", effort: "high" });
+      .toEqual({ model: "gpt-6-astra", effort: "high", serviceTier: "priority" });
+    expect(parseCodexConfigDefaults('profile="work"\nservice_tier="priority"\n[profiles.work]\nservice_tier="default"')).toEqual({ serviceTier: "default" });
+    expect(parseCodexConfigDefaults('service_tier="unknown"\n[other]\nservice_tier="priority"')).toEqual({});
     expect(parseCodexConfigDefaults("profile = \"deep\"\nmodel = 'gpt-5.5'\n[profiles.deep]\nmodel_reasoning_effort = \"ultra\"\n[profiles.\"other.p\"]\nmodel = \"x\"\n"))
       .toEqual({ model: "gpt-5.5", effort: "ultra" });
     expect(parseCodexConfigDefaults("# nothing here\n[notice]\nmodel = \"gpt-5.5\"\n")).toEqual({});
@@ -147,8 +149,11 @@ describe("Codex CLI defaults (~/.codex/config.toml)", () => {
     const bin = join(home, "fake-codex");
     writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "debug" ] && [ "$2" = "models" ]; then\n  cat <<'JSON'\n${JSON.stringify({ models: [{ slug: "cli-probed-model", display_name: "CLI Probed Model", visibility: "list", priority: 1, supported_reasoning_levels: ["low", "medium", "high"].map(level), default_reasoning_level: "medium", service_tiers: [] }] })}\nJSON\n  exit 0\nfi\nexit 1\n`);
     chmodSync(bin, 0o755);
+    writeFileSync(join(home, "config.toml"), `model = "cli-probed-model"\nmodel_reasoning_effort = "high"\nmodel_catalog_json = "${catalogPath}"\n`);
+    expect(readCodexCliDefaults({ home }).model).toBeUndefined();
     const live = await probeCodexCatalog([bin], { enabled: true, force: true, home });
     expect(live.source).toBe("cli-models");
+    expect(readCodexCliDefaults({ home })).toMatchObject({ model: "cli-probed-model", effort: "high" });
     expect(live.models.map((m) => m.slug)).toEqual(["cli-probed-model"]);
     expect(codexCatalogModel("cli-probed-model", home)?.displayName).toBe("CLI Probed Model");
 

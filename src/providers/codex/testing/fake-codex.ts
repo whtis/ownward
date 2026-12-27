@@ -1,8 +1,19 @@
 export {};
 if (process.env.NODE_ENV !== "test" || process.env.OWNWARD_CODEX_FAKE !== "1") { console.error("fake Codex 仅允许 test 双门"); process.exit(91); }
-const args = process.argv.slice(2); if (args.shift() !== "exec") { console.error("fake argv: missing exec"); process.exit(92); }
+const args = process.argv.slice(2);
+if (args.join(" ") === "debug models" && process.env.FAKE_CODEX_CATALOG) {
+  const home = process.env.CODEX_HOME;
+  if (!home || home !== process.env.FAKE_CODEX_CATALOG_HOME) process.exit(90);
+  const { appendFileSync } = await import("fs");
+  appendFileSync(process.env.FAKE_CODEX_CATALOG, "probe\n");
+  console.log(JSON.stringify({ models: [{
+    slug: "gpt-test-live", visibility: "list", supported_reasoning_levels: [{ effort: "xhigh" }],
+  }] }));
+  process.exit(0);
+}
+if (args.shift() !== "exec") { console.error("fake argv: missing exec"); process.exit(92); }
 let native = process.env.FAKE_CODEX_THREAD_ID || "019ffae9-ad07-7ef0-ab0a-761b9a426650", separator = -1, optionEnd = -1, fakePrompt = "";
-const valueFlags = new Set(["--model", "--config", "--sandbox", "--add-dir", "--color"]), boolFlags = new Set(["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]);
+const valueFlags = new Set(["--web-search", "--model", "--service-tier", "--config", "--sandbox", "--add-dir", "--color"]), boolFlags = new Set(["--ignore-user-config", "--ignore-rules", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]);
 for (let i = 0; i < args.length; i++) { const a = args[i]!; if (a === "resume" || a === "--") { optionEnd = i; break; } if (valueFlags.has(a)) { if (!args[++i]) process.exit(94); continue; } if (boolFlags.has(a) || a.startsWith("--image=")) continue; console.error(`fake argv: unknown ${a}`); process.exit(95); }
 if (optionEnd < 0) process.exit(96);
 if (args[optionEnd] === "resume") { separator = optionEnd + 1; if (args[separator] !== "--" || args.length !== optionEnd + 4) process.exit(96); native = args[optionEnd + 2] || ""; fakePrompt = args[optionEnd + 3] || ""; }
@@ -15,6 +26,7 @@ if (fakePrompt.startsWith("STDIN_HINT\n")) {
   process.stderr.write(stdinHint + "\n");
   if (await Bun.stdin.text() !== "") process.exit(98);
 }
+if (args.some((arg) => arg.startsWith("service_tier="))) process.stderr.write("Warning: -c/--config for service_tier is deprecated. Use --service-tier <TIER>.\n");
 if (fakePrompt === "STDERR_ONLY") { process.stderr.write("auth expired: fake\n"); process.exit(9); }
 // 线上实录：终端里挂着的 `codex resume` 独占 thread writer lock，续聊 1.4 秒内失败。
 // 注意这段 stderr 里带 "thread/resume failed"——正是它把裸 `resume` 正则骗成 resume_not_found。

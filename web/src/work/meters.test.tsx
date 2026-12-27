@@ -39,8 +39,8 @@ describe("ctxInfo 上下文窗口换算", () => {
   });
 });
 
-test("账号额度按派发引擎取真实窗口，缺值、越界或失败时不补零、不回退", async () => {
-  const { quotaWindows } = await import("./meters.tsx");
+test("账号额度按当前引擎取真实窗口，缺值、越界或失败时不补零、不回退", async () => {
+  const { quotaWindows } = await import("./quota-store.ts");
   const week = { label: "周", percent: 25 };
   const month = { label: "30天", percent: 0 };
   const data = { claude: { windows: [week] }, codex: { windows: [month] } };
@@ -53,4 +53,13 @@ test("账号额度按派发引擎取真实窗口，缺值、越界或失败时�
   const invalid = [null, undefined, NaN, Infinity, "0", -1, 101].map(percent => ({ label: "5h", percent }));
   const windows = [...invalid, { label: " ", percent: 1 }, null, week];
   expect(quotaWindows({ codex: { windows } } as any, "codex")).toEqual([week]);
+});
+
+test("额度跳过过期、时间异常和非当前模型组，保留真实 0 和 100", async () => {
+  const { agyGroup, quotaWindows } = await import("./quota-store.ts");
+  const now = Date.parse("2026-12-27T00:00:00Z");
+  const windows = [0, 100].map(percent => ({ label: "5h", percent }));
+  const stale = ["2026-12-27T00:00:00Z", "bad"].map(resetsAt => ({ label: "周", percent: 42, resetsAt }));
+  expect(quotaWindows({ codex: { windows: [...stale, ...windows] } }, "codex", now)).toEqual(windows);
+  expect(["gemini-4-neon", "Claude Opus", "GPT-6", "geminix", ""].map(agyGroup)).toEqual(["Gemini", "Claude/GPT", "Claude/GPT", undefined, undefined]);
 });

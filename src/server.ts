@@ -2,6 +2,7 @@
 // SSE 靠 watch feed.jsonl 文件驱动——CLI 等外部进程写入的通知也能实时到达页面。
 import { ensureApiToken } from "./api-token.ts";
 import { assistantName } from "./assistant-name.ts";
+import { assistantReplyEngine } from "./assistant.ts";
 import { BRAND_FAVICON_LINK_TAG, PUBLIC_BRAND_ICON_PATHS } from "./brand-icon.ts";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, watch } from "fs";
 import { createHash, createHmac, randomBytes } from "crypto";
@@ -17,7 +18,7 @@ import { queueSize } from "./spool.ts";
 import { isDevDomainRoute, routeDevDomain } from "./dev-routes.ts";
 import { runTriage } from "./triage.ts";
 import { OWNWARD_DIR, VAULT_ROOT } from "./paths.ts";
-import { DATA, ROOT, TZ, cfg, expandHome, fmt, loadState, log, onConfigReload } from "./util.ts";
+import { DATA, ROOT, TZ, cfg, expandHome, fmt, loadState, log, onConfigReload, registerDashboardServer } from "./util.ts";
 import { handleWorkbench } from "./workbench.ts";
 import { invalidateWorkItemsCache, notifyWorkChanged, setWorkBroadcaster, workItemsSnapshot } from "./work-items.ts";
 import { labsSnapshot } from "./labs.ts";
@@ -362,6 +363,7 @@ function stateSnapshot() {
     // 派发弹窗的默认值（config: dispatch.defaults = {dir, provider, model, permission}）——前端不硬编码
     dispatchDefaults: dispatchDefaultsSnapshot(cfg.dispatch?.defaults),
     activeEngine: cfg.activeEngine || { provider: "", model: "", effort: "" },
+    assistantEngine: assistantReplyEngine(),
     sources: connectorSourceSnapshot(cfg),
     approval: approvalPolicySnapshot(cfg),   // 审批策略四开关（config.approval，设置 · 审批 → 策略）：坞 / 手机胶囊 / 三端按它画
     labs: labsSnapshot(cfg),                 // 实验室开关（config.labs，设置 · 实验室）：默认全部关闭，供前后端统一门控
@@ -516,7 +518,7 @@ function todayHumanWrite(path: string) {
  *  评审第 2 条：本机请求不带 Origin 以前一律放行，agent 能 curl 这些接口自己批自己 */
 export function isHumanOnlyRoute(method: string, path: string): boolean {
   if (method !== "POST") return false;
-  return path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
+  return path === "/api/workflows" || path === "/api/boss" || path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
     || path === "/api/approvals/revoke" || path === "/api/approvals/revoke-many"
     || /^\/api\/work\/items\/.+\/note$/.test(path) || path === "/api/actions/choose" || path === "/api/assistant/control"
     || path === "/api/assistant/role-proposal" || path === "/api/local-files/open" || path === "/api/local-files/reveal"
@@ -1233,8 +1235,20 @@ location.replace(next.href);
         return routeLibraryFiles(req, url, DATA);
       }
 
+      // 求职记录只能从本机签发的工作台页面读写。Bearer、反向代理、分享页都不获得这项能力。
+      if (p === "/api/boss") {
+        if (req.method !== "POST" || !isLocal || !isTrustedLocalDirectRequest(req, server.requestIP(req)?.address || "", port)
+          || issuedHumanDenial(req, false) || req.headers.has("authorization"))
+          return json({ error: "请在本机重新打开工作台", errorCode: "HUMAN_ONLY" }, 403);
+        if (cfg.prerelease?.enabled) return json({ error: "预发布环境不接入个人求职数据" }, 403);
+        if (Number(req.headers.get("content-length")) > 32768) return json({ error: "请求过大" }, 413);
+        server.timeout?.(req, 0);
+        const { routeBoss } = await import("./boss/runtime.ts");
+        return routeBoss(req, browserControlSession(req)!);
+      }
+
       if (isHumanOnlyRoute(req.method, p)) {
-        const needsIssuedSession = p === "/api/assistant/control" || p === "/api/assistant/role-proposal"
+        const needsIssuedSession = p === "/api/workflows" || p === "/api/assistant/control" || p === "/api/assistant/role-proposal"
           || p === "/api/local-files/open" || p === "/api/local-files/reveal"
           || p === "/api/vault/save" || p === "/api/vault/new" || todayHumanWrite(p)
           || /^\/api\/roles\/[\w-]+\/(?:candidates|project-candidates|auto-decisions|project-status)\//.test(p);
@@ -1658,6 +1672,7 @@ location.replace(next.href);
     idleTimeout: 120, // SSE 长连接：默认 10s 会掐断流；配合 15s 的 state 推送保活
     async fetch(req, server) { return secureResponse(await handle(req, server), new URL(req.url).pathname); },
   });
+  registerDashboardServer(srv);
   log(`dashboard: http://127.0.0.1:${srv.port}`);  // 原先写在 return 之后，从没执行过
   return srv;
 }

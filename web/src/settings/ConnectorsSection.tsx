@@ -1,7 +1,9 @@
 // 连接器：飞书 / GitHub 的开关与参数（控制面 connectors.*）+ 凭据状态 + 飞书多机器人绑定管理。
 import { useEffect, useState } from "preact/hooks";
 import { postResult } from "../api.ts";
+import { isRemoteSession } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
+import { lazyPage } from "../lazy.tsx";
 import { larkBots, refreshLarkBots, type LarkBotBinding } from "../lark/bots-store.ts";
 import { LazyLarkBotModal } from "../lark/LarkBotModalHost.tsx";
 import { fullRoles, loadFullRoles } from "../roles/data.ts";
@@ -9,7 +11,7 @@ import { assistantName } from "../state/assistant-name.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import { Blocks } from "./ControlFields.tsx";
-import { Dot, Loading } from "./bits.tsx";
+import { Dot, Loading, Panel } from "./bits.tsx";
 import { SOURCE_NAMES, sourceHealth } from "./run-model.ts";
 
 function Credentials() {
@@ -124,6 +126,25 @@ function LarkBotsBlock() {
   );
 }
 
+const Boss = lazyPage(() => import("./BossPanel.tsx").then(m => m.BossPanel), { inline: true });
+
+// 只有主动打开才从本机读取求职记录。退出面板时连草稿和预览一起卸载。
+function BossEntry() {
+  const [open, setOpen] = useState(false);
+  if (isRemoteSession()) return null;
+  return <div data-boss-entry="true">
+    <Panel title="BOSS 直聘" desc="仅本机可用。设置自动投递，跟踪沟通和简历进展。"
+      actions={<button class="nx-btn" type="button" aria-expanded={open} data-act="boss" onClick={() => setOpen(!open)}>
+        {open ? t("收起") : t("投递管理")}
+      </button>}>
+      {open && <Boss />}
+    </Panel>
+  </div>;
+}
+
 export function ConnectorsSection() {
-  return <Blocks sec="connectors" slots={{ creds: <Credentials />, bots: <LarkBotsBlock /> }} />;
+  return <>
+    <BossEntry />
+    <Blocks sec="connectors" slots={{ creds: <Credentials />, bots: <LarkBotsBlock /> }} />
+  </>;
 }

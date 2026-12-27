@@ -176,9 +176,25 @@ fun sharePlainUrl(item: ShareAdminItem): String {
     return if (hashIdx >= 0) raw.substring(0, hashIdx) else raw
 }
 
+// daemon 未配置工作台域名时返回自己的 localhost。手机只把资料库路径接回已连接设备。
+internal fun libraryUrl(target: String, base: String): String {
+    if (base.isEmpty()) return target
+    val path = target.removePrefix("http://localhost:4517").removePrefix("http://127.0.0.1:4517")
+    return if (path.startsWith("/share/") || path.startsWith("/library?") || path.startsWith("/library/") ||
+        path.startsWith("/library#") || path == "/library") base + path else target
+}
+
+internal fun sharePreviewUrl(item: ShareAdminItem, base: String): String {
+    val direct = shareDirectUrl(item)
+    if (!item.previewPath.startsWith("/share/")) return libraryUrl(direct, base)
+    val fragment = if (item.visibility == "passcode" && "#code=" in direct) "#" + direct.substringAfter('#') else ""
+    return base + item.previewPath.substringBefore('#') + fragment
+}
+
 fun shareDirectUrl(item: ShareAdminItem): String {
     val plain = sharePlainUrl(item)
     val code = item.passcode?.trim().orEmpty()
+    if (item.visibility == "passcode" && code.isEmpty() && item.url.contains("#code=")) return item.url.trim()
     return if (item.visibility == "passcode" && code.isNotEmpty() && plain.isNotEmpty()) {
         "$plain#code=${encodeSharePasscodeComponent(code)}"
     } else {

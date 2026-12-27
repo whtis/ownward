@@ -1,7 +1,4 @@
 {
-  "owner": {
-    "name": ""
-  },
   "timezone": "auto",
   "lang": "auto",
   "quietHours": {
@@ -88,12 +85,16 @@
   },
   "llm": {
     "engine": "claude",
+    "fallbackEngine": "off",
     "claudeBin": "claude",
     "claudeModel": "sonnet",
     "codexBin": "codex",
     "codexModel": "gpt-5.6-sol",
+    "agyBin": "",
     "agyModel": "",
+    "codebuddyBin": "",
     "codebuddyModel": "",
+    "piBin": "",
     "roleMatchModel": "haiku"
   },
   "watchdog": {
@@ -135,10 +136,13 @@
   "assistant": {
     "name": "Ownward",
     "mode": "session",
+    "consultTimeoutSec": 300,
     "provider": "",
     "model": "",
     "lark": {
-      "enabled": false
+      "enabled": false,
+      "workflowDraftRoleId": "",
+      "workflowDraftBotId": ""
     }
   },
   "engine": {
@@ -159,7 +163,6 @@
   "providers": {
     "claude-code": {
       "enabled": true,
-      "version": "1.0.0",
       "command": [
         "claude"
       ],
@@ -168,26 +171,34 @@
     },
     "codex": {
       "enabled": true,
-      "version": "1.0.0",
       "command": [
         "codex"
       ],
       "fork": false,
+      "serviceTier": "auto",
+      "defaultModel": "",
+      "defaultEffort": ""
+    },
+    "codebuddy": {
+      "enabled": false,
+      "command": [
+        "codebuddy"
+      ],
       "defaultModel": "",
       "defaultEffort": ""
     },
     "agy": {
       "enabled": true,
-      "version": "1.0.0",
       "command": [
         "agy"
       ],
+      "idleTtlMs": 1200000,
+      "mcpServers": [],
       "defaultModel": "",
       "defaultEffort": ""
     },
     "pi": {
       "enabled": false,
-      "version": "1.0.0",
       "command": [
         "pi"
       ],
@@ -220,6 +231,7 @@
     },
     "github": {
       "enabled": false,
+      "repositories": [],
       "pollMin": 5
     }
   }

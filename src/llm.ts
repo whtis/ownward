@@ -1,13 +1,13 @@
 // 决策引擎封装：一次推理 → 严格 JSON。
 // engine=claude（默认）：claude -p，吃 Claude 订阅；engine=codex：codex exec，吃 ChatGPT 订阅；
 // engine=codebuddy：CodeBuddy Code（Claude Code 协议克隆，旗标同款），吃腾讯网关额度。
-// 备用引擎由 llm.fallbackEngine 指定（false/"off" = 不降级）；没配时 claude 默认降级到 codebuddy（2026-11-08 用户拍板：codex 不再作兜底）。
+// 备用引擎由 llm.fallbackEngine 指定（false/"off" = 不降级）；未配置时不自动降级。
 // 规则上下文（prompts/）通过 system prompt 显式注入，不依赖 CLI 的文件发现：
 //   prompts/owner.md（gitignored，install.sh 生成的个人画像）+ prompts/decision-rules.md（通用规则）。
 import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { probeInstalledClis, resolveCliBinary, type CliProbeSnapshot } from "./config/cli-probe.ts";
+import { agyBackgroundBinary, probeInstalledClis, resolveCliBinary, type CliProbeSnapshot } from "./config/cli-probe.ts";
 import { notify } from "./notify.ts";
 import { CONFIG_ROOT, ROOT, cfg, log, run, updateState } from "./util.ts";
 
@@ -285,10 +285,7 @@ async function viaAgy(prompt: string, timeoutMs: number, model?: string, effort?
     "",
     prompt,
   ].join("\n");
-  const configuredCmd = cfg.providers?.agy?.command;
-  const rawBin = (Array.isArray(configuredCmd) && typeof configuredCmd[0] === "string" && configuredCmd[0].trim())
-    ? configuredCmd[0].trim()
-    : (cfg.llm?.agyBin || "agy");
+  const rawBin = agyBackgroundBinary(cfg);
   const bin = resolveCliBinary(rawBin) || rawBin;
   const args = ["-p", fullPrompt, "--output-format", "text", "--disable-slash-commands", "--sandbox"];
   if (model || cfg.llm?.agyModel) args.push("--model", model || cfg.llm.agyModel);

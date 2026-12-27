@@ -183,25 +183,31 @@ export function resolveCliBinary(candidate: string, opts: CliResolveOptions = {}
 let cachedProbe: { at: number; data: CliProbeSnapshot } | null = null;
 const PROBE_TTL_MS = 15_000;
 
+function configuredBinary(c: Record<string, any>, providerKey: string, fallbackKey: string, defaultBin: string): string {
+  const arr = c?.providers?.[providerKey]?.command;
+  const fromProvider = Array.isArray(arr) && typeof arr[0] === "string" && arr[0].trim() ? arr[0].trim() : "";
+  const fromLlm = typeof c?.llm?.[fallbackKey] === "string" && c.llm[fallbackKey].trim() ? c.llm[fallbackKey].trim() : "";
+  if (fromProvider && fromProvider !== defaultBin) return fromProvider;
+  if (fromLlm && fromLlm !== defaultBin) return fromLlm;
+  return fromProvider || fromLlm || defaultBin;
+}
+
+// 后台 -p 和安装探测共用路径选择。内置 agy 命令不应盖过单独设置的后台程序。
+export function agyBackgroundBinary(config: Record<string, any>): string {
+  return configuredBinary(config, "agy", "agyBin", "agy");
+}
+
 export function probeInstalledClis(
   opts: CliResolveOptions & { force?: boolean; config?: Record<string, any> } = {},
 ): CliProbeSnapshot {
   const useCache = !opts.force && !opts.config && opts.pathEnv === undefined && !opts.extraDirs && !opts.platform && !opts.home && !opts.env;
   if (useCache && cachedProbe && Date.now() - cachedProbe.at < PROBE_TTL_MS) return cachedProbe.data;
   const c = opts.config ?? cfg;
-  const cmdOf = (providerKey: string, fallbackKey: string | null, defaultBin: string): string => {
-    const arr = c?.providers?.[providerKey]?.command;
-    const fromProvider = Array.isArray(arr) && typeof arr[0] === "string" && arr[0].trim() ? arr[0].trim() : "";
-    const fromLlm = fallbackKey && typeof c?.llm?.[fallbackKey] === "string" && c.llm[fallbackKey].trim() ? c.llm[fallbackKey].trim() : "";
-    if (fromProvider && fromProvider !== defaultBin) return fromProvider;
-    if (fromLlm && fromLlm !== defaultBin) return fromLlm;
-    return fromProvider || fromLlm || defaultBin;
-  };
-  const agyBin = resolveCliBinary(cmdOf("agy", "agyBin", "agy"), opts);
-  const claudeBin = resolveCliBinary(cmdOf("claude-code", "claudeBin", "claude"), opts);
-  const codexBin = resolveCliBinary(cmdOf("codex", "codexBin", "codex"), opts);
-  const codebuddyBin = resolveCliBinary(cmdOf("codebuddy", "codebuddyBin", "codebuddy"), opts);
-  const piBin = resolveCliBinary(cmdOf("pi", "piBin", "pi"), opts);
+  const agyBin = resolveCliBinary(agyBackgroundBinary(c), opts);
+  const claudeBin = resolveCliBinary(configuredBinary(c, "claude-code", "claudeBin", "claude"), opts);
+  const codexBin = resolveCliBinary(configuredBinary(c, "codex", "codexBin", "codex"), opts);
+  const codebuddyBin = resolveCliBinary(configuredBinary(c, "codebuddy", "codebuddyBin", "codebuddy"), opts);
+  const piBin = resolveCliBinary(configuredBinary(c, "pi", "piBin", "pi"), opts);
   const agy: DetectedCli = { id: "agy", installed: !!agyBin, bin: agyBin };
   const claude: DetectedCli = { id: "claude", installed: !!claudeBin, bin: claudeBin };
   const codex: DetectedCli = { id: "codex", installed: !!codexBin, bin: codexBin };

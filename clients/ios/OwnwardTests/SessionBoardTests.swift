@@ -95,6 +95,9 @@ struct SessionBoardTests {
         let continued = msgs + [AssistantMsg(id: "v", role: "user", threadId: "u"), dispatch("b", "task", "v")]
         #expect(try handoff(AssistantState(messages: continued), "v") == "task")
         #expect(try handoff(AssistantState(messages: continued), "u") == nil)
+        var quoted = continued
+        quoted[2].quote = MessageQuote(messageId: "a", role: "assistant", text: "建议再评估")
+        #expect(try handoff(AssistantState(messages: quoted), "v") == nil)
         let error = AssistantMsg(id: "failed", role: "assistant", replyTo: "u", error: true)
         #expect(try handoff(AssistantState(messages: msgs + [error]), "u") == nil)
         let proposal = try JSONDecoder().decode(AssistantMsg.self, from: Data(#"{"id":"a2","role":"assistant","replyTo":"u","roleProposal":{"id":"p","status":"dispatched","taskId":"new-task"}}"#.utf8))

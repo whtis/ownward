@@ -6,19 +6,19 @@ import { AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, normalizeCodexContentImages } from
 import type { RunnerCommandRecord, RunnerReasonCode } from "../../runner/journals.ts";
 import type { ProviderEventInput, RunnerProvider } from "../../runner/server.ts";
 import { readCodexTranscriptAsync } from "../transcript-history-async.ts";
-import { buildCodexArgs, CODEX_PROVIDER_CAPABILITIES, CODEX_PROVIDER_ID, parseCodexAccess, parseCodexAddDir, parseCodexNewSession, parseCodexSendInput, parseCodexStartInput, type CodexImage, type CodexOptions, parseCodexSetOptions, withCodexOptions } from "./protocol.ts";
+import { CodexCatalogMismatch, buildCodexArgs, CODEX_PROVIDER_CAPABILITIES, CODEX_PROVIDER_ID, parseCodexAccess, parseCodexAddDir, parseCodexNewSession, parseCodexSendInput, parseCodexStartInput, type CodexImage, type CodexOptions, parseCodexSetOptions, withCodexOptions } from "./protocol.ts";
 import { emitCoreLog } from "../../kernel/observability/contracts.ts";
 import { forkCodexRollout } from "./fork.ts";
 import { readCodexAgentTools } from "../../agent-tools.ts";
 import { signalProcessTree } from "../../process-tree.ts";
 import { resolveSpawnCommand } from "../../spawn-command.ts";
 import { compactThresholdFor, type CompactConf } from "../../compact-policy.ts";
-import { BUILTIN_CODEX_CATALOG, codexCatalogFile, readCodexCatalog } from "../../codex-catalog.ts";
+import { codexHomeDir, probeCodexCatalog, codexServiceTier, type CodexServiceTier, BUILTIN_CODEX_CATALOG, codexCatalogFile, readCodexCatalog } from "../../codex-catalog.ts";
 
 type Event = ProviderEventInput;
-type Turn = { command: RunnerCommandRecord; proc?: Bun.Subprocess; queue: Queue; terminal: boolean; completion: Promise<void>; complete: () => void; interrupted: boolean; interrupting: boolean; timedOut: boolean; failure?: { reason: RunnerReasonCode; message: string }; temp?: string; started: boolean; outputDone?: Promise<void>; stderrDone?: Promise<void>; stderrTail: string; stderrEmitted: boolean; lastActivityAt: number; watchdog?: ReturnType<typeof setInterval>; snapshots: Map<string, string>; pendingDeltaId?: string; pendingDelta: string; pendingDeltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout> };
+type Turn = { command: RunnerCommandRecord; proc?: Bun.Subprocess; queue: Queue; terminal: boolean; completion: Promise<void>; complete: () => void; interrupted: boolean; interrupting: boolean; timedOut: boolean; failure?: { reason: RunnerReasonCode; message: string }; temp?: string; started: boolean; outputDone?: Promise<void>; stderrDone?: Promise<void>; stderrTail: string; stderrEmitted: boolean; forkTierOverride?: boolean; lastActivityAt: number; watchdog?: ReturnType<typeof setInterval>; snapshots: Map<string, string>; pendingDeltaId?: string; pendingDelta: string; pendingDeltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout> };
 /** forkCopy：分叉复制出来、还没被 codex 认领（thread.started）的 rollout；这一轮没跑起来就删掉，下一轮重新分叉 */
-type Session = { id: string; cwd: string; options: CodexOptions; nativeRef?: string; turn?: Turn; operation?: string; forkCopy?: string };
+type Session = { id: string; workflowAttemptId?: string; cwd: string; options: CodexOptions; nativeRef?: string; turn?: Turn; operation?: string; forkCopy?: string };
 class ProviderError extends Error { constructor(readonly code: string, message: string) { super(message); } }
 const fail = (code: string, message: string) => new ProviderError(code, message);
 class Queue { values: Event[] = []; waiters: Array<(v: IteratorResult<Event>) => void> = []; ended = false; push(v: Event) { if (this.ended) return; const w = this.waiters.shift(); w ? w({ value: v, done: false }) : this.values.push(v); } end() { if (this.ended) return; this.ended = true; for (const w of this.waiters.splice(0)) w({ value: undefined as never, done: true }); } async *iterate() { while (true) { if (this.values.length) { yield this.values.shift()!; continue; } if (this.ended) return; const n = await new Promise<IteratorResult<Event>>((r) => this.waiters.push(r)); if (n.done) return; yield n.value; } } }
@@ -99,21 +99,41 @@ function codexAutoCompactArgs(
   return ["--config", `model_auto_compact_token_limit=${limit}`];
 }
 
-export type CodexProviderOptions = { dataRoot?: string; compactConfig?: () => CompactConf; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
+export type CodexProviderOptions = { dataRoot?: string; compactConfig?: () => CompactConf; serviceTier?: () => unknown; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
 export class CodexRunnerProvider implements RunnerProvider {
   readonly id = CODEX_PROVIDER_ID; readonly version = "1.0.0"; readonly capabilities = CODEX_PROVIDER_CAPABILITIES;
   readonly metrics = { invalidLines: 0, droppedFrames: 0, notices: 0, aggregatedDeltas: 0 };
+  private readonly checkingCatalog = new Set<string>();
   private sessions = new Map<string, Session>(); private sequences = new Map<string, number>(); private closing = false;
-  private options: Required<Omit<CodexProviderOptions, "dataRoot" | "compactConfig">> & { dataRoot?: string; compactConfig?: () => CompactConf };
+  private options: Required<Omit<CodexProviderOptions, "dataRoot" | "compactConfig" | "serviceTier">> & Pick<CodexProviderOptions, "dataRoot" | "compactConfig" | "serviceTier">;
   constructor(private command: readonly string[] = ["codex"], private env: Record<string, string | undefined> = process.env, options: CodexProviderOptions = {}) {
     if (!command.length || command.some((x) => !x)) throw new Error("Codex command 非法");
-    this.options = { maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, processExitGraceMs: options.processExitGraceMs ?? 5_000, idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60_000, interruptGraceMs: options.interruptGraceMs ?? 5_000, deltaFlushMs: options.deltaFlushMs ?? 250, deltaMaxBytes: options.deltaMaxBytes ?? 512, dataRoot: options.dataRoot, compactConfig: options.compactConfig };
+    this.options = { maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, processExitGraceMs: options.processExitGraceMs ?? 5_000, idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60_000, interruptGraceMs: options.interruptGraceMs ?? 5_000, deltaFlushMs: options.deltaFlushMs ?? 250, deltaMaxBytes: options.deltaMaxBytes ?? 512, dataRoot: options.dataRoot, compactConfig: options.compactConfig, serviceTier: options.serviceTier };
   }
   readHistory(input: { nativeRef: string; providerHome?: string }) { return readCodexTranscriptAsync(input.nativeRef, input.providerHome, this.env.HOME); }
   async close() { await this.shutdown(); }
   getMetrics() { return { ...this.metrics, activeSessions: [...this.sessions.values()].filter((s) => !!s.turn).length }; }
   async shutdown() { this.closing = true; const turns = [...this.sessions.values()].map((s) => s.turn).filter(Boolean) as Turn[]; for (const t of turns) { t.terminal = true; t.queue.end(); this.signal(t, "SIGKILL"); } await Promise.allSettled(turns.map((t) => t.proc?.exited)); for (const t of turns) this.cleanup(t); this.sessions.clear(); }
-  async abort(command: RunnerCommandRecord) { const s = this.sessions.get(command.sessionId), t = s?.turn; if (!t || t.command.commandId !== command.commandId) return; t.terminal = true; t.queue.end(); this.signal(t, "SIGKILL"); await t.proc?.exited.catch(() => -1); this.cleanup(t); }
+  async abort(command: RunnerCommandRecord) { this.checkingCatalog.delete(command.commandId); const s = this.sessions.get(command.sessionId), t = s?.turn; if (!t || t.command.commandId !== command.commandId) return; t.terminal = true; t.queue.end(); this.signal(t, "SIGKILL"); await t.proc?.exited.catch(() => -1); this.cleanup(t); }
+  // daemon 的实时目录不会跨进程传到 Runner。不同版本 CLI 共用 models_cache.json，
+  // 文件缺项时只重新解析参数，不能重放命令、分叉或投递用户输入。
+  private async parseWithCatalog<T>(command: RunnerCommandRecord, parse: (defaultHome: string) => T): Promise<T> {
+    const home = codexHomeDir({ HOME: this.env.HOME });
+    try { return parse(home); }
+    catch (error) {
+      if (!(error instanceof CodexCatalogMismatch)) throw error;
+      this.checkingCatalog.add(command.commandId);
+      try {
+        const catalog = await probeCodexCatalog(this.command, { home: error.home, env: this.env, onMismatch: true });
+        if (this.closing || !this.checkingCatalog.has(command.commandId)) throw fail("PROVIDER_UNAVAILABLE", "Codex 目录核实已取消");
+        if (!catalog.models.some(m => m.slug === error.model && m.efforts.includes(error.effort))) {
+          const detail = catalog.source === "cli-models" ? "当前 Codex 目录不支持" : "暂时无法从 Codex 目录核实";
+          throw fail("PROVIDER_INPUT_INVALID", `${detail} ${error.model} / ${error.effort}，请刷新模型列表后重试`);
+        }
+        return parse(home);
+      } finally { this.checkingCatalog.delete(command.commandId); }
+    }
+  }
   async *execute(command: RunnerCommandRecord, input: string): AsyncIterable<Event> {
     try {
       if (this.closing) throw fail("PROVIDER_UNAVAILABLE", "Codex Provider 正在关闭");
@@ -133,7 +153,9 @@ export class CodexRunnerProvider implements RunnerProvider {
           // 没有旧参数可改，下一轮 resume-run 本来就显式携带 Kernel 持久化的 options。
           const patch = parseCodexSetOptions(input), existing = this.sessions.get(command.sessionId);
           if (!existing) { yield this.event(command, "started"); yield this.event(command, "completed"); return; }
-          const next = withCodexOptions(existing.options, patch);   // 先算好：非法组合在 started 之前就拒绝
+          const previous = existing.options;
+          const next = await this.parseWithCatalog(command, home => withCodexOptions(previous, patch, home));
+          if (this.sessions.get(command.sessionId) !== existing || existing.options !== previous) throw fail("PROVIDER_SESSION_BUSY", "Codex session 设置已变化");
           yield* this.configure(command, "set-options", (s) => { s.options = next; }); return;
         }
         case "new-session": parseCodexNewSession(input);
@@ -148,21 +170,21 @@ export class CodexRunnerProvider implements RunnerProvider {
   }
   private event(c: RunnerCommandRecord, type: Event["type"], extra: Partial<Event> = {}, durability?: Event["durability"]): Event { const sequence = (this.sequences.get(c.commandId) ?? 0) + 1; this.sequences.set(c.commandId, sequence); const h = new Bun.CryptoHasher("sha256").update(c.commandId).digest("hex").slice(0, 24); return { eventId: `codex:${h}:${sequence}`, type, at: now(), commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: c.providerId, ...extra, ...(durability ? { durability } : {}) } as Event; }
   private cwd(value: string) { try { const v = realpathSync(value); if (!statSync(v).isDirectory()) throw 0; return v; } catch { throw fail("PROVIDER_CWD_INVALID", "Codex cwd 不存在或不是目录"); } }
-  private async *start(c: RunnerCommandRecord, input: string) { const p = parseCodexStartInput(input); await this.awaitTerminalCleanup(this.sessions.get(c.sessionId)); const prior = this.sessions.get(c.sessionId); if (prior?.turn || prior?.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const s: Session = { id: c.sessionId, cwd: this.cwd(p.cwd), options: p.options };
+  private async *start(c: RunnerCommandRecord, input: string) { const p = await this.parseWithCatalog(c, home => parseCodexStartInput(input, home)); await this.awaitTerminalCleanup(this.sessions.get(c.sessionId)); const prior = this.sessions.get(c.sessionId); if (prior?.turn || prior?.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const s: Session = { id: c.sessionId, workflowAttemptId: p.workflowAttemptId, cwd: this.cwd(p.cwd), options: p.options };
     if (p.forkFrom) {
       // 原会话可能正在跑：fork.ts 只复制完整行、截到最后一个完整轮次，原文件只读
       try { const copy = forkCodexRollout(this.codexHome(p.options), p.forkFrom); s.nativeRef = copy.nativeRef; s.forkCopy = copy.path; }
       catch (e) { const message = `Codex 分叉失败：${e instanceof Error ? e.message : String(e)}`; this.metrics.notices++; yield this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", message }) }, "best-effort"); throw fail("PROVIDER_INPUT_INVALID", message); }
     }
-    this.sessions.set(c.sessionId, s); yield* this.turn(s, c, p.text, p.images); }
+    this.sessions.set(c.sessionId, s); yield* this.turn(s, c, p.text, p.images, p.forkServiceTier); }
   /** 与 turn() 给子进程的 CODEX_HOME 同一口径：path 显式给，default 就是 $HOME/.codex */
-  private codexHome(options: CodexOptions): string { return options.home.kind === "path" ? options.home.path : join(this.env.HOME || "", ".codex"); }
-  private async *resume(c: RunnerCommandRecord, input: string) { const p = parseCodexSendInput(input); if (!p.cwd || !p.options || !p.nativeRef) throw fail("PROVIDER_INPUT_INVALID", "resume-run 必须显式携带 cwd/options/nativeRef"); await this.awaitTerminalCleanup(this.sessions.get(c.sessionId)); const cwd = this.cwd(p.cwd), prior = this.sessions.get(c.sessionId); if (prior?.turn || prior?.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); if (prior && (prior.nativeRef !== p.nativeRef || prior.cwd !== cwd || !this.sameOptions(prior.options, p.options))) throw fail("PROVIDER_INPUT_INVALID", "resume-run 与已有 Session 身份冲突"); const s: Session = prior ?? { id: c.sessionId, cwd, options: p.options, nativeRef: p.nativeRef }; this.sessions.set(c.sessionId, s); yield* this.turn(s, c, p.text, p.images); }
-  private async *send(c: RunnerCommandRecord, input: string) { const p = parseCodexSendInput(input); let s = this.sessions.get(c.sessionId); if (!s && p.cwd && p.options && p.nativeRef) { s = { id: c.sessionId, cwd: this.cwd(p.cwd), options: p.options, nativeRef: p.nativeRef }; this.sessions.set(c.sessionId, s); } if (!s) throw fail("PROVIDER_SESSION_NOT_FOUND", "Codex session 不存在"); if (p.nativeRef) { const cwd = this.cwd(p.cwd!); if (p.nativeRef !== s.nativeRef || cwd !== s.cwd || !this.sameOptions(p.options!, s.options)) throw fail("PROVIDER_INPUT_INVALID", "恢复字段与 Session 冲突"); } yield* this.turn(s, c, p.text, p.images); }
+  private codexHome(options: CodexOptions): string { return options.home.kind === "path" ? options.home.path : codexHomeDir({ HOME: this.env.HOME }); }
+  private async *resume(c: RunnerCommandRecord, input: string) { const p = await this.parseWithCatalog(c, home => parseCodexSendInput(input, home)); if (!p.cwd || !p.options || !p.nativeRef) throw fail("PROVIDER_INPUT_INVALID", "resume-run 必须显式携带 cwd/options/nativeRef"); await this.awaitTerminalCleanup(this.sessions.get(c.sessionId)); const cwd = this.cwd(p.cwd), prior = this.sessions.get(c.sessionId); if (prior?.turn || prior?.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); if (prior && (prior.nativeRef !== p.nativeRef || prior.cwd !== cwd || !this.sameOptions(prior.options, p.options))) throw fail("PROVIDER_INPUT_INVALID", "resume-run 与已有 Session 身份冲突"); const s: Session = prior ?? { id: c.sessionId, cwd, options: p.options, nativeRef: p.nativeRef }; this.sessions.set(c.sessionId, s); yield* this.turn(s, c, p.text, p.images); }
+  private async *send(c: RunnerCommandRecord, input: string) { const p = await this.parseWithCatalog(c, home => parseCodexSendInput(input, home)); let s = this.sessions.get(c.sessionId); if (!s && p.cwd && p.options && p.nativeRef) { s = { id: c.sessionId, cwd: this.cwd(p.cwd), options: p.options, nativeRef: p.nativeRef }; this.sessions.set(c.sessionId, s); } if (!s) throw fail("PROVIDER_SESSION_NOT_FOUND", "Codex session 不存在"); if (p.nativeRef) { const cwd = this.cwd(p.cwd!); if (p.nativeRef !== s.nativeRef || cwd !== s.cwd || !this.sameOptions(p.options!, s.options)) throw fail("PROVIDER_INPUT_INVALID", "恢复字段与 Session 冲突"); } yield* this.turn(s, c, p.text, p.images); }
   private async *configure(c: RunnerCommandRecord, op: string, mutate: (s: Session) => void): AsyncIterable<Event> { const s = this.sessions.get(c.sessionId); await this.awaitTerminalCleanup(s); if (!s) throw fail("PROVIDER_SESSION_NOT_FOUND", "Codex session 不存在"); if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); s.operation = op; try { yield this.event(c, "started", s.nativeRef ? { nativeRef: s.nativeRef } : {}); mutate(s); if (op === "new-session") yield this.event(c, "session-updated", { payload: JSON.stringify({ nativeRef: null }) }); yield this.event(c, "completed"); } finally { s.operation = undefined; } }
   private async *interrupt(c: RunnerCommandRecord): AsyncIterable<Event> { const s = this.sessions.get(c.sessionId), t = s?.turn; if (!t || t.command.runId !== c.runId || t.terminal) throw fail("PROVIDER_RUN_NOT_ACTIVE", "目标 run 不在执行"); if (t.interrupting) throw fail("PROVIDER_SESSION_BUSY", "Codex interrupt 已在处理"); t.interrupting = true; yield this.event(c, "started", s!.nativeRef ? { nativeRef: s!.nativeRef } : {}); t.interrupted = true; if (!this.signal(t, "SIGINT")) { t.interrupted = false; t.interrupting = false; throw fail("PROVIDER_UNAVAILABLE", "Codex interrupt 失败"); } const exited = await Promise.race([t.proc!.exited.then(() => true), Bun.sleep(this.options.interruptGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc!.exited.catch(() => -1); } yield this.event(c, "completed"); }
   private materialize(images: CodexImage[]): { dir?: string; files: string[] } { if (!images.length) return { files: [] }; if (!this.options.dataRoot) throw fail("PROVIDER_INPUT_INVALID", "图片需要 Runner dataRoot"); const root = join(this.options.dataRoot, "runner", "tmp"); mkdirSync(root, { recursive: true, mode: 0o700 }); chmodSync(root, 0o700); const dir = mkdtempSync(join(root, "codex-")); chmodSync(dir, 0o700); const files = images.map((im, i) => { const ext = im.mediaType === "image/jpeg" ? "jpg" : im.mediaType.split("/")[1]!.replace(/[^A-Za-z0-9]/g, "") || "img"; const file = join(dir, `${i}.${ext}`); writeFileSync(file, Buffer.from(readRunnerAttachment(this.options.dataRoot!, im.blob), "base64"), { mode: 0o600 }); return file; }); return { dir, files }; }
-  private async *turn(s: Session, c: RunnerCommandRecord, prompt: string, images: CodexImage[]): AsyncIterable<Event> {
+  private async *turn(s: Session, c: RunnerCommandRecord, prompt: string, images: CodexImage[], forkServiceTier?: CodexServiceTier): AsyncIterable<Event> {
     if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const q = new Queue(); let complete!: () => void; const completion = new Promise<void>((resolve) => { complete = resolve; }); const t: Turn = { command: c, queue: q, terminal: false, completion, complete, interrupted: false, interrupting: false, timedOut: false, started: false, stderrTail: "", stderrEmitted: false, lastActivityAt: Date.now(), snapshots: new Map(), pendingDelta: "", pendingDeltaBytes: 0 }; s.turn = t;
     try {
       const material = this.materialize(images);
@@ -170,12 +192,17 @@ export class CodexRunnerProvider implements RunnerProvider {
       const env = { ...this.env };
       if (s.options.home.kind === "path") env.CODEX_HOME = s.options.home.path;
       else delete env.CODEX_HOME;
-      const agentTools = readCodexAgentTools(this.options.dataRoot, s.id);
+      const agentTools = readCodexAgentTools(this.options.dataRoot, s.id, s.workflowAttemptId);
       if (agentTools) Object.assign(env, agentTools.env);
       const codexHome = this.codexHome(s.options);
       const toml = readCodexConfigToml(codexHome);
       const compactConf = this.options.compactConfig?.();
+      // 分叉首轮用新 ID 执行 resume，CLI 在此路径拒绝 --service-tier，只接受配置覆盖。
+      // 续聊（含 Runner 重启恢复）让 CLI 保留线程的设置，不能套用当前全局默认。
+      const tier = !s.nativeRef || s.forkCopy ? forkServiceTier ?? codexServiceTier(this.options.serviceTier?.()) : undefined;
+      t.forkTierOverride = !!tier && !!s.forkCopy;
       const configArgs = [
+        ...(tier ? s.forkCopy ? ["--config", `service_tier=${JSON.stringify(tier)}`] : ["--service-tier", tier] : []),
         ...projectDocBudgetArgs(toml),
         ...codexAutoCompactArgs(codexHome, toml, s.options.model, agentTools?.kind, compactConf),
         ...(agentTools?.args ?? []),
@@ -274,7 +301,11 @@ export class CodexRunnerProvider implements RunnerProvider {
     // 已正常 completed 的轮次：中途工具路由日志（codex_core::tools::router）纯属进程 tracing，模型已继续完成任务，不再发噪声 notice；
     // 其余未知普通 stderr 降级为 provider_warning（保留诊断可见性，但不伪造成失败红框或翻盘主助手汇报）。
     if (completed && category === "stderr") {
-      const remaining = tail.replace(CODEX_TOOL_ROUTER_STDERR, "").trim();
+      // 目前 exec resume 不接受新版标志。仅略去本程序分叉覆盖触发的完整弃用提示，其他诊断照常显示。
+      const warnings = t.forkTierOverride
+        ? tail.replace(/^Warning: -c\/--config for service_tier is deprecated\. Use --service-tier <TIER>\.\r?$/gm, "")
+        : tail;
+      const remaining = warnings.replace(CODEX_TOOL_ROUTER_STDERR, "").trim();
       if (!remaining) return;
       this.metrics.notices++;
       t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "provider_warning", source: "stderr", message: remaining }) }, "best-effort"));

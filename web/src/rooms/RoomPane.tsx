@@ -23,6 +23,7 @@ import { PinIcon } from "../work/gaps.tsx";
 import { roleColor } from "../work/list-model.ts";
 import { isPinned, loadListAux, togglePin } from "../work/task-actions.ts";
 import { formatRoomProgress, roomStatusLabel } from "./progress.ts";
+import { InboxButton, WorkflowInbox, WorkflowProgress } from "./Workflow.tsx";
 import {
   createRoomApi,
   deliverRoomApi,
@@ -260,13 +261,19 @@ function RoomView({ roomId }: { roomId: string }) {
   useLocate(scrollRef, focusFor(`room:${roomId}`), data?.room.id === roomId);
   const bodyRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const request = useRef(0);
+  const applied = useRef(0);
 
   const load = async () => {
+    const token = ++request.current;
     try {
       const d = await fetchRoomDetail(roomId);
+      if (token < applied.current) return;
+      applied.current = token;
       setData(d);
       setErr("");
     } catch (e) {
+      if (token < applied.current) return;
       setErr(e instanceof Error ? e.message : String(e));
     }
   };
@@ -276,14 +283,15 @@ function RoomView({ roomId }: { roomId: string }) {
   const boardTick = workItems.value?.generatedAt || "";
   useEffect(() => { if (boardTick) void load(); }, [boardTick]);
   const anySeatRunning = Boolean(data?.room?.status === "running" || data?.room?.participants?.some((p) => p.status === "running"));
+  const activeWorkflow = ["running", "queued"].includes(data?.workflow?.status || "");
   useEffect(() => {
-    if (!anySeatRunning) return;
+    if (!anySeatRunning && !activeWorkflow) return;
     const timer = setInterval(() => {
       setNowMs(Date.now());
       void load();
     }, 3000);
     return () => clearInterval(timer);
-  }, [anySeatRunning, roomId]);
+  }, [anySeatRunning, activeWorkflow, roomId]);
 
   const send = async () => {
     const trimmed = text.trim();
@@ -405,6 +413,8 @@ function RoomView({ roomId }: { roomId: string }) {
   }
 
   const { room, timeline, decisions, capability, blackboard, devGit, availableRoles = [] } = data;
+  // 工作流的写入口只认需求和放行请求，即使流程快照暂时缺失也不退回普通交付按钮。
+  const managed = Boolean(room.workflowId || data.workflow);
   const stageIdx = room.stage === "done" ? 4 : Math.max(0, STAGES.findIndex((s) => s.key === room.stage));
   const hasSpec = room.participants.some((p) => p.seat === "spec");
   const hasQa = room.participants.some((p) => p.seat === "qa");
@@ -451,12 +461,12 @@ function RoomView({ roomId }: { roomId: string }) {
   const roomPinned = isPinned("room", room.id);
 
   return (
-    <section class="nx-rm-wrap" data-room-id={room.id}>
+    <section class="nx-rm-wrap" data-room-id={room.id} data-workflow={managed || undefined}>
       <header class="nx-rm-head">
         <BackButton />
         <span class="nx-rm-title" title={room.goal}>{room.title}</span>
-        {room.project && <span class="nx-chip">{room.project}</span>}
-        <span class="nx-rm-stages" aria-label={t("协作阶段")}>
+        {!managed && room.project && <span class="nx-chip">{room.project}</span>}
+        {!managed && <span class="nx-rm-stages" aria-label={t("协作阶段")}>
           {STAGES.map((st, idx) => {
             if ((st.key === "spec" && !hasSpec) || (st.key === "verify" && !hasQa)) return null;
             const state = idx < stageIdx ? "done"
@@ -470,10 +480,10 @@ function RoomView({ roomId }: { roomId: string }) {
               </span>
             );
           })}
-        </span>
+        </span>}
         <span class="nx-spacer" />
-        <span class="nx-rm-meta">{progress.summaryText}</span>
-        {progress.autoHopBadge && (
+        {managed ? <InboxButton roleId={data.workflow?.roleId} /> : <span class="nx-rm-meta">{progress.summaryText}</span>}
+        {!managed && progress.autoHopBadge && (
           <span class="nx-chip mono nx-rm-hops" data-warn={progress.autoHopBadge.warn ? "true" : undefined} title={progress.autoHopBadge.title}>
             {progress.autoHopBadge.text}
           </span>
@@ -515,12 +525,12 @@ function RoomView({ roomId }: { roomId: string }) {
         <button type="button" class="nx-btn sm ghost" data-act="toggle-board" aria-expanded={boardOpen} onClick={() => setBoardOpen((v) => !v)}>
           {t("黑板")}
         </button>
-        <button type="button" class="nx-btn sm ghost" data-act="toggle-settings" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((v) => !v)}>
+        {!managed && <button type="button" class="nx-btn sm ghost" data-act="toggle-settings" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((v) => !v)}>
           {t("设置")}
-        </button>
+        </button>}
       </header>
 
-      <div class="nx-rm-subbar">
+      {!managed && <div class="nx-rm-subbar">
         {room.participants.map((p) => (
           <button
             key={`${p.seat}-${p.roleId}`}
@@ -592,9 +602,9 @@ function RoomView({ roomId }: { roomId: string }) {
             {t("提交并开 PR")}
           </button>
         )}
-      </div>
+      </div>}
 
-      {settingsOpen && (
+      {!managed && settingsOpen && (
         <div class="nx-rm-popover">
           <div class="nx-rm-row">
             <b>{t("协作室设置")}</b>
@@ -666,15 +676,18 @@ function RoomView({ roomId }: { roomId: string }) {
         <div class="nx-rm-main">
           <div class="nx-rm-scroll" ref={scrollRef}>
             <div class="nx-rm-inner">
-              {(room.status === "halted" || room.status === "waiting_human") && room.lastError && (
+              {managed && (data.workflow
+                ? <WorkflowProgress item={data.workflow} onChange={load} />
+                : <div class="nx-rm-banner" data-tone="attention" role="status">{t("流程记录暂不可用，请到需求箱刷新。")}</div>)}
+              {(room.status === "halted" || room.status === "waiting_human") && room.lastError && room.lastError !== data.workflow?.reason && (
                 <div class="nx-rm-banner" data-tone="danger" role="alert">{room.lastError}</div>
               )}
-              {room.status === "ready_to_deliver" && !hasPendingDock && (
+              {!managed && room.status === "ready_to_deliver" && !hasPendingDock && (
                 <div class="nx-rm-banner" data-tone="attention">
                   <span>{t("研发与验收已就绪，可直接在顶栏一键交付，无需再进底层会话。")}</span>
                 </div>
               )}
-              {room.status === "waiting_human" && !hasPendingDock && (
+              {!managed && room.status === "waiting_human" && !hasPendingDock && (
                 <div class="nx-rm-banner" data-role="guidance">
                   <span>
                     {dirtyCount > 0 && aheadCount === 0
@@ -701,7 +714,7 @@ function RoomView({ roomId }: { roomId: string }) {
                   </button>
                 </div>
               )}
-              {room.status === "done" && (
+              {!managed && room.status === "done" && (
                 <div class="nx-rm-banner">
                   <span>{t("该协作室已收口完成。如需继续推进，可重新打开或直接发送新消息。")}</span>
                   <span class="nx-spacer" />
@@ -713,7 +726,7 @@ function RoomView({ roomId }: { roomId: string }) {
               {timeline.map((ev) => (
                 <TimelineItem key={ev.id} ev={ev} onOpenTask={(tid) => navigate({ item: tid, turn: null })} />
               ))}
-              {anySeatRunning && (
+              {anySeatRunning && (!managed || activeParticipant?.status === "running") && (
                 <div class="nx-live-line" data-state="run">
                   <span class="nx-live-row">
                     <span class="nx-live-dot" aria-hidden="true" />
@@ -741,7 +754,7 @@ function RoomView({ roomId }: { roomId: string }) {
 
           <RoomDecisionDock decisions={decisions} onDone={() => { void load(); void refreshWork(); }} />
 
-          <div class="nx-rm-composer-wrap">
+          {!managed && <div class="nx-rm-composer-wrap">
             {room.archived && (
               <div class="nx-rw-archived nx-rm-archived" role="status">
                 <span>{t("这个会话已归档：对话保留，有新活动会自动回到工作中")}</span>
@@ -790,7 +803,7 @@ function RoomView({ roomId }: { roomId: string }) {
                 </button>
               </div>
             </div>
-          </div>
+          </div>}
         </div>
 
         {boardOpen && (
@@ -884,6 +897,7 @@ function NewRoomForm() {
         <BackButton />
         <span class="nx-rm-title">{t("新建协作室")}</span>
         <span class="nx-spacer" />
+        <InboxButton full />
       </header>
       <div class="nx-rm-scroll">
         <div class="nx-rm-new">
@@ -1070,7 +1084,8 @@ export function RoomPane({ itemId }: { itemId: string }) {
     );
   }
   if (!roomsLabEnabled()) return <RoomsLabDisabled />;
+  if (itemId === "new:workflow") return <WorkflowInbox />;
   if (itemId === "new:room") return <NewRoomForm />;
   const roomId = itemId.startsWith("room:") ? itemId.slice("room:".length) : itemId;
-  return <RoomView roomId={roomId} />;
+  return <RoomView key={roomId} roomId={roomId} />;
 }

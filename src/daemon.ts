@@ -12,7 +12,7 @@ import { notify } from "./notify.ts";
 import { CrashGuard } from "./crash-guard.ts";
 import { broadcastInbox, startServer } from "./server.ts";
 import { runTriage } from "./triage.ts";
-import { DATA, cfg, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, workbenchUrl } from "./util.ts";
+import { DATA, cfg, dashboardPort, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, workbenchUrl } from "./util.ts";
 import { roomRoute, taskRoute } from "./notify-target.ts";
 import { ensureCompatibleSchema } from "./storage/schema.ts";
 import { recoverClaims } from "./spool.ts";
@@ -21,6 +21,8 @@ import { recoverStartupLaunches } from "./kernel/sessions/startup-launch-recover
 
 const PID_FILE = join(DATA, "daemon.pid");
 let stopping = false;
+let stopWorkflows: (() => void) | undefined;
+let stopBoss: (() => void) | undefined;
 let stopDispatchQueue: (() => void) | undefined;
 
 function acquireLock() {
@@ -37,7 +39,9 @@ function acquireLock() {
   const cleanup = async () => {
     if (stopping) return;
     stopping = true;
+    stopWorkflows?.();
     stopDispatchQueue?.();
+    stopBoss?.();
     markLife("signal(SIGTERM/SIGINT)");
     try {
       const { shiftService } = await import("./shift/service.ts");
@@ -129,10 +133,6 @@ async function main() {
   }
 
   const runnerGate = await requireRunnerStartupGate(DATA, { requiredProviders: configuredRunnerProviders() });
-  void import("./kernel/sessions/service.ts")
-    .then(({ KernelSessionService }) => new KernelSessionService(DATA, { roots: cfg.architecture?.allowedRoots ?? [] }).resumePending())
-    .catch((error) => log(`session runner bridge recovery unavailable (fail-closed): ${error instanceof Error ? error.message : error}`));
-
   acquireLock();
   recordRunnerStartup(runnerGate);
 
@@ -174,7 +174,7 @@ async function main() {
       try {
         const { findAttentionMcpApps } = await import("./plugins/mcp-oauth.ts");
         const { notify } = await import("./notify.ts");
-        const port = cfg.dashboard?.port || 4517;
+        const port = dashboardPort();
         const base = cfg.notify?.workbenchUrl?.trim() || `http://localhost:${port}`;
         for (const app of findAttentionMcpApps()) {
           await notify(`${app.name} 授权已失效，需要重新连接`, {
@@ -347,6 +347,14 @@ async function main() {
     }).catch((e) => log(`assistant recover: ${e}`));
   }
   if (!staging) {
+    void import("./workflows/runtime.ts").then(({ workflows }) => {
+      if (stopping) return;
+      stopWorkflows = () => workflows.stop();
+      workflows.start();
+    }).catch(e => log(`workflow start failed: ${e}`));
+    void import("./boss/runtime.ts").then(({ startBoss }) => {
+      if (!stopping) stopBoss = startBoss();
+    }).catch(() => log("private scheduler start failed"));
     void import("./today/dispatch-queue.ts").then(({ dispatchQueue }) => {
       if (stopping) return;
       stopDispatchQueue = () => dispatchQueue.stop();
@@ -446,6 +454,11 @@ async function main() {
   }
 
   startServer();
+  // 先确定端口绑定成功，才允许自动续聊刷新已有工具授权。
+  void import("./kernel/sessions/service.ts")
+    .then(({ KernelSessionService }) => new KernelSessionService(DATA, { roots: cfg.architecture?.allowedRoots ?? [] }).resumePending())
+    .catch((error) => log(`session runner bridge recovery unavailable (fail-closed): ${error instanceof Error ? error.message : error}`));
+
   {
     const wakeQueue = () => void import("./breaker-actions.ts").then((m) => m.resumeBackgroundAIQueue())
       .catch((e) => log(`breaker queue wake: ${e instanceof Error ? e.name : "unknown"}`));

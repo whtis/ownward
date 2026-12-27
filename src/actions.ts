@@ -186,6 +186,11 @@ export function isInvestigable(a: Pick<Action, "kind" | "source" | "title" | "re
   return a.kind === "follow_up" || /\bCI\b/.test(text) || /失败|crash/i.test(text);
 }
 
+/** 按稳定 ID 对账，不能用只展示一天终态的行动列表判断卡是否处理过。 */
+export function actionStateById(id: string): ActionState | undefined {
+  return load().find(a => a.id === id)?.state;
+}
+
 export function listActions(includeRecentDone = true): Action[] {
   // sweep 由 daemon 的 60s 定时器负责，读路径不做写 I/O
   const list = load();

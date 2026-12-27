@@ -162,16 +162,16 @@ final class AssistantStore {
         return busy ? .milliseconds(1500) : .seconds(10)
     }
 
-    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil) async -> Bool {
+    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, quote: MessageQuote? = nil) async -> Bool {
         guard !sending else { return false }
         cancelHandoff()
         let current = visit
         sending = true
         defer { sending = false }
         do {
-            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId, engine: engine, images: images, uploadScope: uploadScope)
+            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId, engine: engine, images: images, uploadScope: uploadScope, quote: quote)
             if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
-            if visit == current { handoffAction = r.id }
+            if visit == current && quote == nil { handoffAction = r.id }
             Haptics.success()
             await refresh()
             return true

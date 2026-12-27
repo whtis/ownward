@@ -124,6 +124,9 @@ struct ObserveView: View {
             if store.msgs.isEmpty { EmptyHint(text: emptyText) }
             Spacer(minLength: 8)
         }
+        .conversationSharing {
+            store.msgs.enumerated().compactMap { ShareLine.message($0.element, index: $0.offset) }
+        }
         .background(OW.bg)
         .safeAreaBar(edge: .top) {
             VStack(alignment: .leading, spacing: 0) {

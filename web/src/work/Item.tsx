@@ -25,9 +25,10 @@ import type { WorkItem, WorkItemDetail } from "../types.ts";
 import { headlineOf, steps, STEP_MARK } from "./card-model.ts";
 import { BackButton } from "./BackButton.tsx";
 import { ChatView } from "./ChatView.tsx";
-import { Composer } from "./Composer.tsx";
+import { Composer, focusComposer } from "./Composer.tsx";
+import { ReplyScope } from "./ReplyQuote.tsx";
 import { ConclusionView } from "./ConclusionView.tsx";
-import { Dock } from "./Dock.tsx";
+import { Dock, dockBusy } from "./Dock.tsx";
 import type { Drawer as DrawerComponent } from "./Drawer.tsx";
 import { lazyPage } from "../lazy.tsx";
 import { ItemMenu } from "./gaps.tsx";
@@ -328,6 +329,8 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
         )}
         {target.kind === "session" && <AssistantThreadBar origin={d?.data?.assistantThread} selected={item.id} collaboration={d?.data?.collaboration} />}
         {target.kind === "session" && <Collaboration view={d?.data?.collaboration} selected={item.id} />}
+        <ReplyScope scope={JSON.stringify([item.id, sessionId])} focus={focusComposer}
+          enabled={!!sessionId && !!model?.live && dev?.operability !== "read-only" && (dev?.control ?? "ownward") === "ownward" && !dockBusy(sessionId)}>
         {target.kind !== "session"
           ? <div class="nx-main nx-scroll"><div class="nx-main-col"><ConclusionView item={item} data={d?.data || null} loading={!!d?.loading} error={d?.error || ""} /></div></div>
           : !model || !dev ? <div class="nx-main nx-scroll"><div class="nx-main-col"><div class="nx-state" data-state={sv?.error || d?.error ? "error" : "loading"}>{sv?.error || d?.error || t("正在载入会话…")}</div></div></div>
@@ -336,6 +339,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
         {/* key：换一件事就是一个新输入框，跨会话复用同一个 DOM 会把 A 发送失败退回的草稿塞进 B（评审 H1） */}
         <Composer key={item.id} item={item} target={target} dev={dev}
           above={matterBar ? <div class="nx-rw-quick-slot"><MatterBar item={item} task={task} /></div> : undefined} />
+        </ReplyScope>
       </section>
       {drawerOpen && isOverlay && <button type="button" class="nx-rw-drawer-backdrop" aria-label={t("关闭面板")} onClick={closeDrawer} />}
       {drawerOpen && !phone && (

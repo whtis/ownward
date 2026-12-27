@@ -26,7 +26,9 @@ import { DiffBlock, ReviewPanel, useReviewFile } from "./ReviewPanel.tsx";
 import { CtxPill, UsagePill } from "./meters.tsx";
 import { ProcessView } from "./ProcessView.tsx";
 import { loadRepo, repoErrorText, repoOf } from "./repo-state.ts";
-import { forkSession, LazyHandoff } from "../new/relay-entry.tsx";
+import { threadTierLabel, tierLabel } from "../new/codex-tier.ts";
+import { caps, type CodexTier } from "../new/catalog.ts";
+import { forkReason, forkSession, openForkSettings, LazyHandoff } from "../new/relay-entry.tsx";
 import { ApprovalModeSwitch, SandboxSwitch, TaskExtras } from "./gaps.tsx";
 import { openRepo } from "./task-actions.ts";
 import { loadTurnDiff, loadTurns, turnDiffKey, turnDiffOf, turnViewFor, type TurnFile, type TurnSummary } from "./turns.ts";
@@ -52,26 +54,32 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
   const st = running ? (waiting ? "等你处理" : "正在工作") : task?.status === "running" ? "空闲" : task?.status === "exited" ? (task.exitCode === 0 ? "完成" : "已结束") : "空闲";
   const started = task?.startedAt || item.startedAt;
   const head = headlineOf(item);
+  const codex = (dev.backend || dev.providerId) === "codex";
+  const tier = codex ? dev.codexServiceTier : undefined;
+  const canInherit = !!tier && (tier === "default" || caps.value.codexFast?.[dev.model || caps.value.caps.codex?.cliDefault?.model || ""] === true);
+  const [inherit, setInherit] = useState<{ id: string; tier: CodexTier } | null>(null);
+  const useParent = canInherit && inherit?.id === sessionId && inherit.tier === tier;
   const rows: [string, string, string?][] = [
     ["状态", t(st), waiting ? "ask" : running ? "run" : ""],
     ["任务", sessionId],
     ["角色", item.who?.roleName || task?.roleName || ""],
     ["项目", item.who?.project || task?.project || ""],
     ["引擎", [dev.backend || dev.providerId, dev.model, dev.effort].filter(Boolean).join(" · ")],
+    ["会话档位", codex ? threadTierLabel(caps.value, dev.model, tier) : ""],
     ["分支", task?.branch || ""],
     ["目录", dev.cwd || ""],
     ["开始", started ? formatTime(started, "short") : ""],
     ["原话", head.sub],
   ];
   const ctl = dev.control ?? "ownward";
-  const [relay, setRelay] = useState<"" | "fork" | "handoff">("");
-  const codex = (dev.backend || dev.providerId) === "codex";
+  const [relay, setRelay] = useState<"" | "confirm" | "fork" | "handoff">("");
+  const blocked = forkReason(dev);
   return (
     <div class="nx-pane">
       <dl class="nx-kvlist">
         {rows.filter(([, v]) => v).map(([k, v, tone]) => <Fragment key={k}><dt>{t(k)}</dt><dd data-st={tone || undefined} class={k === "任务" || k === "分支" || k === "目录" ? "mono" : undefined}>{v}</dd></Fragment>)}
         <dt>{t("上下文")}</dt><dd><CtxPill dev={dev} /></dd>
-        <dt>{t("额度")}</dt><dd><UsagePill provider={dev.backend || dev.providerId || ""} /></dd>
+        {!dev.quotaUnavailable && !dev.stale && <><dt>{t("额度")}</dt><dd><UsagePill provider={dev.providerId || dev.backend || ""} /></dd></>}
       </dl>
       {codex ? <SandboxSwitch dev={dev} sessionId={sessionId} /> : <ApprovalModeSwitch dev={dev} sessionId={sessionId} />}
       <div class="nx-pane-sec">{t("操作")}</div>
@@ -79,12 +87,33 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
         {running && <button type="button" class="nx-btn sm danger" onClick={() => void interrupt(sessionId)}>{t("中断本轮")}</button>}
         {ctl === "ownward" && <button type="button" class="nx-btn sm ghost" onClick={() => void control(sessionId, "release")}>{t("释放输入权")}</button>}
         {ctl !== "ownward" && <button type="button" class="nx-btn sm" onClick={() => void control(sessionId, "take")}>{t("接管输入")}</button>}
-        <button type="button" class="nx-btn sm ghost" disabled={relay === "fork"} title={t("带着完整上下文新开一个会话，原会话不受影响")} onClick={async () => { setRelay("fork"); await forkSession(sessionId); setRelay(""); }}>{t(relay === "fork" ? "分叉中…" : "分叉")}</button>
-        <span class="nx-pop-anchor"><button type="button" class="nx-btn sm ghost" aria-expanded={relay === "handoff"} title={t("换一家引擎接着做：原会话保留")} onClick={() => setRelay(relay === "handoff" ? "" : "handoff")}>{t("接力到另一引擎…")}</button>
+        <button type="button" class="nx-btn sm ghost" data-act="fork" disabled={!!blocked || relay === "fork"} aria-expanded={relay === "confirm"} title={blocked || t("带着完整上下文新开一个会话，原会话不受影响")} onClick={() => { setInherit(null); setRelay(relay === "confirm" ? "" : "confirm"); }}>{t(relay === "fork" ? "分叉中…" : "分叉")}</button>
+        <span class="nx-pop-anchor"><button type="button" class="nx-btn sm ghost" disabled={relay === "fork"} aria-expanded={relay === "handoff"} title={t("换一家引擎接着做：原会话保留")} onClick={() => setRelay(relay === "handoff" ? "" : "handoff")}>{t("接力到另一引擎…")}</button>
           {relay === "handoff" && <LazyHandoff sessionId={sessionId} dev={dev} onClose={() => setRelay("")} />}</span>
         <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
           onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void openShareFor(item, dev, task)}>{t("分享")}</button>
       </div>
+      {blocked ? <div class="nx-dim">{blocked}
+        {codex && dev.forkUnavailableReason === "disabled" && dev.operability !== "read-only" &&
+          <button type="button" class="nx-btn sm ghost" data-act="open-fork-settings" onClick={() => openForkSettings(sessionId, { availableTier: canInherit ? tier : undefined })}>{t("去开启")}</button>}
+      </div> : relay === "confirm" && (
+        <div class="nx-fork-confirm" role="group" aria-label={t("确认分叉")}>
+          {t("新会话会沿用上下文，等你发消息后才开始。两个会话共用工作目录，修改同一文件时可能冲突。")}
+          {canInherit && <label class="nx-fork-tier">
+            <input type="checkbox" checked={useParent}
+              onChange={(e) => setInherit(e.currentTarget.checked && tier ? { id: sessionId, tier } : null)} />
+            {t("本次分叉沿用 {0} 档位", tierLabel(tier))}
+            <span class="nx-dim">{useParent && tier === "priority" ? t("Fast 可能增加用量") : t("未勾选时跟随分支首轮的默认设置")}</span>
+          </label>}
+          <div class="nx-pane-acts">
+            <button type="button" class="nx-btn sm" data-act="confirm-fork" onClick={async () => {
+              setRelay("fork");
+              try { await forkSession(sessionId, useParent ? tier : undefined); } finally { setInherit(null); setRelay(""); }
+            }}>{t("确认分叉")}</button>
+            <button type="button" class="nx-btn sm ghost" onClick={() => setRelay("")}>{t("取消")}</button>
+          </div>
+        </div>
+      )}
       <TaskExtras dev={dev} sessionId={sessionId} />
     </div>
   );
@@ -293,7 +322,7 @@ export function Drawer({ item, model, dev, task, sessionId, tab, forceOverlay = 
         {!dev || !model ? <div class="nx-state">{t("正在载入…")}</div>
           : cur === "process" ? <ProcessView model={model} dev={dev} k={selectedK} onPick={(turn) => navigate({ turn })} compact foot={foot} />
           : cur === "changes" ? <ChangesPane key={JSON.stringify([sessionId, item.id])} dev={dev} itemId={item.id} model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
-          : <TaskPane item={item} dev={dev} task={task} sessionId={sessionId} />}
+          : <TaskPane key={sessionId} item={item} dev={dev} task={task} sessionId={sessionId} />}
       </div>
     </aside>
   );

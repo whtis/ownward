@@ -133,6 +133,8 @@ struct StateSnapshot: Decodable, Sendable, Equatable {
     @Defaulted var dispatchDefaults: DispatchDefaults   // config dispatch.defaults（派任务预填，前端不硬编码）
     var timezone: String?                          // daemon 的 config.timezone：时间格式化按它，不按手机本地时区（老 daemon 不下发）
     var assistantName: String? = nil               // 主助手自定义称呼（老 daemon 不下发时回退 Ownward）
+    var assistantEngine: ActiveEngineSpec?
+    var activeEngine: ActiveEngineSpec?
     var hostName: String? = nil                    // 服务端主机名（新增设备未填别名时自动填充）
 }
 
@@ -148,7 +150,7 @@ struct DispatchDefaults: Decodable, Sendable, Equatable {
 }
 extension DispatchDefaults: DefaultValue { static var defaultValue: DispatchDefaults { DispatchDefaults() } }
 
-/// POST /api/work、/api/cc/adopt 的成功体：{ok, msg, task}。
+/// POST /api/work、/api/cc/adopt、/api/dev/fork 的成功体：{ok, msg, task}。
 /// task 是完整 WorkTask，形状随服务端演进——只取 id，别整包强类型
 struct DispatchResult: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
@@ -459,7 +461,16 @@ struct TurnEnd: Decodable, Sendable, Equatable, Hashable {
     }
 }
 
+/// 不含路由信息。仅引用原始正文，不复制该消息携带的上一层引用。
+struct MessageQuote: Decodable, Sendable, Hashable {
+    let messageId: String
+    let role: String
+    let text: String
+}
+
 struct DevMsg: Decodable, Sendable, Equatable, Hashable {
+    var quoteId: String?
+    var quote: MessageQuote?
     var role: String                 // user | assistant | tool | system | thinking
     @Defaulted var text: String
     var name: String?                // name="image" 的 tool 消息 = 图片行
@@ -905,6 +916,7 @@ struct WorkThreadSlice: Decodable, Sendable, Equatable {
 /// GET /api/work/items/:id 的 item（src/work-item.ts workItemView）：任务本身 + 最终答复
 struct WorkItemDetail: Decodable, Sendable, Equatable {
     @Defaulted var id: String
+    var kind: String?
     @Defaulted var title: String
     @Defaulted var roleName: String
     @Defaulted var project: String
@@ -995,6 +1007,7 @@ struct AssistantRoleProposalLite: Decodable, Sendable, Equatable, Hashable {
 }
 
 struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    var quote: MessageQuote?
     @Defaulted var id: String
     @Defaulted var role: String          // user | assistant
     @Defaulted var text: String
@@ -1217,6 +1230,7 @@ struct AssistantTurnControl: Decodable, Sendable, Equatable, Hashable {
 /// 老 daemon 没有 mode / activity / breaker / control：一律按「没有」处理（长期会话、没问过谁、未熔断）
 struct AssistantState: Decodable, Sendable, Equatable {
     var name: String? = nil
+    var replyEngine: ActiveEngineSpec?
     @Defaulted var messages: [AssistantMsg]
     @Defaulted var busy: [String]
     @Defaulted var orphans: [String]
@@ -1324,6 +1338,8 @@ struct ControlResult: Decodable, Sendable, Equatable {
 }
 
 struct AgentState: Decodable, Sendable, Equatable {
+    var forkUnavailableReason: String?
+    var quotaUnavailable: Bool?
     @Defaulted var messages: [DevMsg]
     @Defaulted var turnEnds: [TurnEnd]
     @Defaulted var turn: String          // running | idle
@@ -1373,12 +1389,14 @@ struct UsageWindow: Decodable, Sendable, Equatable {
     var resetsAt: String?
 }
 struct ProviderUsage: Decodable, Sendable, Equatable {
+    var nonDefaultAccount: Bool?
     var status: String?
     @Defaulted var windows: [UsageWindow]
     var plan: String?
     var fetchedAt: String?
 }
 struct ProvidersUsage: Decodable, Sendable, Equatable {
+    var ok: Bool?
     var claude: ProviderUsage?
     var codex: ProviderUsage?
     var agy: ProviderUsage?
@@ -1616,6 +1634,7 @@ struct RoleAutoDecision: Decodable, Sendable, Equatable, Identifiable {
 }
 
 struct RoleDetailFull: Decodable, Sendable, Equatable {
+    var draftEngine: ActiveEngineSpec?
     @Defaulted var id: String
     @Defaulted var name: String
     @Defaulted var description: String

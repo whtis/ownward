@@ -21,6 +21,7 @@ export interface AgentToolsFile {
   url: string;
   token: string;
   noShell?: true;
+  workflowAttemptId?: string;
   kind?: string;
   tools?: string[];
   toolTimeoutMs?: number;
@@ -86,7 +87,17 @@ export function toolNamesOf(v: unknown): readonly string[] {
   return names.length && names.length === v.length ? [...new Set(names)] : AGENT_TOOL_NAMES;
 }
 
-function readParsedAgentToolsFile(dataRoot: string | undefined, sessionId: string): {
+/** 标志随已授权的 Runner 首轮命令传递，不能仅凭易丢失的授权文件决定是否允许 shell。 */
+export function workflowStartFields(input: Record<string, unknown>): { workflowAttemptId?: string } {
+  const id = input.workflowAttemptId;
+  if (id === undefined) return {};
+  if (typeof id !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(id) || input.forkFrom !== undefined) {
+    throw new Error("工作流首轮身份无效");
+  }
+  return { workflowAttemptId: id };
+}
+
+function readParsedAgentToolsFile(dataRoot: string | undefined, sessionId: string, workflowAttemptId?: string): {
   url: string;
   token: string;
   noShell: boolean;
@@ -94,24 +105,26 @@ function readParsedAgentToolsFile(dataRoot: string | undefined, sessionId: strin
   tools: readonly string[];
   timeout: number;
 } | null {
-  if (!dataRoot) return null;
+  let v: Partial<AgentToolsFile> | undefined;
   try {
-    const v = JSON.parse(readFileSync(agentToolsFile(dataRoot, sessionId), "utf8")) as Partial<AgentToolsFile>;
-    if (typeof v?.url !== "string" || typeof v?.token !== "string" || !v.url || !v.token) return null;
-    const timeout = typeof v.toolTimeoutMs === "number" && Number.isFinite(v.toolTimeoutMs) && v.toolTimeoutMs >= 1000
-      ? Math.floor(v.toolTimeoutMs)
-      : 0;
-    return {
-      url: v.url,
-      token: v.token,
-      noShell: v.noShell === true,
-      kind: v.kind,
-      tools: toolNamesOf(v.tools),
-      timeout,
-    };
-  } catch {
-    return null;
+    if (dataRoot) v = JSON.parse(readFileSync(agentToolsFile(dataRoot, sessionId), "utf8"));
+  } catch { /* 只有普通会话允许没有授权文件 */ }
+  if ((workflowAttemptId || v?.kind === "workflow") && (!workflowAttemptId || v?.kind !== "workflow"
+    || v.workflowAttemptId !== workflowAttemptId || v.noShell !== true
+    || typeof v.token !== "string" || !v.token.startsWith(encodeURIComponent(sessionId) + ".")
+    || typeof v.url !== "string" || !/^http:\/\/127\.0\.0\.1:\d+\/mcp\/agent$/.test(v.url)
+    || !Array.isArray(v.tools) || v.tools.length !== 1 || v.tools[0] !== "workflow_files")) {
+    throw new Error("工作流工具授权无效");
   }
+  if (typeof v?.url !== "string" || typeof v?.token !== "string" || !v.url || !v.token) return null;
+  const timeout = typeof v.toolTimeoutMs === "number" && Number.isFinite(v.toolTimeoutMs) && v.toolTimeoutMs >= 1000
+    ? Math.floor(v.toolTimeoutMs) : 0;
+  return { url: v.url, token: v.token, noShell: v.noShell === true, kind: v.kind, tools: toolNamesOf(v.tools), timeout };
+}
+
+export function hasWorkflowTools(dataRoot: string, sessionId: string, attemptId: string): boolean {
+  try { return readParsedAgentToolsFile(dataRoot, sessionId, attemptId)?.kind === "workflow"; }
+  catch { return false; }
 }
 
 /** Claude Code 参数：--mcp-config + --allowedTools + 禁用临时 Cron 工具（noShell 时一并禁掉写/执行工具）。 */
@@ -142,13 +155,15 @@ export function agentToolArgs(url: string, opts: { noShell?: boolean; tools?: re
 }
 
 /** Claude Code 读取入口 */
-export function readAgentTools(dataRoot: string | undefined, sessionId: string, provider = "claude"): { args: string[]; env: Record<string, string> } | null {
-  const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
+export function readAgentTools(dataRoot: string | undefined, sessionId: string, provider = "claude", workflowAttemptId?: string): { args: string[]; env: Record<string, string> } | null {
+  if (workflowAttemptId && provider !== "claude") throw new Error("该 Provider 不支持工作流");
+  const parsed = readParsedAgentToolsFile(dataRoot, sessionId, workflowAttemptId);
   if (!parsed) return null;
   const codebuddy = provider === "codebuddy";
   if (codebuddy && !(parsed.kind === "org-main" && parsed.noShell)) return null;
   const args = agentToolArgs(parsed.url, { noShell: parsed.noShell, tools: parsed.tools, toolTimeoutMs: parsed.timeout });
   if (codebuddy) args.push("--tools", "Read,Glob,Grep", "--strict-mcp-config");
+  if (parsed.kind === "workflow") args.push("--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "");
   return {
     args,
     env: { [AGENT_TOKEN_ENV]: parsed.token, ...(parsed.timeout ? { [MCP_TOOL_TIMEOUT_ENV]: String(parsed.timeout) } : {}) },
@@ -166,8 +181,8 @@ export function agyMcpServers(url: string, token: string): AgyMcpServerHttp[] {
 }
 
 /** Antigravity ACP 读取入口 */
-export function readAgyAgentTools(dataRoot: string | undefined, sessionId: string): { mcpServers: AgyMcpServerHttp[]; env: Record<string, string>; noShell: boolean } | null {
-  const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
+export function readAgyAgentTools(dataRoot: string | undefined, sessionId: string, workflowAttemptId?: string): { mcpServers: AgyMcpServerHttp[]; env: Record<string, string>; noShell: boolean } | null {
+  const parsed = readParsedAgentToolsFile(dataRoot, sessionId, workflowAttemptId);
   if (!parsed) return null;
   return {
     noShell: parsed.noShell,
@@ -197,13 +212,21 @@ export function codexAgentToolArgs(url: string, opts: { toolTimeoutMs?: number }
 }
 
 /** Codex CLI 读取入口 */
-export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string>; noShell: boolean; kind?: string } | null {
-  const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
+export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string, workflowAttemptId?: string): { args: string[]; env: Record<string, string>; noShell: boolean; kind?: string } | null {
+  const parsed = readParsedAgentToolsFile(dataRoot, sessionId, workflowAttemptId);
   if (!parsed) return null;
   return {
     noShell: parsed.noShell,
     ...(parsed.kind ? { kind: parsed.kind } : {}),
-    args: codexAgentToolArgs(parsed.url, { toolTimeoutMs: parsed.timeout }),
+    args: [
+      ...(parsed.kind === "workflow" ? [
+        "--ignore-user-config", "--ignore-rules", "--config", "mcp_servers={}", "--config", "project_doc_max_bytes=0",
+        "--web-search", "disabled",
+        ...["view_image", "image_generation", "goals", "shell_snapshot", "plugins", "apps", "hooks", "computer_use", "multi_agent", "multi_agent_v2",
+          "skill_mcp_dependency_install"].flatMap(k => ["--config", `features.${k}=false`]),
+      ] : []),
+      ...codexAgentToolArgs(parsed.url, { toolTimeoutMs: parsed.timeout }),
+    ],
     env: { [AGENT_TOKEN_ENV]: parsed.token },
   };
 }

@@ -2,6 +2,14 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.13.0] — 2026-12-27
+
+- **Mobile session fork & three-platform composer engine quota** — Added session forking on iOS and Android (reusing `POST /api/dev/fork` with shared-directory confirmation, preserved drafts, and explicit unavailability reasons), and moved live engine subscription quota badges into the composer across Web, iOS, and Android with per-session / per-role engine resolution, expired-window filtering, and Codex account matching.
+- **Mobile links, text selection, local redacted share cards & Android screenshot preview** — Fixed Markdown links inside bold text and Library relative/preview URLs (preserving query parameters and `#code` fragments) while stripping raw Markdown from conversation titles; upgraded text selection and whole-message copy across iOS (`UITextView`) and Android; added editable, redacted local share card previews across main-assistant, task, and observed sessions (hiding share links, passcodes, and credentials); and added Android 14+ foreground screenshot callback preview without reading the photo gallery.
+- **Android in-app updater stability (carried forward from 4.12.0 build 202612262)** — Kept the update bottom sheet steady during download progress updates, allowed collapsing non-forced downloads to continue in the background, added automatic retry on stream drop or read timeout, and fixed the 5-second update pill timer.
+- **Structured Settings, Codex service tiers & live catalog verification** — Upgraded Web Settings with structured editors for CLI commands, stdio MCP servers, project routes, and allowed roots (zero hand-edited JSON fields), complete 132-field schema coverage and reload-scope indicators, fork onboarding guidance, Codex `serviceTier` (`Standard` / `Fast`) with explicit parent-tier fork option, and per-`CODEX_HOME` Runner catalog re-verification.
+- **R&D Workflows, clickable task file links & local connectors** — Added the 7-node R&D Workflow and custom read-only sequential templates in Collaboration Rooms (behind `labs.rooms`, with optional Lark draft capture), enabled clickable absolute local path links and read-only `.command` preview in Web task answers, added an opt-in local BOSS Zhipin application tracking connector (macOS only, disabled by default), and fixed Windows cross-platform CI test issues across config coverage, local ledger permissions, and workflow Git/verify checks.
+
 ## [4.12.0] — 2026-12-26
 
 - **Independent sessions & Today Session Board** — Start each new topic in its own isolated Runner session; single-role dispatches hand off in place to the execution chat while preserving orchestration history, and the Today **Session Board** tracks cross-day runs, pending requests, and new results across Web, iOS, and Android, alongside desktop multi-select consultation drafts.

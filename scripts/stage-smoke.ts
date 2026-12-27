@@ -15,6 +15,7 @@ const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", path: "/" }, { label: "next-work", path: "/?tab=work" },
   { label: "next-assistant", path: "/?tab=work&item=assistant" },
   { label: "next-room-new", path: "/?tab=work&item=new:room" },
+  { label: "next-workflow", path: "/?tab=work&item=new:workflow" },
   { label: "next-work-library", path: "/?tab=work&item=work-library" },
   { label: "next-today", path: "/?tab=today" }, { label: "next-board", path: "/?tab=today&todayView=board" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
   { label: "next-settings-general", path: "/?tab=settings&item=general" },

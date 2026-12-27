@@ -2,7 +2,7 @@
 // 2026-11-09 重排：原「运行」节里的设置项（节奏与通知、基础、Dashboard / 策略）搬去通用 / 通知 / 自动化 / 投资 / 引擎与安全，这一节只剩状态面板。
 // 改调度（POST /api/schedules/update）：只对 editable 的 LaunchAgent（间隔 / 每天 / 每周三种，不是 cron；crontab 条目服务端不让改）。
 import { useEffect, useRef, useState } from "preact/hooks";
-import { getJSON, postResult } from "../api.ts";
+import { postResult } from "../api.ts";
 import { isRemoteSession } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { maybeRequestBrowserNotifyPermission } from "../notify/notify.ts";
@@ -10,13 +10,12 @@ import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import { ageText, formatTime } from "../time.ts";
 import { navigate } from "../router.ts";
-import { AgyQuota } from "../work/AgyQuota.tsx";
+import { UsagePill } from "../work/meters.tsx";
 import { showText } from "../work/TextDialog.tsx";
-import type { UsageResponse } from "../types.ts";
 import { askConfirm } from "./Confirm.tsx";
 import { Dot, Failed, KV, Loading, Panel } from "./bits.tsx";
 import { rawGet, rawPost } from "./net.ts";
-import { SCHED_DOT, scheduleSummary, sourceHealth, SOURCE_NAMES, specFromForm, specText, usageTone, WEEKDAYS, type SpecForm } from "./run-model.ts";
+import { SCHED_DOT, scheduleSummary, sourceHealth, SOURCE_NAMES, specFromForm, specText, WEEKDAYS, type SpecForm } from "./run-model.ts";
 import { statusSubTab } from "./status-tab.ts";
 import type { ScheduleSpecView, ScheduleView } from "./types.ts";
 import { UsageSection } from "./UsageSection.tsx";
@@ -47,16 +46,6 @@ function Rhythm() {
     <KV k="daemon pid"><span class="mono">{st.pid}</span></KV>
     <KV k="vault"><span class="mono nx-set-ellipsis" title={st.vaultRoot}>{st.vaultRoot || "–"}</span></KV>
   </>;
-}
-
-function Usage() {
-  const [u, setU] = useState<UsageResponse | null | undefined>(undefined);
-  useEffect(() => { getJSON<UsageResponse>("/api/usage").then(setU, () => setU(null)); }, []);
-  if (u === undefined) return <Loading />;
-  const line = (name: string, x: UsageResponse["claude"]) => (
-    <KV k={name}>{x?.windows?.length ? x.windows.map((w, i) => <span key={i} class="nx-set-usage">{w.label} <b data-tone={usageTone(w.percent)}>{Number.isFinite(Number(w.percent)) ? w.percent : "?"}%</b></span>) : <span class="nx-dim">{t("拿不到额度数据")}</span>}</KV>
-  );
-  return <>{line("Claude", u?.claude)}{line("Codex", u?.codex)}</>;
 }
 
 function QuickActions() {
@@ -248,7 +237,11 @@ export function StatusSection() {
           <Panel title="节奏"><Rhythm /></Panel>
         </div>
         <div class="nx-set-cols">
-          <Panel title="订阅额度"><Usage /><KV k="AGY"><AgyQuota /></KV></Panel>
+          <Panel title="订阅额度">
+            <KV k="Claude"><UsagePill provider="claude" /></KV>
+            <KV k="Codex"><UsagePill provider="codex" /></KV>
+            <KV k="AGY"><UsagePill provider="agy" /></KV>
+          </Panel>
           <Panel title="快捷动作"><QuickActions /></Panel>
         </div>
         <Panel title="运行状态" desc="ownward 自己管理的后台组件"><Schedules />{daemonState.value?.platform !== "win32" && <AllSchedules />}</Panel>

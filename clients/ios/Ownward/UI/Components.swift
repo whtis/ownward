@@ -156,11 +156,7 @@ struct UserMessageContent: View {
                 .overlay(RoundedRectangle(cornerRadius: OWRadius.xs, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
             }
             if hasBody {
-                if compact {
-                    Text(parsed.body).listBody().lineLimit(lineLimit)
-                } else {
-                    Text(parsed.body).messageBody().lineLimit(lineLimit)
-                }
+                SelectableText(parsed.body, style: compact ? .subheadline : .callout, plain: true, limit: lineLimit)
             }
             if !parsed.files.isEmpty {
                 UserFileCards(files: parsed.files, alignEnd: alignEnd)
@@ -172,16 +168,21 @@ struct UserMessageContent: View {
 /// ChatGPT 式语法：用户消息是右侧中性灰「请求标签」，助手回复是无气泡直排文档
 struct UserBubble: View {
     let text: String
+    var quote: MessageQuote?
     var body: some View {
-        UserMessageContent(text: text, alignEnd: false)
-            .padding(.horizontal, 14).padding(.vertical, 10)
-            .background(OW.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        VStack(alignment: .leading, spacing: 6) {
+            if let quote { QuotePreview(quote: quote) }
+            UserMessageContent(text: text, alignEnd: false)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(OW.userBubble, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }
 
 struct DevMessageRow: View {
     let msg: DevMsg
     let client: OwnwardClient
+    var index: Int = -1
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -190,19 +191,19 @@ struct DevMessageRow: View {
             } else if msg.isRoleNotice {
                 RoleNoticeDivider(text: msg.text)
             } else {
-                // 每条消息都长按可复制（含 agent 还在输出的那条——见 copyOnLongPress）
+                let line = ShareLine.message(msg, index: index)
                 switch msg.role {
                 case "user":
-                    HStack { Spacer(minLength: 56); UserBubble(text: msg.text).copyOnLongPress(msg.text) }
+                    HStack { Spacer(minLength: 56); UserBubble(text: msg.text, quote: msg.quote).messageActions(UserMessageParser.parse(msg.text).body, line: line, quoteID: msg.quoteId) }
                         .padding(.trailing, 16).padding(.vertical, 8)
                 case "assistant":
-                    MarkdownText(text: msg.text).padding(.horizontal, 16).padding(.vertical, 8)
-                        .copyOnLongPress(msg.text)
+                    MarkdownText(text: msg.text).messageActions(msg.text, line: line, quoteID: msg.quoteId)
+                        .padding(.horizontal, 16).padding(.vertical, 6)
                 case "tool":
                     ToolRow(name: msg.toolLabel, text: msg.text)
                 default: // system / thinking
-                    Text(msg.text).caption().padding(.horizontal, 16).padding(.vertical, 3)
-                        .copyOnLongPress(msg.text)
+                    SelectableText(msg.text, style: .footnote, color: OW.textDim, plain: msg.name != "role-report")
+                        .messageActions(msg.text, line: line).padding(.horizontal, 16).padding(.vertical, 3)
                 }
                 MsgImages(paths: msg.images, client: client, alignEnd: msg.role == "user")   // 用户附件跟气泡一边靠右
             }
@@ -236,7 +237,7 @@ struct FeedRow: View {
 
     var body: some View {
         switch item {
-        case .one(_, let msg): DevMessageRow(msg: msg, client: client)
+        case .one(let idx, let msg): DevMessageRow(msg: msg, client: client, index: idx)
         case .tools(_, let msgs): ToolRunGroup(msgs: msgs, live: live)
         }
     }
@@ -458,7 +459,7 @@ struct ToolRow: View {
             .copyOnLongPress(self.text)
             if open {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Text(text).font(.owMonoS).foregroundStyle(isError ? OW.danger : OW.text).lineSpacing(4).padding(8).textSelection(.enabled)
+                    SelectableText(text, style: .footnote, color: isError ? OW.danger : OW.text, code: true).padding(8)
                 }
                 .background(isError ? OW.danger.opacity(0.10) : OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.xs))
             }

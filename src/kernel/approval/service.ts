@@ -6,7 +6,7 @@
 //
 // 依赖方向：Kernel 层；Provider 不得反向依赖它。notify / 飞书卡 / Action 只在真实数据根（DATA）上触发，
 // 测试用临时数据根时整条可见性链静默（同 approval-sweep 以前的做法：它们本来就写 DATA）。
-import { DATA, cfg, log } from "../../util.ts";
+import { DATA, cfg, dashboardPort, log } from "../../util.ts";
 import { auditKey, logDecision, matchRule, rememberLimit, rememberRules, rulesFileFor } from "../../approval.ts";
 import type { SessionRecord } from "../../sessions/repository.ts";
 import type { SessionService } from "../sessions/contracts.ts";
@@ -232,7 +232,7 @@ export class ApprovalService {
     const base0 = this.baseDecision(p, payload, s, id);
     let verdict = null;
     if (kind !== "question" && subject.toolName !== "unknown-tool" && mode !== "all-access") {
-      try { verdict = await policyVerdict(payload, s, this.deps.policy?.conf ?? policyConfig(cfg.dispatch?.autoApprove, cfg.dashboard?.port), this.deps.policy?.lookups); }
+      try { verdict = await policyVerdict(payload, s, this.deps.policy?.conf ?? policyConfig(cfg.dispatch?.autoApprove, dashboardPort(), cfg.dashboard?.port), this.deps.policy?.lookups); }
       catch (e) { log(`approval policy [${taskId}:${p.requestId}]: ${errName(e)}`); /* 策略自己出错就当没开 */ }
     }
     const rule = mode === "ask" && kind !== "question" && verdict?.decision !== "ask" ? matchRule(taskId, subject.toolName, input, rulesFileFor(this.dataRoot)) : null;
@@ -340,6 +340,7 @@ export class ApprovalService {
     const repo = await this.repo();
     const s = repo.getByTaskId(taskOrSessionId) ?? repo.getById(taskOrSessionId);
     if (!s) throw new DecisionError("SESSION_NOT_FOUND", `Session 不存在: ${taskOrSessionId}`, 404);
+    if (s.workflowAttemptId) throw new DecisionError("SESSION_WORKFLOW_LOCKED", "工作流节点不能修改审批模式", 409);
     const current = approvalModeOf(s), svc = await this.sessions(taskOrSessionId);
     let approved = 0, receipt: any = null;
     if (mode === "all-access") {

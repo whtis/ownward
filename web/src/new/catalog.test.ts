@@ -157,6 +157,12 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
     expect(defaultProvider(c, {})).toBe("claude");
   });
 
+  test("角色草稿使用后端的 CLI 降级结果，全局引擎改动仍即时生效", () => {
+    const role = { engine: "claude", model: "opus", draftEngine: { provider: "codex", model: "gpt-6" } };
+    expect(resolveDraftEngineDefault({ role })).toEqual({ provider: "codex", model: "gpt-6", effort: "" });
+    expect(resolveDraftEngineDefault({ role, activeEngine: { provider: "agy" } }).provider).toBe("agy");
+  });
+
   test("resolveDraftEngineDefault 按 activeEngine > role > dispatchDefaults > 兜底顺序解析默认引擎", () => {
     const c = applyCatalog({
       claude: { label: "Claude Code", models: ["opus", "sonnet"], efforts: ["low", "medium", "high"] },

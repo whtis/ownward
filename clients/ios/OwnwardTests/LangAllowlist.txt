@@ -129,3 +129,4 @@ UI/Slash.swift	同 /new
 UI/Slash.swift	同任务丢上下文重开
 UI/Slash.swift	忙时补一句背景，不打断本轮
 UI/WorkModel.swift	失败|没过|待确认
+UI/ShareText.swift	访问码|凭码访问|凭码|提取码|分享码|验证码|密码|口令|解锁码|密钥

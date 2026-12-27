@@ -10,6 +10,7 @@ import { hasShareContextEnvelope, wrapShareContext } from "../../share-envelope.
 import { takeTurnNotices } from "./turn-notices.ts";
 import { preSnapshot, recordTurnSnapshot } from "../../turn-snapshots.ts";
 import { validateImageInputs } from "../../image-input.ts";
+import { hasWorkflowTools } from "../../agent-tools.ts";
 
 /** 识别纯上下文维护轮（自动 /compact 或无图手打 /compact [指令]）：不改写任务终态/endedAt，不吞掉业务通知或打快照。 */
 export function isCompactMaintenanceTurn(text: string, images?: readonly unknown[], clientMutationId?: string): boolean {
@@ -47,9 +48,15 @@ export class TurnSubmission {
     const checked = validateImageInputs(input.images);
     if (checked.ok !== true) throw new KernelSessionPolicyError("SESSION_IMAGE_INVALID", checked.msg);
   }
-  async send(id: string, input: SessionInput): Promise<SessionMutationResult> {
+  async send(id: string, input: SessionInput, workflowAttemptId?: string): Promise<SessionMutationResult> {
     this.assertImages(input);
     let s = this.authority.open(id);
+    // 授权单独由内部调度器传入，网关不能通过伪造 clientMutationId 或消息字段追加输入。
+    if (s.workflowAttemptId !== workflowAttemptId || (s.workflowAttemptId
+      && (s.nativeRef || input.clientMutationId !== `dispatch:${s.id}` || this.bridge.list(s.id).length
+        || !hasWorkflowTools(this.dataRoot, s.id, s.workflowAttemptId)))) {
+      throw new KernelSessionPolicyError("SESSION_WORKFLOW_LOCKED", "工作流节点只允许调度器派发首轮输入");
+    }
     const taskId = taskIdFor(s, id);
     if (input.clientMutationId !== undefined && (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.clientMutationId))) throw new KernelSessionPolicyError("SESSION_MUTATION_ID_INVALID", "clientMutationId 非法");
     // 客户端重试（同 clientMutationId + 同内容）走原路复用 identity，不能当新消息排队——
@@ -60,6 +67,7 @@ export class TurnSubmission {
     const busy = this.queue.pendingBatch(s.id) || this.queue.list(s.id).length || await this.busy(s, input.solo === true);
     s = this.authority.open(taskId, s);
     if ((busy || this.hasTurnSubmission(s.id)) && !retry()) {
+      if (s.workflowAttemptId) throw new KernelSessionPolicyError("SESSION_WORKFLOW_LOCKED", "工作流节点不能排队追加输入");
       this.queue.push(s.id, { ...parseQueued(input.text, input.images ?? [], input.clientMutationId, input.solo), taskId }, s.taskIds[0] ?? s.id);
       return { queued: true };
     }

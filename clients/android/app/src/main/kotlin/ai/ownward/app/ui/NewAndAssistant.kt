@@ -14,6 +14,8 @@ import ai.ownward.app.data.ImageEncoder
 import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.ReadUploadResult
+import ai.ownward.app.data.RoleDetailFull
+import ai.ownward.app.data.StateSnapshot
 import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.data.UploadReader
 import ai.ownward.app.data.WorkItem
@@ -49,7 +51,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -74,6 +75,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -237,18 +239,24 @@ private fun ConversationComposer(
     name: String,
     snackbar: SnackbarHostState,
     threadKey: String? = null,
+    replyEngine: ActiveEngineSpec? = null,
+    timezone: String? = null,
     onEditing: () -> Unit = {},
     onNewChat: () -> Unit = {},
+    quoteDraft: QuoteDraft? = null,
+    onClearQuote: () -> Unit = {},
+    quoteBlocked: Boolean = false,
+    sendingState: MutableState<Boolean> = remember { mutableStateOf(false) },
     onSent: (String?) -> Unit,
 ) {
-    var input by rememberSaveable { mutableStateOf("") }
+    var input by rememberSaveable(target, threadKey) { mutableStateOf("") }
     var pendingImages by remember(target) { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
     var uploadScope by remember(target) { mutableStateOf<String?>(null) }
     var pendingUploads by remember(target) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
     var uploadingCount by remember(target) { mutableStateOf(0) }
     var newEngine by remember(target) { mutableStateOf<ActiveEngineSpec?>(null) }
-    var sending by remember { mutableStateOf(false) }
-    var mutationId by rememberSaveable(input, newEngine, pendingImages, pendingUploads) { mutableStateOf<String?>(null) }
+    var sending by sendingState
+    var mutationId by rememberSaveable(input, newEngine, pendingImages, pendingUploads, quoteDraft, threadKey) { mutableStateOf<String?>(null) }
     var processingAttachment by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -327,6 +335,7 @@ private fun ConversationComposer(
         val imgs = pendingImages.map { it.second }
         val sc = uploadScope?.takeIf { pendingUploads.isNotEmpty() }
         if ((text.isEmpty() && imgs.isEmpty() && sc == null) || sending || processingAttachment || uploadingCount > 0) return
+        if (quoteDraft != null && (quoteBlocked || !isAssistant || !quoteDraft.allowsReply(text, threadKey))) return
         // 新版独立话题中 /new 和 /clear 只在本地开启草稿，不能把旧式分隔符发送到具体话题。
         if (isAssistant && isAssistantDivider(text, imgs.isNotEmpty() || sc != null)) {
             input = ""
@@ -350,7 +359,8 @@ private fun ConversationComposer(
             try {
                 val r: AssistantResult = if (isAssistant) {
                     val cid = mutationId ?: ("m-" + java.util.UUID.randomUUID()).also { mutationId = it }
-                    client.assistantSend(text, cid, threadId = threadKey, engine = newEngine, images = imgs, uploadScope = sc)
+                    client.assistantSend(text, cid, threadId = threadKey, engine = newEngine, images = imgs, uploadScope = sc,
+                        quote = quoteDraft?.quote)
                 } else {
                     client.assistantDispatchRole(roleId, text, engine = newEngine, images = imgs, uploadScope = sc)
                 }
@@ -362,7 +372,9 @@ private fun ConversationComposer(
                     pendingUploads = emptyList()
                     uploadScope = null
                     newEngine = null
-                    onSent(newCardId(target, r))
+                    onClearQuote()
+                    // 引用始终留在当前话题，不借历史派发卡打开别的会话。
+                    onSent(if (quoteDraft == null) newCardId(target, r) else null)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -370,12 +382,33 @@ private fun ConversationComposer(
             } finally { sending = false }
         }
     }
+    // 新建和已有话题的默认引擎可能不同。只展示服务端给出的默认值，发送仍然只传手选的覆盖。
+    var state by remember(client, target) { mutableStateOf<StateSnapshot?>(null) }
+    var role by remember(client, target) { mutableStateOf<RoleDetailFull?>(null) }
+    if (threadKey == null) {
+        Poller(key = client to target) {
+            state = runCatching { client.state() }.getOrNull()
+            60_000L
+        }
+        if (!isAssistant && state != null && state?.activeEngine?.provider.isNullOrBlank()) {
+            LaunchedEffect(client, roleId) { role = runCatching { client.roleDetail(roleId).role }.getOrNull() }
+        }
+    }
+    val defaultEngine = when {
+        threadKey != null -> replyEngine
+        isAssistant -> state?.assistantEngine
+        else -> state?.roleDefault(role)
+    }
+    val quota = rememberQuota(client, newEngine ?: defaultEngine, timezone ?: state?.timezone)
     Column(Modifier.glassBar()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            DraftEnginePicker(client, newEngine) { newEngine = it }
+            Box(Modifier.weight(1f)) {
+                DraftEnginePicker(client, newEngine, defaultLabel = defaultEngine?.pickerLabel) { newEngine = it }
+            }
+            if (quota != null) QuotaButton(quota, Modifier.weight(1.65f, fill = false))
         }
         OwnwardComposer(
             input = input,
@@ -383,7 +416,9 @@ private fun ConversationComposer(
             pendingImages = pendingImages,
             onRemoveImage = { uri -> if (!sending) pendingImages = pendingImages.filterNot { it.first == uri } },
             onPickImages = { onEditing(); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-            canSend = !sending && !processingAttachment,
+            canSend = !sending && !processingAttachment && !(quoteDraft != null && quoteBlocked),
+            quoteDraft = quoteDraft,
+            onClearQuote = onClearQuote,
             busy = sending || processingAttachment,
             placeholder = when {
                 threadKey != null -> tr("继续这段对话…", "Reply…")
@@ -421,6 +456,7 @@ fun AssistantScreen(
     val workOrder = remember(client, focusKey) { WorkSnapshotOrder(polling = true) }
     var work by remember(client, focusKey) { mutableStateOf<List<WorkItem>?>(null) }
     var assistantName by remember { mutableStateOf("Ownward") }
+    var timezone by remember(client) { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var refreshing by remember { mutableStateOf(0) }
     var archiving by remember { mutableStateOf(false) }
@@ -451,6 +487,9 @@ fun AssistantScreen(
         }
     }
     val approvalsReady = approvalCenter.loaded || approvalCenter.disabled
+    var quoteDraft by rememberSaveable(focusKey, stateSaver = QuoteDraft.saver) { mutableStateOf<QuoteDraft?>(null) }
+    val sending = remember(focusKey) { mutableStateOf(false) }
+    val quoteBlocked = archived || !approvalsReady || decisions.isNotEmpty() || thread == null || !canContinueThread(thread)
     LaunchedEffect(st, handoff, decisions, error, approvalsReady) {
         val state = st ?: return@LaunchedEffect
         val action = handoff ?: return@LaunchedEffect
@@ -468,7 +507,10 @@ fun AssistantScreen(
         !hasActiveLinkedWork(thread, work.orEmpty()) && threadTaskIds(thread).none { it in pendingSessionIds } &&
         work.orEmpty().none { it.id == "as:${thread.key}" && !canArchiveMobileItem(it) }
     LaunchedEffect(client) {
-        runCatching { client.state() }.getOrNull()?.assistantName?.takeIf { it.isNotBlank() }?.let { assistantName = it }
+        runCatching { client.state() }.onSuccess { snapshot ->
+            timezone = snapshot.timezone
+            snapshot.assistantName?.takeIf { it.isNotBlank() }?.let { assistantName = it }
+        }
     }
     suspend fun refresh() = coroutineScope {
         val token = ++refreshing
@@ -603,6 +645,10 @@ fun AssistantScreen(
                 }
             } else if (thread != null && canContinueThread(thread)) {
                 ConversationComposer(client, "assistant", assistantName, snackbar, thread.key,
+                    quoteDraft = quoteDraft, onClearQuote = { quoteDraft = null }, sendingState = sending,
+                    quoteBlocked = quoteBlocked,
+                    replyEngine = st?.replyEngine?.takeIf { error == null },
+                    timezone = timezone,
                     onEditing = { visit++; handoff = null }, onNewChat = { onNewChat(assistantName) }) { sent ->
                     arm(sent?.removePrefix("as:"))
                     scope.launch { following = true; refresh(); listState.scrollToItem(0) }
@@ -621,7 +667,12 @@ fun AssistantScreen(
             }
             return@Scaffold
         }
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        ConversationSharing(thread.key, { thread.shareLines() }, modifier = Modifier.padding(padding),
+            onQuote = if (quoteBlocked || sending.value) null else { draft ->
+                visit++
+                handoff = null
+                quoteDraft = draft
+            }) {
             LazyColumn(Modifier.fillMaxSize().hazeContent(), state = listState, reverseLayout = true,
                 verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top), contentPadding = PaddingValues(vertical = 12.dp)) {
                 items(decisions.size, key = { "request-" + decisions[it].id }) { i ->
@@ -734,8 +785,10 @@ private fun AssistantTurn(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (u.text.isNotBlank()) {
-                    Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
-                        SelectionContainer {
+                    val body = parseUserMessage(u.text).body
+                    MessageBody(body, line = ShareLine(u.id, true, u.text), capture = !longUser || userOpen,
+                        source = u.quoteSource(body), sentQuote = u.quote) {
+                        Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
                             UserMessageContent(
                                 text = u.text,
                                 compact = true,
@@ -771,7 +824,7 @@ private fun AssistantTurn(
             val bodyText = if (m.shift != null) shiftMessageBody(m) else m.text
             when {
                 isRealErrorMsg(m) -> {
-                    Text(bodyText, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
+                    MessageBody(bodyText) { InlineText(rememberInline(bodyText, plain = true), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger) }
                     if (writable && u != null && u.id !in st.orphans && u.answers == null && m.delivery != "withdrawn") {
                         OutlinedButton(onClick = { onResend(u) }) { Text(tr("重发", "Resend")) }
                     }
@@ -783,7 +836,7 @@ private fun AssistantTurn(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Box(Modifier.padding(10.dp)) {
-                        SelectionContainer { MarkdownText(bodyText) }
+                        MessageBody(bodyText, line = ShareLine(m.id, false, bodyText), source = m.quoteSource(bodyText)) { MarkdownText(bodyText) }
                     }
                 }
                 m.report != null -> AsReport(m, onOpenTask)
@@ -794,7 +847,8 @@ private fun AssistantTurn(
                     }
                     val askUser = m.askUser
                     if (askUser != null && (writable || askUser.answer != null)) AskUserCard(askUser) { text, picks -> onAnswer(askUser.id, text, picks) }
-                    else if (bodyText.isNotBlank()) SelectionContainer { MarkdownText(bodyText) }
+                    else if (bodyText.isNotBlank()) MessageBody(bodyText, line = if (askUser == null) ShareLine(m.id, false, bodyText) else null,
+                        source = m.quoteSource(bodyText), sentQuote = m.quote) { MarkdownText(bodyText) }
                     m.dispatch?.let { d -> AsDispatchRow(d, work, onOpenTask) }
                     m.ask?.let { a ->
                         val done = m.id in resolved
@@ -1043,7 +1097,8 @@ private fun AsReport(m: AssistantMsg, onOpenTask: (String) -> Unit) {
     Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface2, border = BorderStroke(1.dp, ownwardColors.OutlineFaint)) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text((r.roleName?.ifEmpty { null } ?: r.project?.ifEmpty { null } ?: tr("角色", "Role")) + tr(" 的结论", "'s result") + tail, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-            SelectionContainer { MarkdownText(if (f.folded && !open) f.short else m.text) }
+            MessageBody(m.text, line = ShareLine(m.id, false, m.text), capture = !f.folded || open,
+                source = m.quoteSource(), sentQuote = m.quote) { MarkdownText(if (f.folded && !open) f.short else m.text) }
             if (r.truncated) {
                 Text(
                     tr("内容较长，这里只有前面一部分", "This is long; only the beginning is shown here"),

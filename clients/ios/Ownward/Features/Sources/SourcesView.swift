@@ -386,9 +386,10 @@ struct LarkChatView: View {
                         VStack(alignment: m.mine ? .trailing : .leading, spacing: 2) {
                             Text("\(m.mine ? tr("我", "Me") : m.sender) · \(TimeFormat.short(larkTsMs(m.ts) > 0 ? Date(timeIntervalSince1970: Double(larkTsMs(m.ts)) / 1000) : nil, timezone: timezone))")
                                 .font(.owLabelS).foregroundStyle(OW.textDim)
-                            Text(m.text).font(.owBodyS).foregroundStyle(OW.text).textSelection(.enabled)
+                            SelectableText(m.text, style: .footnote, plain: true)
                                 .padding(.horizontal, 10).padding(.vertical, 6)
                                 .background(m.mine ? OW.userBubble : OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                                .messageActions(m.text)
                         }
                         .frame(maxWidth: .infinity, alignment: m.mine ? .trailing : .leading)
                         .id(m.id)

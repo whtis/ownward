@@ -32,6 +32,15 @@ export function mergeDeep(base: any, over: any): any {
   return out;
 }
 
+/** 旧工作日开关仅在本层没有频率时生效，必须在合并前解析，否则内置 weekly 会遮住本机的旧设置。 */
+export function resolveConfigLayer(layer: Record<string, any>): Record<string, any> {
+  const git = layer.gitHygiene;
+  if (git?.weekdaysOnly === true && git.frequency === undefined) {
+    return { ...layer, gitHygiene: { ...git, frequency: "weekdays" } };
+  }
+  return layer;
+}
+
 export function loadConfigFiles(
   defaultFile: string,
   localFile: string,
@@ -54,8 +63,8 @@ export function loadConfigFiles(
       if (e?.code !== "ENOENT") throw new Error(`${overlayFile} 解析失败：${e.message}`);
     }
   }
-  const baseMerged = mergeDeep(def, local);
-  const merged = overlayFile ? mergeDeep(baseMerged, overlay) : baseMerged;
+  const baseMerged = mergeDeep(def, resolveConfigLayer(local));
+  const merged = overlayFile ? mergeDeep(baseMerged, resolveConfigLayer(overlay)) : baseMerged;
   return { config: merged, local, overlay };
 }
 
@@ -173,13 +182,23 @@ export function fmt(d: Date, kind: "date" | "time" | "datetime"): string {
   return `${date} ${time}`;
 }
 
+// 配置热加载只改变下一次启动的端口。MCP 授权、任务回调和本机链接必须指向当前监听地址。
+// Bun 在 stop() 后把 port 置为 0；保留 server 引用而非端口快照，也覆盖 port: 0 动态分配的场景。
+let dashboardServer: { readonly port: number } | undefined;
+export function registerDashboardServer(server: { readonly port: number }): void {
+  dashboardServer = server;
+}
+export function dashboardPort(): number {
+  return dashboardServer?.port || cfg.dashboard?.port || 4517;
+}
+
 /** 工作台地址。飞书卡片上的按钮会在手机上点开，localhost 到不了——
  *  配了 notify.workbenchUrl（外网隧道地址）就用它，没配就退回本机地址（至少在电脑上能点）。 */
 /** 任务深链。W5 起 / 是新前端：地址只有 ?tab=&item=&view= 一种形状（web/src/route.ts）。
  *  已经发出去的旧链接（旧 tasks 页的 session= 深链）由 web/src/legacy-route.ts 的映射表接住，别再拼旧形状 */
 export function taskLink(taskId: string): string { return workbenchUrl(`/?tab=work&item=${encodeURIComponent(taskId)}&view=chat`); }
 export function workbenchUrl(path = "/"): string {
-  const base = String(cfg.notify?.workbenchUrl || "").replace(/\/+$/, "") || `http://localhost:${cfg.dashboard?.port || 4517}`;
+  const base = String(cfg.notify?.workbenchUrl || "").replace(/\/+$/, "") || `http://localhost:${dashboardPort()}`;
   return path.startsWith("/") ? base + path : `${base}/${path}`;
 }
 

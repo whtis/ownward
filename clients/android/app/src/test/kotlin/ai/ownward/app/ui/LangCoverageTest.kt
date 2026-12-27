@@ -16,6 +16,7 @@ class LangCoverageTest {
     private object WHITELIST {
         /** 不是界面文案：文件名 → 允许原样出现的字面量 */
         val data: Map<String, Set<String>> = mapOf(
+            "ConversationShareModel.kt" to setOf("访问码|凭码访问|凭码|提取码|分享码|验证码|密码|口令|解锁码|密钥"), // 脱敏识别，双语界面都要匹配
             "TodayModel.kt" to setOf("失败|crash"),              // investigable：匹配服务端行动项原文（web today/model.ts 同一个正则）
             "WorkModel.kt" to setOf(
                 "失败|没过|待确认",                                  // itemStatus：匹配服务端 reason 原文判 bad / wait

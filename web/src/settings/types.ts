@@ -1,20 +1,21 @@
 /* ---- 控制面（/api/settings/*） ---- */
 export type SettingValueType = "object" | "array" | "string" | "number" | "boolean";
 export type SettingRisk = "low" | "high" | "critical";
+export type SettingEffect = "hot" | "next-session" | "next-fork" | "reconnect" | "restart";
 export interface SettingSchemaNode {
   type: SettingValueType; tier: "public" | "advanced" | "internal"; default: unknown;
   children?: Record<string, SettingSchemaNode>;
-  metadata?: { editable: boolean; sensitive: boolean; restart: string; risk: SettingRisk };
+  metadata?: { editable: boolean; sensitive: boolean; restart: string; effect?: SettingEffect; risk: SettingRisk };
 }
 export interface SettingsSchema { version: number; nodes: Record<string, SettingSchemaNode> }
-export interface SettingsSnapshot { schemaVersion: number; sourceDigest: string; effective: Record<string, unknown>; override: Record<string, unknown>; provenance: Record<string, string> }
+export interface SettingsSnapshot { detectedClis?: Record<string, { installed?: boolean }>; writeLayer?: "local" | "overlay"; inherited?: Record<string, unknown>; schemaVersion: number; sourceDigest: string; effective: Record<string, unknown>; override: Record<string, unknown>; provenance: Record<string, string> }
 export type SettingsPatch = { op: "set"; path: string; value: unknown } | { op: "remove"; path: string };
 export interface SettingsIssue { path: string; code?: string; message: string }
 export interface SettingsDiffEntry { path: string; before: unknown; after: unknown; risk: SettingRisk }
 export interface SettingsValidation {
   valid: boolean; issues: SettingsIssue[]; sourceDigest?: string; normalizedPatches?: SettingsPatch[];
   redactedDiff?: SettingsDiffEntry[]; risk?: { level: SettingRisk; confirmations: string[] };
-  restartRequired?: boolean;
+  restartRequired?: boolean; effects?: SettingEffect[];
 }
 export type OperationPhase = "prepared" | "approved" | "writing-config" | "config-written" | "installing" | "verifying" | "committed" | "restoring" | "restored" | "manual-repair";
 export interface SettingsOperation {

@@ -72,6 +72,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AgentRole
 import ai.ownward.app.data.AssistantUpload
 import ai.ownward.app.data.ImageEncoder
@@ -219,6 +220,7 @@ fun DispatchScreen(
     var dir by rememberSaveable { mutableStateOf(initialDir ?: "") }
     var task by rememberSaveable { mutableStateOf(initialTask ?: "") }
     var provider by rememberSaveable { mutableStateOf("claude") }
+    var timezone by remember { mutableStateOf<String?>(null) }
     var model by rememberSaveable { mutableStateOf("") }          // "" = 引擎默认
     var effort by rememberSaveable { mutableStateOf("") }         // "" = Provider 默认
     var permission by rememberSaveable { mutableStateOf("safe") } // safe | bypass
@@ -257,6 +259,7 @@ fun DispatchScreen(
         runCatching { client.projects() }.onSuccess { projects = it }
         runCatching { client.providerCatalogModels() }.onSuccess { providers = it }
         runCatching { client.state() }.onSuccess { s ->
+            timezone = s.timezone
             allowFullAccess = s.allowFullAccess
             val d = s.dispatchDefaults
             if (!defaultsApplied) {
@@ -703,6 +706,7 @@ fun DispatchScreen(
                 }
             }
 
+            if (defaultsApplied) rememberQuota(client, ActiveEngineSpec(provider, model), timezone)?.let { QuotaButton(it) }
             Spacer(Modifier.height(12.dp))
             SectionHeader("权限")
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {

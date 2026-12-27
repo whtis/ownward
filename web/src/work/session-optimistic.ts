@@ -58,13 +58,13 @@ export function boostSessionPoll(id?: string, ms = 15_000) {
   sessionCtl.reapply(target);
 }
 
-export function beginOptimisticSend(id: string, cmid: string, text: string): boolean {
+export function beginOptimisticSend(id: string, cmid: string, text: string, quote?: Msg["quote"]): boolean {
   const base = sessionCtl.raw(id);
   if (!id || !base || base.turn === "running") return false;
   pending = {
     id,
     cmid,
-    ...(text ? { msg: { role: "user", text, ts: new Date().toISOString() } } : {}),
+    ...(text ? { msg: { role: "user", text, quote, ts: new Date().toISOString() } } : {}),
     accepted: false,
     baseCount: totalMsgCount(base),
     expiresAt: Date.now() + 20_000,

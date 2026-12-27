@@ -1,31 +1,13 @@
-// 上下文占用贴着输入框。账号额度按引擎读取，侧栏跟随派发默认值，任务抽屉跟随该会话。
+// 上下文是本会话占用，额度是引擎账号或模型组的已用比例。
 // ctx 窗口：优先使用 provider 回报的真实 ctxWindow（Claude / Antigravity / CodeBuddy / pi 均支持）；
 // 未回报窗口时仅 Claude 按模型名估算（haiku 200k，其余 1M），其余引擎只展示绝对 token 不硬猜百分比。
-import { signal } from "@preact/signals";
-import { useEffect } from "preact/hooks";
-import { getJSON } from "../api.ts";
-import { afterFirstScreen } from "../first-screen.ts";
+import { createPortal } from "preact/compat";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { t } from "../i18n.ts";
 import { formatTime } from "../time.ts";
 import type { DevMessages, UsageResponse, UsageWindow } from "../types.ts";
-
-// undefined 表示首次加载，null 表示本次获取失败，不沿用上次的读数。
-export const usage = signal<UsageResponse | null | undefined>(undefined);
-let usageTimer: ReturnType<typeof setInterval> | undefined;
-export function startUsage() {
-  if (usageTimer) return;
-  const load = async () => {
-    if (document.hidden) return;
-    try {
-      usage.value = await getJSON<UsageResponse>("/api/usage", { signal: AbortSignal.timeout(30_000) });
-    } catch {
-      usage.value = null;
-    }
-  };
-  // /api/usage 要打外网读窗口，慢：等首屏主数据先走（first-screen.ts）
-  afterFirstScreen(load);
-  usageTimer = setInterval(load, 60_000);
-}
+import { agyGroup, hasAccountQuota, quotaWindows, useQuota } from "./quota-store.ts";
 
 export function ctxInfo(dev: Pick<DevMessages, "ctxTokens" | "ctxWindow" | "model" | "backend">): { text: string; tone: "" | "warn" | "bad"; title: string } | null {
   if (!dev?.ctxTokens) return null;
@@ -44,85 +26,144 @@ export function CtxPill({ dev, quiet }: { dev: DevMessages; quiet?: boolean }) {
   return c ? <span class="nx-meter mono" data-tone={c.tone || undefined} title={t(c.title)}>{c.text}</span> : quiet ? null : <span class="nx-dim">—</span>;
 }
 
-/** 距重置多久（5h:46%(3h10m) 的括号里那段） */
-function eta(iso?: string): string {
-  const ms = Date.parse(iso || "") - Date.now();
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  const m = Math.round(ms / 60000), d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
-  return d ? `${d}d${h ? `${h}h` : ""}` : h ? `${h}h${mm ? `${mm}m` : ""}` : `${mm}m`;
-}
-
-function hasAccountQuota(provider: string): provider is "claude" | "codex" {
-  return provider === "claude" || provider === "codex";
-}
-
-/** 两家账号级额度。AGY 按模型组单独展示。自动、未接入或无数据时不借用另一家的窗口。 */
-export function quotaWindows(u: UsageResponse | null | undefined, provider: string): UsageWindow[] {
-  if (!u || u.ok === false || !hasAccountQuota(provider)) return [];
-  const windows = u[provider]?.windows;
-  if (!Array.isArray(windows)) return [];
-  return windows.filter((w) => typeof w?.label === "string" && w.label.trim()
-    && Number.isFinite(w.percent) && w.percent >= 0 && w.percent <= 100).slice(0, 2);
-}
-
 function windowLabel(label: string) {
   const days = /^(\d+)天$/.exec(label);
   return days ? t("{0}天", days[1]) : t(label);
 }
-
-type AgyQuotaComp = typeof import("./AgyQuota.tsx").AgyQuota;
-const agyQuotaComp = signal<AgyQuotaComp | null>(null);
-const agyQuotaErr = signal(false);
-let agyQuotaLoading: Promise<void> | undefined;
-
-function loadAgyQuota() {
-  if (agyQuotaComp.value || agyQuotaLoading) return;
-  agyQuotaErr.value = false;
-  agyQuotaLoading = import("./AgyQuota.tsx")
-    .then((m) => { agyQuotaComp.value = m.AgyQuota; })
-    .catch(() => { agyQuotaErr.value = true; })
-    .finally(() => { agyQuotaLoading = undefined; });
+function percent(p: number) {
+  return (p > 0 && p < 1 ? "<1" : p > 99 && p < 100 ? ">99" : Math.round(p)) + "%";
+}
+function unavailable(u: UsageResponse | null | undefined, provider: string) {
+  if (u === undefined) return t("加载中…");
+  if (!u || u.ok === false) return t("额度刷新失败");
+  switch (provider === "agy" && u.agy?.status) {
+    case "failed": return t("额度刷新失败");
+    case "sign_in": return t("请检查 agy 登录");
+    case "rate_limited": return t("查询限频，稍后重试");
+    case "unsupported": return t("请检查 agy 版本和登录方式");
+    case "disabled": return t("未启用");
+    default: return t("暂无额度数据");
+  }
 }
 
-function LazyAgyQuota({ sidebar = false }: { sidebar?: boolean }) {
-  useEffect(() => { if (!agyQuotaComp.value) loadAgyQuota(); }, []);
-  const Comp = agyQuotaComp.value;
-  if (Comp) return <Comp sidebar={sidebar} />;
-  if (agyQuotaErr.value) return <span class="nx-dim">{t("额度刷新失败")}</span>;
-  return <span class="nx-dim">{t("加载中…")}</span>;
+type Reading = { provider: string; windows: UsageWindow[]; updated: string; status: string; nonDefaultAccount?: boolean };
+function useReading(provider: string): Reading {
+  const data = useQuota(provider);
+  const windows = quotaWindows(data, provider);
+  const source = hasAccountQuota(provider) ? data?.[provider] : data?.agy;
+  return { provider, windows, updated: formatTime(source?.fetchedAt, "short"), status: windows.length ? "" : unavailable(data, provider),
+    nonDefaultAccount: provider === "codex" && data?.codex?.nonDefaultAccount };
 }
 
-export function UsagePill({ provider, quiet }: { provider: string; quiet?: boolean }) {
-  if (provider === "agy") return <LazyAgyQuota />;
-  const ws = quotaWindows(usage.value, provider);
-  if (!ws.length) return quiet ? null : <span class="nx-dim">—</span>;
-  const worst = Math.max(...ws.map((w) => w.percent));
-  const text = ws.map((w) => { const e = eta(w.resetsAt); return `${windowLabel(w.label)} ${w.percent}%${e ? `(${e})` : ""}`; }).join(" · ");
-  const title = ws.map((w) => `${windowLabel(w.label)} ${w.percent}%${w.resetsAt ? ` · ${formatTime(w.resetsAt, "short")}` : ""}`).join("；");
-  return <span class="nx-meter mono" data-tone={worst >= 90 ? "bad" : worst >= 70 ? "warn" : undefined} title={title}>{t("已用")} {text}</span>;
+function Details({ reading: { windows, updated, status } }: { reading: Reading }) {
+  if (status) return <span class="nx-dim">{status}</span>;
+  return <span class="nx-quota-detail">
+    {[...new Set(windows.map(w => w.group))].map(group => (
+      <span key={group || "account"} class="nx-quota-group">
+        <span>{group && <b>{group} · </b>}{t("已用")}</span>
+        {windows.filter(w => w.group === group).map((w, i) => (
+          <span key={i} class="nx-quota-window">
+            <span>{windowLabel(w.label)} <b>{percent(w.percent)}</b></span>
+            {w.resetsAt && <span class="nx-dim">{t("{0} 重置", formatTime(w.resetsAt, "short"))}</span>}
+            <span class="nx-quota-bar" aria-hidden="true"><i style={{ width: w.percent + "%" }} /></span>
+          </span>
+        ))}
+      </span>
+    ))}
+    {updated && <span class="nx-dim">{t("{0} 更新", updated)}</span>}
+  </span>;
 }
 
-export function QuotaBars({ provider }: { provider: string }) {
-  if (!provider) return <span>{t("跟随角色")}</span>;
-  if (provider === "agy") return <LazyAgyQuota sidebar />;
-  if (!hasAccountQuota(provider)) return <span>{t("暂无额度数据")}</span>;
-  const u = usage.value;
-  const ws = quotaWindows(u, provider);
-  return (
-    <>
-      <span class="nx-quota-label">{t("账号额度")}{ws.length > 0 && <span>{t("已用")}</span>}</span>
-      {!ws.length ? <span>{u === undefined ? t("加载中…") : t("暂无数据")}</span> :
-        <span class="nx-quota-values">
-          {ws.map((w) => {
-            const reset = formatTime(w.resetsAt, "short");
-            return (
-              <span key={w.label} class="nx-quota-window" title={reset ? t("{0} 重置", reset) : undefined}>
-                <span>{windowLabel(w.label)}</span> <b>{w.percent}%</b>
-                <span class="nx-quota-bar" aria-hidden="true"><i style={{ width: `${w.percent}%` }} /></span>
-              </span>
-            );
-          })}
-        </span>}
-    </>
-  );
+export function UsagePill({ provider }: { provider: string }) {
+  const reading = useReading(provider);
+  return hasAccountQuota(provider) || provider === "agy" ? <Details reading={reading} /> : <span class="nx-dim">—</span>;
+}
+
+function QuotaPopup({ anchor, reading, close }: { anchor: HTMLButtonElement; reading: Reading; close: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current!;
+    const place = () => {
+      const rect = anchor.getBoundingClientRect();
+      const above = rect.top - el.offsetHeight - 6;
+      el.style.left = Math.max(10, Math.min(rect.left, window.innerWidth - el.offsetWidth - 10)) + "px";
+      el.style.top = Math.max(10, above >= 10 ? above : Math.min(rect.bottom + 6, window.innerHeight - el.offsetHeight - 10)) + "px";
+    };
+    place();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
+    observer?.observe(el);
+    observer?.observe(anchor);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [anchor]);
+  useEffect(() => {
+    const away = (e: Event) => {
+      if (!ref.current?.contains(e.target as Node) && !anchor.contains(e.target as Node)) close();
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); anchor.focus({ preventScroll: true }); }
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("focusin", away);
+    document.addEventListener("keydown", key, true);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("focusin", away);
+      document.removeEventListener("keydown", key, true);
+    };
+  }, [anchor, close]);
+  const heading = ENGINE_SHORT[reading.provider] + " · " + t(reading.provider === "agy" ? "模型组额度" : "账号额度");
+  return createPortal(<div ref={ref} class="nx-quota-pop" data-overlay="true" role="region" aria-label={heading}>
+    <strong>{heading}</strong>
+    <Details reading={reading} />
+  </div>, document.body);
+}
+
+function usedLabel(label: string) {
+  return label === "周" ? t("周额度已用") : t("{0} 已用", windowLabel(label));
+}
+
+/** 每个环只对应紧邻它的已用比例。账号不一定同时有短时和周窗口。 */
+function StartQuota({ windows }: { windows: UsageWindow[] }) {
+  return <span class="nx-start-windows">
+    {windows[0]?.group && <span>{windows[0].group}</span>}
+    {windows.map((w, i) => <span class="nx-start-window" key={i}>
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="10" cy="10" r="8" stroke="var(--border-strong)" />
+        <circle cx="10" cy="10" r="8" pathLength="100" stroke-dasharray={w.percent + " 100"} transform="rotate(-90 10 10)" />
+      </svg>
+      <span>{usedLabel(w.label)} <b>{percent(w.percent)}</b></span>
+    </span>)}
+  </span>;
+}
+
+/** 紧跟模型选择，数字只取当前模型组。无法识别时仍能点开核对所有实际分组。 */
+export function ComposerQuota({ provider, model = "", session = false, showProvider = false, startPage = false }: {
+  provider: string; model?: string; session?: boolean; showProvider?: boolean; startPage?: boolean;
+}) {
+  const reading = useReading(provider);
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  if (!hasAccountQuota(provider) && provider !== "agy") return null;
+  if (!session && reading.nonDefaultAccount) return null;
+  const group = provider === "agy" ? agyGroup(model) : undefined;
+  const windows = reading.windows.filter(w => w.group === group);
+  const values = windows.map(w => (startPage ? usedLabel(w.label) : windowLabel(w.label)) + " " + percent(w.percent));
+  const summary = windows.length ? [group, !startPage && t("额度已用"), values.join(" · ")].filter(Boolean).join(" ")
+    : reading.status || (group ? t("暂无额度数据") : t("模型组额度"));
+  return <>
+    <button type="button" class="nx-composer-quota" aria-label={ENGINE_SHORT[provider] + " · " + summary}
+      aria-expanded={!!anchor} onClick={e => setAnchor(anchor ? null : e.currentTarget)}>
+      {startPage ? (windows.length ? <StartQuota windows={windows} /> : <span>{summary}</span>) : <>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15a8 8 0 1 1 14 0H3ZM10 12l4-5" /></svg>
+        <span>{showProvider && ENGINE_SHORT[provider] + " · "}{summary}</span>
+        <span class="nx-eng-chev" aria-hidden="true">▾</span>
+      </>}
+    </button>
+    {anchor && <QuotaPopup anchor={anchor} reading={reading} close={() => setAnchor(null)} />}
+  </>;
 }

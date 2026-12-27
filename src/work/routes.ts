@@ -97,15 +97,15 @@ export async function workItemDetail(id: string) {
   const allTasks = loadTasks();
   const task = allTasks.find((t) => t.id === extra.taskId);
   if (!task) return { status: 404, body: { ok: false as const, msg: "没有这个任务" } };
-  let finalText = "", pending = 0, turn = "";
+  let finalText = "", pending = 0, turn = "", codexServiceTier: "default" | "priority" | undefined;
   try {
     const st: any = await (await sessionService(task.id)).service.state(task.id);
-    pending = (st.pending ?? []).length; turn = st.turn ?? "";
+    pending = (st.pending ?? []).length; turn = st.turn ?? ""; codexServiceTier = st.codexServiceTier;
     const last = [...(st.messages ?? [])].reverse().find((m: any) => m.role === "assistant" && typeof m.text === "string" && m.text.trim());
     finalText = last?.text ?? "";
   } catch { /* 会话读不出来时仍返回任务详情 */ }
   const { workItemView } = await import("../work-item.ts");
-  const item = workItemView(task, { finalText: extra.thread ? extra.report : finalText, pending: extra.thread && extra.card?.column === "done" ? 0 : pending, turn });
+  const item = workItemView(task, { codexServiceTier, finalText: extra.thread ? extra.report : finalText, pending: extra.thread && extra.card?.column === "done" ? 0 : pending, turn });
   const notices = noticeService().list({ taskId: task.id }).slice(-20);
   const { collaborationView } = await import("../collaboration-view.ts"), { readLedger } = await import("../agent-mcp.ts"), { assistantState } = await import("../assistant.ts");
   const snap = await W.workItemsSnapshot();

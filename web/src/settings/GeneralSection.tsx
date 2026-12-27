@@ -7,7 +7,7 @@ import { navigate } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { askConfirm } from "./Confirm.tsx";
 import { AboutSection } from "./AboutSection.tsx";
-import { Blocks } from "./ControlFields.tsx";
+import { Blocks, ControlFields } from "./ControlFields.tsx";
 import { readLangPref, switchLang, type LangPref } from "./lang.ts";
 import {
   activeSkinId, applySkin, BUILTIN_SKINS, customToSkin, HEX, INTENSITIES, normIntensity,
@@ -180,14 +180,16 @@ function Language() {
   const [pref, setPref] = useState<LangPref>(readLangPref()), [busy, setBusy] = useState(false);
   const remote = isRemoteSession();
   return <>
-    <div class="nx-set-inline" data-field="/lang">
-      <label class="nx-field-inline" for="nx-set-lang">{t("界面语言")}</label>
+    <ControlFields place={["general", "lang"]} />
+    <p class="nx-dim">{t("保存后，跟随实例语言的浏览器刷新页面生效。")}</p>
+    <div class="nx-set-inline">
+      <label class="nx-field-inline" for="nx-set-lang">{t("本浏览器语言")}</label>
       <select id="nx-set-lang" class="nx-select" value={pref} disabled={busy} onChange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value as LangPref; setPref(v); setBusy(true); void switchLang(v); }}>
-        <option value="auto">{t("跟随浏览器")}</option>
+        <option value="auto">{t("跟随实例默认语言")}</option>
         <option value="zh" translate={false}>中文</option>
         <option value="en" translate={false}>English</option>
       </select>
-      <span class="nx-dim">{busy ? t("切换中…") : t("仅本浏览器，切换后立即重载生效；新旧两个工作台共用这个设置")}</span>
+      <span class="nx-dim">{busy ? t("切换中…") : t("仅在本浏览器生效，切换后立即重载")}</span>
     </div>
     <div class="nx-set-inline nx-set-onboard-row">
       <span class="nx-set-mode-lbl">{t("新机引导与导入")}</span>

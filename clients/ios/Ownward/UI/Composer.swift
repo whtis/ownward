@@ -27,6 +27,8 @@ struct ComposerBar: View {
     var controlAction: (label: String, action: () -> Void)? = nil
     /// 斜杠命令补全表；nil = 这个输入框不开补全（非 claude 引擎 / AI 对话）
     var commands: [String]? = nil
+    var quote: QuoteDraft?
+    var onCancelQuote: (() -> Void)?
     var placeholder = tr("发消息…", "Message…")
     var onSend: () -> Void
     var onInterrupt: (() -> Void)? = nil
@@ -43,16 +45,18 @@ struct ComposerBar: View {
     private var hasDraft: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty || !pendingUploads.isEmpty
     }
-    private var sendEnabled: Bool { canSend && uploadingCount == 0 && hasDraft }
+    private var sendEnabled: Bool {
+        canSend && uploadingCount == 0 && hasDraft && (quote.map { $0.allowsReply(text, in: $0.scope) } ?? true)
+    }
     private var mode: Mode {
         if busy { return .busy }
-        if running, onInterrupt != nil, !sendEnabled { return .stop }
+        if running, onInterrupt != nil, !sendEnabled, quote == nil { return .stop }
         return .send
     }
 
     /// 命中的斜杠命令；只在「整条输入就是一个 / 开头的词」时非空（规则见 Slash.swift）
     private var slashItems: [SlashCmd] {
-        canSend ? Slash.matches(input: text, commands: commands) : []
+        canSend && quote == nil ? Slash.matches(input: text, commands: commands) : []
     }
 
     var body: some View {
@@ -69,6 +73,13 @@ struct ComposerBar: View {
                 .padding(.leading, 12).padding(.trailing, 4)
             }
             QueuedStrip(queued: queued, onCancel: onCancelQueued)
+            if let quote {
+                QuotePreview(quote: quote.quote, truncated: quote.truncated, cancel: onCancelQuote)
+                    .disabled(busy)
+                if QuoteDraft.isCommand(text) {
+                    Text(tr("发送命令前请取消引用", "Remove the quote before sending a command")).caption()
+                }
+            }
             if !slashItems.isEmpty { slashMenu(slashItems) }
             if !pendingUploads.isEmpty || uploadingCount > 0 { uploadChips }
             if !pendingImages.isEmpty { thumbs }

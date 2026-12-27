@@ -1,0 +1,45 @@
+.nx-boss {
+  display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow-wrap: anywhere;
+  font-size: 13px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--text-primary);
+}
+.nx-boss b, .nx-boss legend { font-weight: 600; }
+.nx-boss fieldset, .nx-boss-rule, .nx-boss-review, .nx-boss-record, .nx-boss-past {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.nx-boss fieldset { border: 0; margin: 0; padding: 0; }
+.nx-boss legend { padding: 0 0 6px; }
+.nx-boss fieldset:disabled { opacity: .7; }
+.nx-boss-rule, .nx-boss-review {
+  padding: 12px; border-radius: var(--radius-row); background: var(--surface-2); border: 1px solid var(--border-subtle);
+}
+.nx-boss-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px 12px; align-items: end; }
+.nx-boss-rule .nx-boss-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+.nx-boss label { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--text-secondary); }
+.nx-boss label.nx-boss-check { flex-direction: row; gap: 8px; align-items: center; min-height: 28px; cursor: pointer; }
+.nx-boss-check input { accent-color: var(--accent); }
+.nx-boss :is(input:not([type=checkbox]), select, textarea) {
+  font: inherit; color: var(--text-primary); background-color: var(--surface-2);
+  border-radius: var(--radius-control); border: 1px solid var(--border-default);
+  min-height: 30px; min-width: 0; max-width: 100%; box-sizing: border-box; padding: 4px 8px;
+}
+.nx-boss textarea { resize: vertical; }
+.nx-boss :is(input, select, textarea, summary, a):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-boss-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.nx-boss-title a, .nx-boss summary { cursor: pointer; color: var(--accent); }
+.nx-boss summary { padding: 4px 0; }
+.nx-boss details[open] > summary { margin-bottom: 6px; }
+.nx-boss-scroll { max-height: 280px; overflow: auto; overscroll-behavior: contain; }
+.nx-boss-record, .nx-boss-past, .nx-boss-scroll > .nx-boss-title {
+  padding: 8px 0; border-top: 1px solid var(--border-subtle); gap: 4px 10px;
+}
+.nx-boss-record ol { margin: 0; padding: 0; list-style: none; }
+.nx-boss-record li { padding-bottom: 8px; }
+.nx-boss-record time { margin-right: 8px; }
+.nx-boss blockquote { white-space: pre-wrap; margin: 4px 0; padding: 8px 10px; background: var(--surface-3); border-radius: var(--radius-control); }
+.nx-boss [data-status="unknown"] { color: var(--attention-ink); }
+.nx-boss [data-status="failed"], .nx-boss [role="alert"], .nx-boss-error { color: var(--danger); }
+@media (max-width: 760px) {
+  .nx-boss :is(input:not([type=checkbox]), select, button, label.nx-boss-check, summary, a), [data-boss-entry] .nx-btn { min-height: 44px; }
+  .nx-boss summary { box-sizing: border-box; padding: 12px 0; }
+  .nx-boss-title a { display: inline-flex; align-items: center; }
+}

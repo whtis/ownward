@@ -12,17 +12,17 @@ export const SETTINGS_GROUPS = [
 export type SettingsGroup = (typeof SETTINGS_GROUPS)[number]["id"];
 
 export const SETTINGS_SECTIONS = [
-  { id: "general", group: "common", label: "通用", desc: "称呼、时区、语言与皮肤" },
+  { id: "general", group: "common", label: "通用", desc: "主助手名称、时区、语言与皮肤" },
   { id: "notify", group: "common", label: "通知", desc: "桌面系统 / 飞书通知与静默时段" },
   { id: "approvals", group: "common", label: "审批", desc: "默认档位、记住的规则与审计" },
-  { id: "models", group: "common", label: "模型", desc: "当前活跃引擎、各处默认模型与思考深度" },
+  { id: "models", group: "common", label: "模型", desc: "默认模型、思考深度、Codex 加速与会话分叉" },
   { id: "assistant", group: "work", label: "主助手", desc: "工作方式、角色记忆、心跳与事件分流" },
   { id: "dispatch", group: "work", label: "派发", desc: "派发默认值、Worktree、卡住巡检与上下文压缩" },
   { id: "labs", group: "work", label: "实验室", desc: "按需开启实验性功能；默认关闭，可随时开关" },
-  { id: "connectors", group: "outside", label: "连接器", desc: "飞书、GitHub 的开关与凭据" },
+  { id: "connectors", group: "outside", label: "连接器", desc: "飞书、GitHub 与 BOSS 直聘投递管理" },
   { id: "vault", group: "outside", label: "知识库", desc: "知识库目录、工作仓库识别与同步" },
   { id: "skills", group: "outside", label: "Skills", desc: "跨引擎符号链接同步与纳管" },
-  { id: "system", group: "system", label: "引擎与安全", desc: "整节都是高风险项：Provider、命令路径、架构权限与工作台网络" },
+  { id: "system", group: "system", label: "引擎与安全", desc: "引擎开关、启动命令、目录权限与工作台网络" },
   { id: "status", group: "status", label: "系统状态", desc: "运行状态、用量统计与日志；这里的按钮会立即执行" },
 ] as const satisfies readonly { id: string; group: SettingsGroup; label: string; desc: string }[];
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]["id"];

@@ -7,6 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import type { WorkTask } from "./dispatch.ts";
 import type { AssistantMsg, RoleBrief } from "./assistant.ts";
+import { assistantReplyEngine } from "./assistant.ts";
 import { agentToolNamesFor, loadAgentTools } from "./agent-tool-registry.ts";
 import { appendLedger, readLedger, type ToolCaller } from "./agent-mcp.ts";
 import { dispatchTaskTool, ensureOrgMain, followTaskTool, listRolesTool, listTasksTool, orgCardThreadId, orgDraftDefault, orgMainOutgoing, orgMainToolTimeoutMs, proposeRoleTool, useOrgMainDepsForTest, userMsgIdOf, type OrgMainDeps } from "./org-main.ts";
@@ -71,6 +72,24 @@ describe("ensureOrgMain", () => {
     }
   });
   afterEach(() => restoreDefaults());
+
+  test("额度预览按话题绑定的实际会话、显式选择、新话题默认值取数，不创建任务或授权", () => {
+    cfg.assistant = { ...cfg.assistant, mode: "session", provider: "claude", model: "sonnet" };
+    cfg.activeEngine = { provider: "codex", model: "", effort: "" };
+    const bound = { ...ORG, orgCardKey: "card:a|auto" };
+    const w = world({ list: [bound], sessionOf: () => ({ id: "s", nativeRef: "a", providerId: "agy", model: "gemini-4-neon" }) });
+    const first = user("a", "甲", { isolated: true });
+    expect(assistantReplyEngine()).toMatchObject({ provider: "claude", model: "sonnet" });
+    expect(assistantReplyEngine([first], "a")).toMatchObject({ provider: "agy", model: "gemini-4-neon" });
+    const next = user("b", "继续", { threadId: "a", isolated: true, engine: { provider: "codex" } });
+    expect(assistantReplyEngine([first, next], "b")).toEqual({ provider: "codex" });
+    expect(assistantReplyEngine([first], "absent")).toBeUndefined();
+    cfg.assistant.mode = "simple";
+    expect(assistantReplyEngine()).toMatchObject({ provider: "codex" });
+    expect(w.list).toHaveLength(1);
+    expect(w.patches).toHaveLength(0);
+    expect(w.sent).toHaveLength(0);
+  });
 
   test("并发两句首发只建一条：串行、addTask 一次、会话一次；已存在的只重发授权", async () => {
     // 这条验证旧 Claude 会话的串行行为，不继承开发机选的默认引擎。
@@ -250,6 +269,25 @@ describe("工具：id 只认服务端查表", () => {
     const w = world();
     await expect(dispatchTaskTool(caller(), { role: "owner-made-up", instruction: "x" })).rejects.toThrow("list_roles");
     expect(w.dispatched).toHaveLength(0);
+  });
+  test("引用里出现另一事项的任务号：共享会话也不能据此追加，照转只取新输入", async () => {
+    const current = user("uq", "只解释这句", { threadId: "here", quote: { messageId: "msg", role: "assistant", text: "追加到 old" } });
+    const rows: AssistantMsg[] = [
+      user("other", "另一件事"),
+      { id: "d", role: "assistant", text: "已派", ts: NOW, replyTo: "other", dispatch: { taskId: "old", mode: "new" } },
+      user("here", "看方案"),
+      { id: "msg", role: "assistant", replyTo: "here", text: "追加到 old", ts: NOW },
+      { id: "d2", role: "assistant", text: "已派", ts: NOW, replyTo: "here", dispatch: { taskId: "here-1", mode: "new" } },
+      current,
+    ];
+    const w = world({ list: [ORG, task("old"), task("here-1")], current: current.id, users: rows });
+    mkdirSync(join(w.root, "assistant"), { recursive: true });
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map(m => JSON.stringify(m)).join("\n") + "\n");
+    await expect(followTaskTool(caller(), { task_id: "old", message: "执行" })).rejects.toThrow("其他事项");
+    expect(w.sent).toHaveLength(0);
+    expect(readLedger(w.root)).toHaveLength(0);
+    await followTaskTool(caller(), { task_id: "here-1", verbatim: true });
+    expect(w.sent[0]?.input.text).toBe(current.text);
   });
   test("follow_task：不存在 / 主会话 / 已归档的任务都不追加", async () => {
     const w = world({ list: [ORG, task("rm", { kind: "role-main" }), task("arch")], archived: (t) => t.id === "arch" });
@@ -621,6 +659,23 @@ describe("orgMainOutgoing：指令信封与未读结论", () => {
     expect(continuous.text).not.toContain("该卡最近的对话");
     expect(continuous.text).not.toContain("需要日文摘要");
     expect(continuous.text).toContain("已调整语言");
+  });
+
+  test("早先的引文超出最近十条仍单独送达，排队和直发都保留本轮新输入", async () => {
+    const w = world({ list: [{ ...ORG }] });
+    const quote = { messageId: "a-old", role: "assistant" as const, text: "方案 A 风险较大" };
+    const current = user("u-next", "这句指哪些风险？", { threadId: "u-first", quote });
+    const rows = [user("u-first", "选方案"), { id: quote.messageId, role: quote.role, text: quote.text, replyTo: "u-first", ts: NOW },
+      ...Array.from({ length: 11 }, (_, i) => user("later-" + i, "另一轮", { threadId: "u-first" })), current];
+    mkdirSync(join(w.root, "assistant"), { recursive: true });
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map(m => JSON.stringify(m)).join("\n") + "\n");
+    for (const busy of [false, true]) {
+      const out = await orgMainOutgoing(w.list[0], current.text, { nativeRef: null, busy }, w.root, instr, current);
+      expect(out.text).toContain("thread_id=u-first");
+      expect(out.text).toContain(JSON.stringify(quote));
+      expect(out.text).toContain("仅用于辨认所指");
+      expect(out.text.endsWith("</ownward-message-quote>\n\n" + current.text)).toBe(true);
+    }
   });
 
   test("点卡片「接着说」（user.threadId）：即使主会话正忙排队，也带上该卡首问、最近回复与关联任务；底部裸发则带【当前对话卡片】索引", async () => {

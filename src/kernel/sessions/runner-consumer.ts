@@ -1,7 +1,10 @@
 import { randomUUID } from "crypto";
+import { refreshGrantedToolAddress } from "../../agent-tool-address.ts";
 import { realpathSync, statSync } from "fs";
 import { isAbsolute, relative } from "path";
 import { expandCodexHome } from "../../sessions/provider-home.ts";
+import { codexServiceTier } from "../../codex-catalog.ts";
+import { readInitialHistorySnapshot } from "./initial-history.ts";
 import { RunnerClient, type RunnerWriteGuard } from "../../runner/client.ts";
 import { stripCodexStdinHint } from "../../runner/codex-stderr.ts";
 import { cleanMessage } from "../observability/contracts.ts";
@@ -126,6 +129,7 @@ export class RunnerSessionConsumer {
       } else {
         try {
           client = this.openClient();
+          if (turns) refreshGrantedToolAddress(this.dataRoot, session.id);
           const ack = await client.request("submit", { ...expected, input: serialized }, undefined, guard);
           if (ack.kind !== "accepted" || (isTurnCommand(kind) && ack.body?.commandId !== receipt.commandId)) {
             throw new KernelMutationError("RUNNER_REQUEST_OUTCOME_UNKNOWN", "Runner 命令回执不一致", receipt, true);
@@ -764,5 +768,8 @@ export function inputForRunner(dataRoot: string, session: SessionRecord, input: 
   const images = (input.images ?? []).map((image) => ({ mediaType: image.media_type, blob: stageRunnerAttachment(dataRoot, image.data) }));
   // 分叉还没兑现（没有自己的 nativeRef）：首轮 start-run 带上原会话 ref，由 adapter 分叉出新的原生会话
   const forkFrom = !session.nativeRef && session.fork?.pending ? session.fork.originNativeRef : undefined;
-  return { text: input.text, images, cwd: session.cwd, options, ...(session.nativeRef ? { nativeRef: session.nativeRef } : {}), ...(forkFrom ? { forkFrom } : {}) };
+  const initial = forkFrom && session.providerId === "codex" ? readInitialHistorySnapshot(dataRoot, session.id) : null;
+  const forkServiceTier = initial && initial.nativeRef === forkFrom && initial.sessionId === session.id && initial.providerId === "codex"
+    ? codexServiceTier(initial.forkServiceTier) : undefined;
+  return { text: input.text, images, cwd: session.cwd, options, ...(session.workflowAttemptId ? { workflowAttemptId: session.workflowAttemptId } : {}), ...(session.nativeRef ? { nativeRef: session.nativeRef } : {}), ...(forkFrom ? { forkFrom } : {}), ...(forkServiceTier ? { forkServiceTier } : {}) };
 }

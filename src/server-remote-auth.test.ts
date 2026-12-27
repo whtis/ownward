@@ -243,8 +243,12 @@ describe("listen=all remote authentication", () => {
       const cookie = shell.headers.get("set-cookie")?.split(";")[0];
       if (!cookie) throw new Error("dashboard did not replace old cookie");
       const browser = { ...fabricated, cookie };
+      const bossState = { action: "state" };
       const resetBody = { action: "breaker-reset" };
       const result = {
+        boss: await Promise.all([browser, fabricated, {}, { authorization: "Bearer " + token },
+          { ...browser, authorization: "Bearer " + token, "x-forwarded-for": "198.51.100.100" },
+          { ...browser, origin: "https://unrelated.invalid" }].map(h => call("/api/boss", h, bossState))),
         curlDecision: await call("/api/decisions/t1%3Ar1"),
         curlMode: await call("/api/dev/approval-mode"),
         curlAccess: await call("/api/dev/set-access"),
@@ -303,6 +307,7 @@ describe("listen=all remote authentication", () => {
       expect(exitCode, stderr).toBe(0);
       expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
         unguarded: [], draftPut: "403:HUMAN_ONLY", pageRevoke: "404", tokenRevoke: "400",
+        boss: ["200", ...Array(4).fill("403:HUMAN_ONLY"), "403"],
         curlDecision: "403:HUMAN_ONLY", curlMode: "403:HUMAN_ONLY", curlAccess: "403:HUMAN_ONLY", curlNote: "403:HUMAN_ONLY", curlChoose: "403:HUMAN_ONLY",
         curlOrigin: "403:HUMAN_ONLY", bearer: false, page: false, remote: false,
         curlBreakerReset: "403:HUMAN_ONLY", pageBreakerReset: false,

@@ -754,10 +754,8 @@ private struct ShareDetailSheet: View {
                 Section(tr("打开与复制", "Open & Copy")) {
                     Button {
                         Haptics.tap()
-                        let target: URL? = !item.previewPath.isEmpty
-                            ? client.absURL(item.previewPath)
-                            : URL(string: shareDirectUrl(item))
-                        if let target { openURL(target) }
+                        if let target = sharePreviewURL(item, base: client.base) { openURL(target) }
+                        else { toast = tr("无法打开链接", "Could not open link") }
                     } label: {
                         Label(tr("在浏览器预览", "Preview in browser"), systemImage: "safari")
                     }

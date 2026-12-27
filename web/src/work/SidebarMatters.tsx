@@ -1361,6 +1361,11 @@ export function SidebarMatters({ onNavigate, scrollTopRef }: SidebarMattersProps
         </div>
       )}
       {scope !== "observe" && workStale.value && <div class="nx-sb-stale" role="status">{t("列表可能过期")}</div>}
+      {scope === "room" && (
+        <button type="button" class="nx-btn sm ghost" data-act="sb-workflow" onClick={() => openMatter("new:workflow")}>
+          {t("研发工作流 · 需求箱")}
+        </button>
+      )}
       <SidebarScroll scrollRef={scrollRef} onScroll={onScroll}>
         {scope === "observe" ? <ObserveSidebar selected={r.item} onOpen={openMatter} visible /> : !groups.length && !hidden?.size ? (
           <div class="nx-sb-empty">

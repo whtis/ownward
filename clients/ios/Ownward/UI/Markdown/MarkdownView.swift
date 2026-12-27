@@ -1,44 +1,124 @@
-// Markdown 渲染（块级 VStack + 行内 AttributedString）。流式场景每帧重渲，所以行内
-// AttributedString 按原文缓存——只有最后一个块在变，其它块零成本命中。
 import SwiftUI
 import UIKit
 
-@MainActor
-enum InlineCache {
-    private static var cache: [String: AttributedString] = [:]
+extension EnvironmentValues {
+    @Entry var libraryBase: String = ""
+}
 
-    static func attributed(_ text: String) -> AttributedString {
-        if let hit = cache[text] { return hit }
-        let built = build(text)
-        if cache.count > 600 { cache.removeAll(keepingCapacity: true) }
-        cache[text] = built
-        return built
+// SwiftUI Text 在手机上只提供整段复制。让 UITextView 负责原生选区、放大镜与链接交互，滚动仍交给会话。
+struct SelectableText: UIViewRepresentable {
+    let text: String
+    var style: UIFont.TextStyle = .callout
+    var color: Color = OW.text
+    var bold = false
+    var plain = false
+    var code = false
+    var cursor = false
+    var limit: Int?
+    @Environment(\.libraryBase) private var base
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.quoteSelection) private var quoteSelection
+
+    init(_ text: String, style: UIFont.TextStyle = .callout, color: Color = OW.text, bold: Bool = false,
+         plain: Bool = false, code: Bool = false, cursor: Bool = false, limit: Int? = nil) {
+        self.text = text
+        self.style = style
+        self.color = color
+        self.bold = bold
+        self.plain = plain
+        self.code = code
+        self.cursor = cursor
+        self.limit = limit
     }
 
-    private static func build(_ text: String) -> AttributedString {
-        var out = AttributedString()
-        for run in MarkdownParser.inlineRuns(text) {
+    @MainActor final class Coordinator: NSObject, UITextViewDelegate {
+        var quote: (@MainActor (String) -> Void)?
+
+        func textView(_ textView: UITextView, editMenuForTextInRanges ranges: [NSValue],
+                      suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard let quote, ranges.count == 1, let range = Range(ranges[0].rangeValue, in: textView.text) else { return nil }
+            let selected = String(textView.text[range])
+            guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let action = UIAction(title: tr("引用回复", "Quote reply"), image: UIImage(systemName: "quote.bubble")) { _ in
+                quote(selected)
+            }
+            return UIMenu(children: [action] + suggestedActions)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UITextView {
+        let v = UITextView()
+        v.delegate = context.coordinator
+        v.backgroundColor = .clear
+        v.isEditable = false
+        v.isSelectable = true
+        v.isScrollEnabled = false
+        v.textContainerInset = .zero
+        v.textContainer.lineFragmentPadding = 0
+        v.linkTextAttributes = [.foregroundColor: UIColor(OW.accent), .underlineStyle: NSUnderlineStyle.single.rawValue]
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return v
+    }
+
+    func updateUIView(_ v: UITextView, context: Context) {
+        _ = typeSize
+        context.coordinator.quote = quoteSelection
+        v.textContainer.maximumNumberOfLines = limit ?? 0
+        v.textContainer.lineBreakMode = limit == nil ? .byWordWrapping : .byTruncatingTail
+        let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: v.traitCollection)
+        let mono = UIFont.monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: v.traitCollection).pointSize, weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = style == .callout ? 5 : 2
+        let out = NSMutableAttributedString()
+        func add(_ value: String, strong: Bool = false, italic: Bool = false, literal: Bool = false, target: String? = nil) {
+            var traits = font.fontDescriptor.symbolicTraits
+            if strong || bold { traits.insert(.traitBold) }
+            if italic { traits.insert(.traitItalic) }
+            let descriptor = font.fontDescriptor.withSymbolicTraits(traits) ?? font.fontDescriptor
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: literal ? mono : UIFont(descriptor: descriptor, size: font.pointSize),
+                .foregroundColor: UIColor(color), .paragraphStyle: paragraph
+            ]
+            if literal && !code { attrs[.backgroundColor] = UIColor(OW.surface3) }
+            if let target, let url = URL(string: libraryURL(target, base: base)),
+               ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil { attrs[.link] = url }
+            out.append(NSAttributedString(string: value, attributes: attrs))
+        }
+        for run in code ? [.code(text)] : InlineCache.runs(text, plain: plain) {
             switch run {
-            case .text(let s):
-                out += AttributedString(s)
-            case .bold(let s):
-                var a = AttributedString(s); a.inlinePresentationIntent = .stronglyEmphasized; out += a
-            case .italic(let s):
-                var a = AttributedString(s); a.inlinePresentationIntent = .emphasized; out += a
-            case .code(let s):
-                var a = AttributedString(s)
-                a.font = .system(size: 13, design: .monospaced)
-                a.backgroundColor = OW.surface3
-                out += a
-            case .link(let t, let u):
-                var a = AttributedString(t)
-                a.link = URL(string: u)
-                a.foregroundColor = OW.accent
-                a.underlineStyle = .single
-                out += a
+            case .text(let t): add(t)
+            case .bold(let t): add(t, strong: true)
+            case .italic(let t): add(t, italic: true)
+            case .code(let t): add(t, literal: true)
+            case .link(let t, let url, let strong, let italic): add(t, strong: strong, italic: italic, target: url)
             }
         }
-        return out
+        if cursor { add(" ●") }
+        // 轮询重绘时不重置用户正在拖动的选区。
+        if !out.isEqual(to: v.attributedText) { v.attributedText = out }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        let width = proposal.width ?? 100_000
+        guard width > 0 else { return .zero }
+        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let natural = ceil(uiView.attributedText.size().width) + 1
+        return CGSize(width: min(width, natural), height: ceil(size.height))
+    }
+}
+
+@MainActor
+private enum InlineCache {
+    static var cache: [String: [InlineRun]] = [:]
+    static func runs(_ text: String, plain: Bool) -> [InlineRun] {
+        let key = (plain ? "p" : "m") + text
+        if let hit = cache[key] { return hit }
+        if cache.count > 600 { cache.removeAll(keepingCapacity: true) }
+        let runs = MarkdownParser.inlineRuns(text, plain: plain)
+        cache[key] = runs
+        return runs
     }
 }
 
@@ -88,17 +168,15 @@ struct MarkdownBlocks: View {
     private func blockView(_ block: MdBlock, cursor: Bool) -> some View {
         switch block {
         case .heading(let level, let text):
-            inlineText(text, cursor: cursor)
-                .font(level == 1 ? .owTitle : (level == 2 ? .owTitleM : .owTitleS))
-                .lineSpacing(4)
+            SelectableText(text, style: level == 1 ? .title3 : (level == 2 ? .headline : .subheadline), bold: true, cursor: cursor)
         case .paragraph(let text):
-            inlineText(text, cursor: cursor).messageBody()
+            SelectableText(text, cursor: cursor)
         case .code(let lang, let code):
             CodeBlock(lang: lang, code: code)
         case .quote(let lines):
             HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 1.5).fill(OW.outline).frame(width: 3)
-                inlineText(lines.joined(separator: "\n"), cursor: cursor).messageBody().foregroundStyle(OW.textDim)
+                SelectableText(lines.joined(separator: "\n"), color: OW.textDim, cursor: cursor)
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 2)
@@ -107,7 +185,7 @@ struct MarkdownBlocks: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { n, item in
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
                         Text(ordered ? "\(n + 1). " : "•  ").messageBody().foregroundStyle(OW.textDim)
-                        inlineText(item, cursor: cursor && n == items.count - 1).messageBody()
+                        SelectableText(item, cursor: cursor && n == items.count - 1)
                     }
                 }
             }
@@ -118,10 +196,7 @@ struct MarkdownBlocks: View {
         }
     }
 
-    private func inlineText(_ text: String, cursor: Bool) -> Text {
-        let t = Text(InlineCache.attributed(text))
-        return cursor ? Text("\(t)\(Text(" ●").foregroundStyle(OW.textDim))") : t
-    }
+
 }
 
 private extension MdBlock {
@@ -168,11 +243,7 @@ struct CodeBlock: View {
             .frame(height: 32)
             .background(OW.surface3)
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(.owMono)
-                    .lineSpacing(6)
-                    .padding(12)
-                    .textSelection(.enabled)
+                SelectableText(code, style: .footnote, code: true).padding(12)
             }
         }
         .background(OW.surface1)
@@ -190,8 +261,7 @@ struct MdTable: View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 6) {
                 ForEach(0..<cols, id: \.self) { c in
-                    Text(InlineCache.attributed(c < header.count ? header[c] : ""))
-                        .font(.system(size: 13, weight: .medium)).lineSpacing(2)
+                    SelectableText(c < header.count ? header[c] : "", style: .footnote, bold: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -201,8 +271,7 @@ struct MdTable: View {
                 Rectangle().fill(OW.outlineFaint).frame(height: 1)
                 HStack(alignment: .top, spacing: 6) {
                     ForEach(0..<cols, id: \.self) { c in
-                        Text(InlineCache.attributed(c < row.count ? row[c] : ""))
-                            .font(.owBodyS).lineSpacing(2)
+                        SelectableText(c < row.count ? row[c] : "", style: .footnote)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }

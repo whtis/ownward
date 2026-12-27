@@ -18,13 +18,14 @@ import { SessionRunnerBridgeStore, type BridgeCommand } from "./kernel/sessions/
 import type { SessionInput, SessionMutationResult } from "./kernel/sessions/contracts.ts";
 import type { AssistantMsg, RoleBrief } from "./assistant.ts";
 import { registerAgentTool, loadAgentTools, type ToolCaller } from "./agent-tool-registry.ts";
+import { wrapMessageQuote } from "./message-quote.ts";
 import { wrapRoleContext } from "./role-context.ts";
 import { extractShareTokensFromText, formatShareContextLines, hasShareContextEnvelope, wrapShareContext } from "./share-envelope.ts";
 import { DEDUPE_MS, MainError, appendLedger, grantAgentTools, guard, isWorkTask, newRequestId, readLedger, reportsBlock, serial, taskStatus, unreadReports, type MainRequest } from "./agent-mcp.ts";
 import { assistantName } from "./assistant-name.ts";
 import { isRoomsLabEnabled } from "./labs.ts";
 import { hiddenRoomTaskIds } from "./rooms/store.ts";
-import { SessionRepository } from "./sessions/repository.ts";
+import { SessionRepository, type SessionProviderId } from "./sessions/repository.ts";
 import { probeInstalledClis } from "./config/cli-probe.ts";
 import { providerDefaultsFromConfig, resolveEngineSpec, type DetectedClisInput } from "./engine-router.ts";
 import { registerRoleProposal, roleProposal, serialRoleProposal } from "./role-proposals.ts";
@@ -85,7 +86,7 @@ export interface OrgMainDeps {
   removeTask: (id: string) => void;
   updateTask: (id: string, patch: Partial<WorkTask>) => void;
   vaultRoot: () => string;
-  sessionOf: (taskId: string) => { id: string; nativeRef: string | null; cwd?: string } | null;
+  sessionOf: (taskId: string) => { id: string; nativeRef: string | null; cwd?: string; providerId?: SessionProviderId; model?: string; effort?: string } | null;
   cwdExists: (cwd: string) => boolean;
   /** providerId 可选：没给就按引擎缺省回退（生产 realDeps 恒取 roleEngineOf 的结果，注入测试可忽略） */
   createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" | "pi" }) => Promise<{ id: string }>;
@@ -110,7 +111,7 @@ const realDeps: OrgMainDeps = {
   removeTask: (id) => removeTask(id),
   updateTask: (id, patch) => { updateTask(id, patch); },
   vaultRoot: () => activeVault().root,
-  sessionOf: (taskId) => { const s = new SessionRepository(DATA).getByTaskId(taskId); return s ? { id: s.id, nativeRef: s.nativeRef ?? null, cwd: s.cwd } : null; },
+  sessionOf: (taskId) => { const s = new SessionRepository(DATA).getByTaskId(taskId); return s ? { id: s.id, nativeRef: s.nativeRef ?? null, cwd: s.cwd, providerId: s.providerId, model: s.model, effort: s.effort } : null; },
   cwdExists: (cwd) => { try { return !!cwd && statSync(cwd).isDirectory(); } catch { return false; } },
   createSession: async ({ taskId, cwd, model, effort, providerId }) => {
     const { createNewSessionService } = await import("./session-service.ts");
@@ -177,6 +178,22 @@ export function orgDraftDefault(): Pick<AssistantMsg, "engine" | "engineScope"> 
   const { providerId, model, effort } = defaultOrgSpec();
   if (shared.mode === `${providerId}-bg` && shared.model === model && shared.effort === effort) return {};
   return { engineScope: `default:${fmt(new Date(), "date")}`, engine: { provider: providerId, ...(model && { model }), ...(effort && { effort }) } };
+}
+
+/** 输入框只读预览。不能调用 ensureOrgMain（建任务、授权），也不能把预览值当成用户的显式选择。 */
+export function orgReplyEngine(turn?: OrgTurn): AssistantMsg["engine"] {
+  if (turn) {
+    const task = orgMainTask(deps.tasks(), turn);
+    if (task && !task.orgRetired) {
+      const session = deps.sessionOf(task.id);
+      if (session?.providerId) return { provider: session.providerId, model: session.model, effort: session.effort };
+      const provider = ORG_MAIN_PROVIDERS.find(p => task.mode === `${p}-bg`);
+      if (provider) return { provider, model: task.model, effort: task.effort };
+    }
+    if (turn.engine) return turn.engine;
+  }
+  const { providerId, model, effort } = defaultOrgSpec();
+  return { provider: providerId, model, effort };
 }
 
 // ---- 建主会话 ----
@@ -474,6 +491,9 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
     const first = start && all.find((m) => m.id === start.userMsgId);
     const startRoot = source?.orgCardKey?.startsWith("card:") ? orgCardThreadId(source.orgCardKey)
       : first?.isolated ? first.threadId || first.id : undefined;
+    if (user?.quote && (ownerRoot ?? startRoot ?? start?.threadId) !== user.threadId) {
+      throw new MainError("引用回复不能追加到其他事项的任务，请在对应会话操作。");
+    }
     if (user?.isolated) {
       const current = threadId || user.id;
       const owners = [ownerRoot, startRoot].filter(Boolean);
@@ -677,7 +697,7 @@ async function buildThreadHints(root: string, user: AssistantMsg | undefined, na
 export async function orgMainOutgoing(t: WorkTask, text: string, state: { nativeRef: string | null; busy: boolean }, root = DATA, instructions = orgMainInstructions, user?: AssistantMsg): Promise<{ text: string; commit: () => void }> {
   if (/^\/\S/.test(text.trim())) return { text, commit: () => {} };
   const hints = await buildThreadHints(root, user, state.nativeRef, state.busy);
-  const bodyText = `${hints.inline}${text}`;
+  const bodyText = `${hints.inline}${wrapMessageQuote(user?.quote)}${text}`;
   if (state.busy) return { text: bodyText, commit: () => {} };
   const name = assistantName(), body = instructions(name);
   const hash = new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 16);

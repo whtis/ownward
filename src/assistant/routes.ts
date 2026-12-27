@@ -6,14 +6,14 @@ export async function routeAssistant(req: Request, url: URL): Promise<Response |
   if (p !== "/api/assistant" && !p.startsWith("/api/assistant/")) return null;
 
   if (req.method === "GET" && p === "/api/assistant") {
-    const { assistantState, assistantControlState } = await import("../assistant.ts");
+    const { assistantState, assistantControlState, assistantReplyEngine } = await import("../assistant.ts");
     const threadId = url.searchParams.get("threadId")?.trim();
     if (threadId !== undefined && !threadId) return json({ ok: false, msg: "缺少话题 ID" }, 400);
     const limit = Math.min(500, Math.max(1, parseInt(url.searchParams.get("limit") || "200", 10) || 200));
     const state = assistantState(limit, undefined, threadId);
     if (threadId && !state.messages.length) return json({ ok: false, msg: "未找到这条会话" }, 404);
     const ids = threadId ? new Set(state.messages.map((m) => m.id)) : undefined;
-    return json({ ...state, ...await assistantControlState(ids) });
+    return json({ ...state, replyEngine: assistantReplyEngine(state.messages, threadId), ...await assistantControlState(ids) });
   }
   if (req.method === "POST" && p === "/api/assistant/control") {
     const body = await req.json().catch(() => null) as { action?: unknown; target?: unknown; confirm?: unknown } | null;
@@ -52,19 +52,21 @@ export async function routeAssistant(req: Request, url: URL): Promise<Response |
     const { assistantEngine } = await import("../assistant.ts");
     let engine;
     try { engine = assistantEngine(got.engine); } catch (e) { return json({ ok: false, msg: (e as Error).message }, 400); }
-    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; uploadScope?: unknown; answers?: unknown; threadId?: unknown; newThread?: unknown };
+    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; uploadScope?: unknown; answers?: unknown; threadId?: unknown; newThread?: unknown; quote?: unknown };
     if (body.newThread !== undefined && typeof body.newThread !== "boolean") return json({ ok: false, msg: "新建会话参数无效" }, 400);
     const { assistantImagesOf, assistantNew, assistantSend, assistantUploadsOf, isNewConversationCommand, textForSend } = await import("../assistant.ts");
     const uploadScope = typeof body.uploadScope === "string" && body.uploadScope.trim() ? body.uploadScope.trim() : undefined;
-    if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length) && !uploadScope) {
+    if (body.quote === undefined && isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length) && !uploadScope) {
       if (body.newThread || body.threadId) return json({ ok: false, msg: "请从会话列表新建会话" }, 400);
       const r = await assistantNew();
       return json(r, r.ok ? 200 : 409);
     }
-    const text = textForSend(typeof body.text === "string" ? body.text : "", typeof body.resendOf === "string" ? body.resendOf : undefined);
+    const input = typeof body.text === "string" ? body.text : "";
+    // 引用回复的正文一定是本次输入，不能命中旧客户端按截短正文猜测重发的兼容逻辑。
+    const text = body.quote === undefined ? textForSend(input, typeof body.resendOf === "string" ? body.resendOf : undefined) : input;
     const resendOf = typeof body.resendOf === "string" ? body.resendOf : undefined;
     const threadId = typeof body.threadId === "string" ? body.threadId : undefined;
-    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine, uploadScope, assistantUploadsOf(resendOf), body.newThread === true);
+    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine, uploadScope, assistantUploadsOf(resendOf), body.newThread === true, body.quote);
     if (r.ok && threadId) (await import("../work-items.ts")).clearManualUnread([`as:${threadId}`]);
     return json(r, r.ok ? 200 : 400);
   }

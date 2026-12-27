@@ -43,6 +43,35 @@ describe("mdHtml", () => {
     expect(xss).not.toContain(`onclick="alert`);
     expect(xss).toContain(`data-local-file="/tmp/a&quot;onclick=&quot;alert(1)"`);
   });
+  test("助手回答的绝对路径复用本地文件按钮，保留标题、行号、普通网址与 file://", () => {
+    const h = mdHtml([
+      "- [插件](/Users/dev/workspace/wechat-extension/)",
+      "[`报告`](/tmp/报告%20(2).md#L3-L8) · [网址](https://example.org/help)",
+      String.raw`[源码](C:\work\src\demo.ts#L8) · [旧链接](file:///tmp/old.md) · file:///tmp/log.txt`,
+    ].join("\n"), "交付文件");
+    expect([...h.matchAll(/data-local-file="([^"]+)"/g)].map(m => m[1])).toEqual([
+      "/Users/dev/workspace/wechat-extension", "/tmp/报告 (2).md", "C:/work/src/demo.ts", "/tmp/old.md", "/tmp/log.txt",
+    ]);
+    expect(h).toContain('<span class="nx-lf-name">报告</span>');
+    expect(h).toContain('data-local-line="3-8"');
+    expect(h).toContain('<a href="https://example.org/help" target="_blank" rel="noopener">网址</a>');
+    expect(h).not.toMatch(/data-file-purpose|href="(?:file:|\/)/);
+  });
+  test("绝对路径按钮只认回答里的显式本地目标，排除代码、站内地址、远程主机及非法路径", () => {
+    const link = "[文件](/tmp/demo.md)";
+    expect(mdHtml(link)).not.toContain("data-local-file");
+    for (const value of [
+      "/tmp/demo.md", "`" + link + "`", "```md\n" + link + "\n```",
+      ...["//host/share", "/%2Fhost/share", "/%5Cserver/file", "relative/a.txt", "../a.txt", "/tmp/%2e%2e/x",
+        "/tmp/a%00.md", "/tmp/%E2%80%AEfoo", "/api/work/items", "/share/code/example123", "/?tab=work",
+        "javascript:alert(1)", "data:text/html,hi"].map(p => "[标题](" + p + ")"),
+    ]) {
+      expect(mdHtml(value, "交付文件")).not.toMatch(/<button|<a /);
+    }
+    const escaped = mdHtml('[<img onerror=bad>](/tmp/a&quot;%22%20onclick=%22bad)', "交付文件");
+    expect(escaped).toContain('data-local-file="/tmp/a&amp;quot;&quot; onclick=&quot;bad"');
+    expect(escaped).not.toMatch(/<img|onclick="/);
+  });
   test("助手输出的 Codex 文件标记保留路径原文、文件名与顺序，兼容属性顺序和 Windows 路径", () => {
     const answer = [
       '**文档** :codex-file-citation{path="/Users/dev/文档/报告 (2)#3%20.docx" purpose="output"}',
@@ -93,7 +122,7 @@ describe("mdHtml", () => {
   });
   test("链接里的交付标记保留字面量，无嵌套按钮或内部占位符", () => {
     const tag = ':codex-file-citation{path="/tmp/<报告> (2).pdf" purpose="output"}';
-    for (const target of ["https://example.invalid", "file:///tmp/a_(1).md"]) {
+    for (const target of ["https://example.invalid", "file:///tmp/a_(1).md", "/tmp/a_(1).md"]) {
       for (const link of ["[" + tag + "](" + target + ")", "[链接](" + target + "/" + tag + ")"]) {
         const h = mdHtml(link, "交付文件");
         expect(h).toContain(esc(link));

@@ -10,6 +10,7 @@ export interface TurnEnd {
 }
 
 export interface DevMsg { role: "user" | "assistant" | "tool" | "system" | "thinking"; text: string; name?: string; ts: string; images?: string[]; /* /api/agent-image/... URL，agent 眼里的图 */
+  quote?: import("../../message-quote.ts").MessageQuote;
   /** 稳定工具调用 ID（AGY toolCallId / Claude tool_use_id / Codex item.id / Pi toolCallId），用于三端去重计数与关联结果 */
   callId?: string;
   /** 规范工具名（Bash / Read / Edit / apply_edits / $ …），出错行不再丢失工具身份 */

@@ -336,7 +336,7 @@ export class SessionHistory {
 // 信封（role-context.ts 角色记忆 / notice-envelope.ts 用户的决定）：只给 Provider 看，会话里各换成一行 system 提示——用户说的话保持原样
 const envelope=splitEnvelopes(normalized),said=envelope.rest;if(!said.trim()&&!images.length)continue;if(envelope.decisions?.length)inputs.push({role:"system",name:"decision",text:decisionsNotice(envelope.decisions),ts:command.acceptedAt});if(envelope.role)inputs.push({role:"system",name:"role",text:roleContextNotice(envelope.role),ts:command.acceptedAt});
 const shown=said;
-inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?`📎×${images.length}${shown?` ${shown}`:""}`:shown,ts:command.acceptedAt,...(images.length?{images}:{})});}state.messages=[...state.messages,...inputs].sort((a,b)=>(Date.parse(a.ts||"")||0)-(Date.parse(b.ts||"")||0));const resume=!s.archive&&s.nativeRef?resumeFor(s,s.nativeRef):null;Object.assign(state,{resume,fullAccess:s.access==="full-access"||s.access==="bypass"});
+inputs.push({role:"user",name:`command:${command.commandId}`,...(envelope.quote?{quote:envelope.quote}:{}),text:images.length?`📎×${images.length}${shown?` ${shown}`:""}`:shown,ts:command.acceptedAt,...(images.length?{images}:{})});}state.messages=[...state.messages,...inputs].sort((a,b)=>(Date.parse(a.ts||"")||0)-(Date.parse(b.ts||"")||0));const resume=!s.archive&&s.nativeRef?resumeFor(s,s.nativeRef):null;Object.assign(state,{resume,fullAccess:s.access==="full-access"||s.access==="bypass"});
     this.withRecordLease(s, state);
     this.stateCache.set(s.id, { signature, state: structuredClone(state) });
     if (events.length >= DISK_PROJECTION_MIN_EVENTS && state.turn !== "running") {

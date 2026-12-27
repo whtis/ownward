@@ -80,10 +80,10 @@ export function logApproveAll(taskId: string, requestId: string, remembered: Non
 // —— 审批策略（approval-policy.ts）：工作区里的常规动作 Kernel 直接答，合主干 / 发版 / 对外 / 外面 / 凭据才问人 ——
 export interface PolicyConfig { enabled: boolean; protectedBranches: string[]; selfPorts?: number[] }
 /** 不给默认参数：传 undefined 会掉进默认值读到运行环境的 config.json（测试在 dev 上吃到真配置就是这么挂的） */
-export function policyConfig(raw: any, selfPort?: unknown): PolicyConfig {
+export function policyConfig(raw: any, ...ports: unknown[]): PolicyConfig {
   const list = Array.isArray(raw?.protectedBranches) ? raw.protectedBranches.filter((b: unknown): b is string => typeof b === "string" && !!b.trim()) : [];
-  const port = Number(selfPort);
-  return { enabled: raw?.enabled === true, protectedBranches: list.length ? list : ["main", "master", "release", "release/*"], selfPorts: Number.isSafeInteger(port) && port > 0 && port !== 4517 ? [port, 4517] : [4517] };
+  const selfPorts = [...new Set([...ports.map(Number).filter(p => Number.isSafeInteger(p) && p > 0), 4517])];
+  return { enabled: raw?.enabled === true, protectedBranches: list.length ? list : ["main", "master", "release", "release/*"], selfPorts };
 }
 export interface PolicyLookups { branch(cwd: string): Promise<string | null>; prBase(cwd: string, pr: string): Promise<string | null> }
 const realLookups: PolicyLookups = {

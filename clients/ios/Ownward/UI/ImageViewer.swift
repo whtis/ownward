@@ -69,7 +69,7 @@ private struct SharedJPEG: Transferable {
     }
 }
 /// JPEG 以外（截图多是 PNG）或拿不到原始字节：导出 PNG。分享面板里就有「存储图像」——不用自己申请相册写权限
-private struct SharedImage: Transferable {
+struct SharedImage: Transferable {
     let image: UIImage
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .png) { item in

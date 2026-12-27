@@ -12,9 +12,11 @@
 // 这边只在 daemon 进程里跑，可以引任务表等重依赖。
 import type { WorkTask } from "./dispatch.ts";
 import { isLabEnabled, type LabFeatureId } from "./labs.ts";
+import { workflowFilesTool } from "./workflows/tools.ts";
 
 /** 带工具的会话种类：role-main = 角色主会话（kind: "role-main" 的任务）；org-main = Ownward 主会话（全局一条）；room-member = 协作室成员 */
-export type AgentSessionKind = "role-main" | "org-main" | "task" | "room-member";
+export type AgentSessionKind = "role-main" | "org-main" | "task" | "room-member" | "workflow";
+/** 允许插件注册的会话类型。工作流为封闭集合，不能加入通配插件授权。 */
 export const AGENT_SESSION_KINDS: readonly AgentSessionKind[] = ["role-main", "org-main", "task", "room-member"] as const;
 
 /** 调用者：由 /mcp/agent 按 token → session → 任务查出来，工具参数里没有「我是谁」 */
@@ -103,6 +105,7 @@ export function validateAgentToolSchema(toolName: string, schema: Record<string,
 
 /** 同名重复登记按后者为准（测试里会反复 import）。name 必须是 CLI 工具名允许的字符 */
 export function registerAgentTool(def: AgentToolDef): void {
+  if (def.kinds.includes("workflow") || def.name === workflowFilesTool.name) throw new Error("工作流工具不能动态注册");
   if (!/^[a-z][a-z0-9_]{1,63}$/.test(def.name)) throw new Error(`agent tool 名字不合法: ${def.name}`);
   if (!def.kinds.length) throw new Error(`agent tool ${def.name} 没有指定 kinds`);
   validateAgentToolSchema(def.name, def.inputSchema);
@@ -113,10 +116,14 @@ function isToolEnabled(def: AgentToolDef): boolean {
   return !def.lab || isLabEnabled(def.lab);
 }
 
-export function agentToolsFor(kind: AgentSessionKind): AgentToolDef[] { return [...registry.values()].filter((d) => d.kinds.includes(kind) && isToolEnabled(d)); }
+export function agentToolsFor(kind: AgentSessionKind): AgentToolDef[] {
+  if (kind === "workflow") return isToolEnabled(workflowFilesTool) ? [workflowFilesTool] : [];
+  return [...registry.values()].filter((d) => d.kinds.includes(kind) && isToolEnabled(d));
+}
 export function agentToolNamesFor(kind: AgentSessionKind): string[] { return agentToolsFor(kind).map((d) => d.name); }
 export function findAgentTool(name: unknown, kind: AgentSessionKind): AgentToolDef | undefined {
   if (typeof name !== "string") return undefined;
+  if (kind === "workflow") return agentToolsFor(kind).find((tool) => tool.name === name);
   const d = registry.get(name);
   return d && d.kinds.includes(kind) && isToolEnabled(d) ? d : undefined;
 }

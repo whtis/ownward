@@ -46,6 +46,7 @@ PROD_DAEMON_LABEL="${_STAGE_DAEMON_LABEL_OVERRIDE:-ai.ownward.v4.daemon}"
 PROD_RUNNER_LABEL="${_STAGE_RUNNER_LABEL_OVERRIDE:-ai.ownward.v4.runner}"
 STAGE_BUILD_IDENTITY=""
 STAGE_RUNNER_BUILD_IDENTITY=""
+WORKFLOW_INSTALL_LOG=""
 
 say()  { printf "\n== %s\n" "$1"; }
 ok()   { echo "   ✅ $1"; }
@@ -162,6 +163,9 @@ sync_dev_branch() {
     ref_sha="$(git -C "$PROD" rev-parse --verify "${ref}^{commit}" 2>/dev/null)" || fail "找不到分支或提交：$ref"
   fi
   git -C "$DEV" merge-base --is-ancestor HEAD "$master_sha" 2>/dev/null || has_unpromoted=1
+  if [ "$has_unpromoted" = 1 ] && [ "$reset_dev" = 0 ] && workflow_owns_preview; then
+    fail "dev 尚有未批准的工作流预览，不能合车。请等待本人放行，或用 --reset 独立验证其他分支"
+  fi
 
   if [ "$reset_dev" = 1 ] || [ "$has_unpromoted" = 0 ]; then
     if [ "$reset_dev" = 1 ] && [ "$has_unpromoted" = 1 ]; then
@@ -566,6 +570,19 @@ while :; do
   fi
 
   cd "\$PROD" || exit 1
+  if [[ "\$run_log" = */workflows/release/*/install.log ]]; then
+    # 等待 Runner 空闲期间可能已登记新一批发布。重新选取待办，不能用旧批准启动新版本。
+    [ "\$(read_rollout_field desiredCommit)" = "\$target_commit" ] || continue
+    expected="\$("\$BUN" -e 'console.log((await Bun.file(process.argv[1]).json()).candidate.commit)' "\$(dirname "\$run_log")/request.json" 2>/dev/null || true)"
+    before_head="\$(git -C "\$PROD" rev-parse HEAD 2>/dev/null || true)"
+    if [ -z "\$expected" ] || [ "\$expected" != "\$target_commit" ] || [ "\$before_head" != "\$expected" ] ||
+      [ "\$(git branch --show-current)" != master ] || ! git diff --quiet || ! git diff --cached --quiet; then
+      echo "[deferred-promote] approved commit no longer matches production, installation stopped" >> "\$run_log"
+      settle_rollout_logs 1 "" "\$run_log"
+      launchctl bootout "\$DOMAIN/\$LABEL" >/dev/null 2>&1 || true
+      exit 1
+    fi
+  fi
   if [ -n "\$install_args" ]; then
     # shellcheck disable=SC2086
     bash install.sh \$install_args >> "\$run_log" 2>&1
@@ -574,6 +591,11 @@ while :; do
   fi
   rc=\$?
   actual_head="\$(git -C "\$PROD" rev-parse HEAD 2>/dev/null || true)"
+  # 工作流只认独立回执，不能用 install.sh 的自由文本输出证明某个版本已上线。
+  if [[ "\$run_log" = */workflows/release/*/install.log ]]; then
+    printf '%s %s %s\n' "\$rc" "\$before_head" "\$actual_head" > "\$run_log.result.tmp" &&
+      mv "\$run_log.result.tmp" "\$run_log.result"
+  fi
   echo "INSTALL_EXIT \$rc" >> "\$run_log"
   settle_rollout_logs "\$rc" "\$actual_head" "\$run_log"
   if [ "\$rc" != "0" ]; then
@@ -621,8 +643,73 @@ EOF
   fi
 }
 
+# 供 src/workflows/release.ts 在子进程内调用。流程只发布已经逐项验收的提交；
+# master 有新改动时不自动合并，要求研发合入最新基线并重新自测、验收。
+workflow_owns_preview() {
+  local sha branch
+  [ -f "$STATE/workflow-preview" ] || return 1
+  read -r sha branch < "$STATE/workflow-preview" || return 1
+  [ -n "$sha" ] && [ "$sha" = "$(git -C "$DEV" rev-parse HEAD)" ] &&
+    [ "${1:-$branch}" = "$branch" ] && [ "${2-$sha}" = "$sha" ]
+}
+
+workflow_check_target() {
+  local wt="$1" branch="$2" sha="$3" base="$4" dirty
+  # 78 告知调度器改回研发，不能一直重试已经过期的提交。
+  [[ "$sha" =~ ^[a-f0-9]{40}([a-f0-9]{24})?$ ]] && [ "$branch" != master ] && [ "$branch" != dev ] &&
+    [ "$branch" = "$(git -C "$wt" branch --show-current)" ] &&
+    [ "$sha" = "$(git -C "$PROD" rev-parse --verify "refs/heads/$branch")" ] &&
+    [ "$sha" = "$(git -C "$wt" rev-parse HEAD)" ] &&
+    [ "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)" = "$PROD/.git" ] &&
+    [ "$(git -C "$DEV" rev-parse --path-format=absolute --git-common-dir)" = "$PROD/.git" ] ||
+    fail "研发分支、提交或工作树已变化，请重新验收" 78
+  dirty="$(git -C "$wt" status --porcelain)" && [ -z "$dirty" ] || fail "研发工作区不干净，不能发布" 78
+  [ "$base" = "$(git -C "$PROD" rev-parse refs/heads/master)" ] && [ "$base" != "$sha" ] &&
+    git -C "$PROD" merge-base --is-ancestor "$base" "$sha" ||
+    fail "生产基线已变化或无新增提交，请研发合入最新 master 后重新自测与验收" 78
+}
+
+workflow_preview() {
+  local wt="$1" branch="$2" sha="$3" job="$4" ref="$5" previous_branch="${6:-}" previous_sha="${7:-}" base
+  acquire_stage_lock "workflow-preview" 0
+  base="$(git -C "$PROD" rev-parse refs/heads/master)" || fail "无法读取 master"
+  workflow_check_target "$wt" "$branch" "$sha" "$base"
+  dev_clean || fail "dev 存在未提交改动，不能覆盖"
+  # 返工可能改从新基线开分支。仅允许覆盖同分支或本任务账本记下的上一轮完整版本。
+  git -C "$DEV" merge-base --is-ancestor HEAD "$base" || workflow_owns_preview "$branch" ||
+    { [ -n "$previous_branch" ] && workflow_owns_preview "$previous_branch" "$previous_sha"; } ||
+    fail "dev 有其他未发布的预览，请先处理原预览后重试。必要时由本人用 own stage --reset 独立验证其他分支"
+  printf '%s %s\n' "$sha" "$branch" > "$STATE/workflow-preview.tmp" &&
+    mv "$STATE/workflow-preview.tmp" "$STATE/workflow-preview" || fail "登记工作流预览失败"
+  git -C "$DEV" reset --keep "$sha" || fail "无法切换到已验收提交"
+  verify_dev_locked "$ref" "" 0
+  workflow_check_target "$wt" "$branch" "$sha" "$base"
+  [ "$(git -C "$DEV" rev-parse HEAD)" = "$sha" ] && cp "$STATE/passed.json" "$job/candidate.json" ||
+    fail "候选版本发生变化或预发布回执缺失"
+}
+
+workflow_promote() {
+  local wt="$1" branch="$2" sha="$3" job="$4" expected="$5" base="$6" build="$7" runner="$8"
+  acquire_stage_lock "workflow-promote" 0
+  workflow_check_target "$wt" "$branch" "$sha" "$base"
+  workflow_owns_preview "$branch" && [ "$(git -C "$DEV" rev-parse HEAD)" = "$sha" ] &&
+    "$BUN" -e '
+      const p = await Bun.file(process.argv[1]).json(), a = JSON.parse(process.argv[2]);
+      const same = ["commit","masterBase","ref","buildIdentity","runnerBuildIdentity","at","url"].every(k => a[k] && p[k] === a[k]);
+      process.exit(same && p.skipVerify === false && p.with === "" ? 0 : 1);
+    ' "$STATE/passed.json" "$expected" || fail "候选版本或验证回执已过期，请重新预发布"
+  [ "$(compute_build_identity)" = "$build" ] && [ "$(compute_runner_build_identity)" = "$runner" ] ||
+    fail "预发布构建指纹已变化，请重新验证"
+  WORKFLOW_INSTALL_LOG="$job/install.log"
+  promote_locked "$wt" "$branch" "$sha" "$base"
+}
+
 promote_locked() {
   local repair=0 keep_staging=0 install_args=""
+  if [ -n "$WORKFLOW_INSTALL_LOG" ]; then
+    local workflow_wt="$1" workflow_branch="$2" workflow_sha="$3" workflow_base="$4"
+    shift 4
+  fi
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --keep-staging) keep_staging=1; shift ;;
@@ -635,6 +722,17 @@ promote_locked() {
 
   local head passed
   head="$(git -C "$DEV" rev-parse HEAD)"
+  if [ -z "$WORKFLOW_INSTALL_LOG" ] && workflow_owns_preview && ! git -C "$PROD" merge-base --is-ancestor "$head" master; then
+    fail "该预发布版本等待工作流放行，请从对应审批卡确认"
+  fi
+  # 即使尚未生成预览或 dev 已有后续合并，也不能把待审批提交搭普通发布带上生产。
+  if [ -z "$WORKFLOW_INSTALL_LOG" ]; then
+    local pending_workflow
+    pending_workflow="$(git -C "$PROD" log -1 --format=%H --extended-regexp \
+      --grep='^Ownward-Workflow: [a-f0-9-]{36}$' "refs/heads/master..$head" --)" ||
+      fail "无法核对工作流提交，未发布"
+    [ -z "$pending_workflow" ] || fail "包含未放行的工作流提交 ${pending_workflow}，请从对应审批卡确认"
+  fi
   passed="$("$BUN" -e 'try{console.log(JSON.parse(await Bun.file(process.argv[1]).text()).commit||"")}catch{}' "$STATE/passed.json" 2>/dev/null || true)"
   [ -n "$passed" ] || fail "没有预发布通过的记录：先跑 own stage"
   [ "$passed" = "$head" ] || fail "dev 现在是 ${head:0:8}，预发布通过的是 ${passed:0:8}：请重新预发布当前提交"
@@ -646,6 +744,12 @@ promote_locked() {
   git -C "$PROD" merge-base --is-ancestor master "$head" || fail "生产 master 在预发布期间有了新提交：请重跑 own stage --ship 合并验证后再发布"
   (cd "$PROD" && bash "$SELF_ROOT/scripts/pre-push" --check-commit "$head") || fail "配置备份历史检查未通过，未合入或推送"
 
+  # 即使工作流排队、预推检查期间分支被外部工具修改，也不把旧确认用于新提交。
+  if [ -n "$WORKFLOW_INSTALL_LOG" ]; then
+    workflow_check_target "$workflow_wt" "$workflow_branch" "$workflow_sha" "$workflow_base"
+    [ "$head" = "$workflow_sha" ] && [ "$(git -C "$DEV" rev-parse HEAD)" = "$head" ] ||
+      fail "候选版本在发布检查期间已变化，请重新验收"
+  fi
   say "1/3 合入生产 master 并 push"
   git -C "$PROD" merge --ff-only "$head" >/dev/null || fail "master 快进合入 dev 失败"
   ok "master @ $(git -C "$PROD" log --oneline -1)"
@@ -658,6 +762,12 @@ promote_locked() {
   fi
 
   local log="$STATE/install-$(date +%Y%m%d-%H%M%S)-$$.log"
+  if [ -n "$WORKFLOW_INSTALL_LOG" ]; then
+    # 专属日志让重启后的工作流能区分「已移交」与「实际安装成功」。
+    schedule_deferred_install "$install_args" "$keep_staging" "$WORKFLOW_INSTALL_LOG" "$head"
+    ok "已移交独立 launchd 任务 ai.ownward.staging.promote：等待生产生效"
+    return 0
+  fi
   local needs_runner_restart=1
   if [ "$repair" = 0 ] && ! prod_runner_needs_restart; then
     needs_runner_restart=0

@@ -5,7 +5,7 @@ import { isWithin } from "./path-within.ts";
 import { roleWorkspaceRoot } from "./role-workspace.ts";
 import { writeFileAtomic } from "./fs-durable.ts";
 import { basename, join } from "path";
-import { DATA, ROOT, cfg, ensureDir, expandHome, fmt, log, run } from "./util.ts";
+import { DATA, ROOT, cfg, dashboardPort, ensureDir, expandHome, fmt, log, run } from "./util.ts";
 import { readRunJournalStrictIndexed, reduceRuns } from "./runs/repository.ts";
 import { RunnerCommandJournal } from "./runner/journals.ts";
 import { SessionRunnerBridgeStore } from "./kernel/sessions/bridge-store.ts";
@@ -84,6 +84,7 @@ export interface WorkTask {
   lastCompactCtx?: number;
   modelInput?: boolean;   // 收到过模型写的话（不可撤销）：t.task 和收割条目不算人的决策证据（红线 4）
   automation?: { occurrenceId: string; ruleId: string; scope: import("./paths.ts").Scope; sessionId?: string; commandId?: string; runId?: string };
+  workflowAttemptId?: string; // 流程首次派发前写入，重启按此标识找回，不重复执行
   comparisonId?: string; // 同题双方案，只有选中的任务可交付
   dispatchQueueId?: string; // 看板队列稳定身份，在 Runner 提交前写入，供重启对账
   shiftRunId?: string;    // 本次 Shift 派发的唯一标识，供进程退出后找回首轮任务
@@ -157,6 +158,7 @@ export function runnerTaskPatch(run:ReturnType<typeof reduceRuns>[number]):Parti
 export function commitTaskPatchesAt(dataRoot:string,patches:Map<string,Partial<WorkTask>>,guards:Map<string,{commandId:string;runId:string}>=new Map()):Set<string>{const applied=new Set<string>();if(!patches.size)return applied;mutateTasksAt(dataRoot,latest=>{for(const task of latest){const patch=patches.get(task.id);if(!patch)continue;const guard=guards.get(task.id);if(guard&&(task.commandId||task.runId)&&(task.commandId!==guard.commandId||task.runId!==guard.runId))continue;Object.assign(task,patch);applied.add(task.id);}return latest;});return applied;}
 
 export interface WorkOptions {
+  workflow?: { id: string; base: string; resumeDir?: string; resumeBranch?: string };
   comparison?: { id: string; base: string }; // 只经服务端内部参数传入
   delegation?: WorkTask["delegation"];
   /** 内部协作任务：非 Git 来源也使用任务级 cwd，避免同角色并发互覆临时产物。 */
@@ -238,6 +240,15 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     || opts.permission !== "safe" || bound.role || opts.extraDirs?.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(opts.comparison.base))) {
     throw new Error("双方案需要指定引擎、安全权限和独立工作树");
   }
+  const wf = opts.workflow;
+  if (wf && (!opts.roomId || !opts.roomSeat || !opts.bg || !opts.worktree || opts.permission !== "safe"
+    || !opts.model || opts.model !== resolved.model || provider !== opts.provider || !["claude","codex","agy"].includes(provider)
+    || dir !== requestedDir || (bound.role?.id ?? "none") !== opts.role
+    || (bound.role && (bound.role.scope !== opts.confirmedScope || (bound.scope !== undefined && bound.scope !== opts.confirmedScope)))
+    || opts.extraDirs?.length || opts.comparison || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(wf.base)
+    || (opts.roomSeat === "dev" ? !!opts.checkoutRef : opts.checkoutRef !== wf.base || !!wf.resumeDir))) {
+    throw new Error("工作流派发身份、权限或模型不一致");
+  }
   const model = resolved.model;
   const effort = resolved.effort;
   const mode: WorkTask["mode"] = opts.bg ? (`${provider}-bg` as WorkTask["mode"]) : "terminal";
@@ -252,7 +263,13 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
   let cwd = dir;
   let branch: string | undefined;
   let baseNote = "";
-  if (useWorktree) {
+  if (wf?.resumeDir) {
+    cwd = realpathSync(wf.resumeDir);
+    branch = wf.resumeBranch;
+    const current = await run(["git", "-C", cwd, "branch", "--show-current"]);
+    if (!branch?.startsWith("ownward/") || current.code || current.stdout.trim() !== branch || cwd === dir
+      || !isWithin(realpathSync(expandHome(cfg.dispatch.worktreeRoot)), cwd)) throw new Error("研发工作树已变化");
+  } else if (useWorktree) {
     const wtRoot = expandHome(cfg.dispatch.worktreeRoot);
     ensureDir(wtRoot);
     cwd = join(wtRoot, `${project}-${id}`);
@@ -264,7 +281,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
       // 从多领域仓库拆出来的角色从 origin 默认分支开（为什么只有它们见 worktree-base.ts）
       const base = bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir) ? await remoteWorktreeBase(dir) : null;
       baseNote = base?.note ?? "";
-      const r = await run(worktreeAddArgs(dir, cwd, branch, opts.comparison?.base ?? base?.ref ?? null), { timeoutMs: 60_000 });
+      const r = await run(worktreeAddArgs(dir, cwd, branch, wf?.base ?? opts.comparison?.base ?? base?.ref ?? null), { timeoutMs: 60_000 });
       if (r.code !== 0) throw new Error(`worktree 创建失败: ${r.stderr.slice(0, 300)}`);
     }
   } else if (bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir)) {
@@ -296,10 +313,13 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     }
   } catch { /* 非 git 仓库/空仓库：无基线，飞行记录按 git 状态标注 */ }
 
+  if (wf && (startHead !== wf.base || cwd === dir || (opts.roomSeat === "dev" && !branch))) {
+    throw new Error("流程工作树检出与指定提交不符");
+  }
   if (opts.comparison && (startHead !== opts.comparison.base || cwd === dir || !branch)) {
     throw new Error("工作树基线不一致，未启动引擎");
   }
-  const prKeys = (await import("./pr-watch.ts")).prKeysInText(task);
+  const prKeys = wf ? [] : (await import("./pr-watch.ts")).prKeysInText(task);
   const t: WorkTask = {
     id, project, projectDir: dir, cwd, branch, task, mode, kind: opts.kind,
     model, effort, startHead, gitIdentity,
@@ -317,6 +337,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
     ...(opts.delegation ? { delegation: opts.delegation } : {}),
     ...(opts.roomId ? { roomId: opts.roomId, ...(opts.roomSeat ? { roomSeat: opts.roomSeat } : {}) } : {}),
+    ...(wf ? { workflowAttemptId: wf.id, modelInput: true, title: task.split("。", 1)[0].slice(0, 80) } : {}),
     ...(opts.comparison ? { comparisonId: opts.comparison.id } : {}),
     ...(opts.dispatchQueueId ? { dispatchQueueId: opts.dispatchQueueId } : {}),
     ...(opts.shiftJobId ? { shiftJobId: opts.shiftJobId, ...(opts.shiftRunId ? { shiftRunId: opts.shiftRunId } : {}) } : {}),
@@ -347,14 +368,14 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     const access = opts.permission === "bypass" || (opts.permission === undefined && cfg.architecture?.allowFullAccess === true) ? "full-access" : "workspace";
     const sessions = createNewSessionService(roots);
     try {
-      const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model, effort }, { roots, access });
-      if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && t.roleId && !t.kind && !t.verticalId) {
+      const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model, effort, ...(wf ? { workflowAttemptId: wf.id } : {}) }, { roots, access });
+      if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && (t.roleId || wf) && !t.kind && !t.verticalId) {
         const { loadAgentTools } = await import("./agent-tool-registry.ts"), { grantAgentTools } = await import("./agent-mcp.ts");
         await loadAgentTools();
-        grantAgentTools(session.id, DATA, false, { kind: t.roomId ? "room-member" : "task" });
+        grantAgentTools(session.id, DATA, !!wf, { kind: wf ? "workflow" : t.roomId ? "room-member" : "task", workflowAttemptId: wf?.id });
       }
       const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接（默认凭码访问，返回 #code= 带码直达链接可一步免输打开；修改本任务已有分享时默认传原 share_id 原地更新复用原链接与访问码，仅明确要求另出一版时新建；回复时附带直达链接并注明版本或可见性，凭码一并附访问码与有效期），读取原资料使用准确路径。\n\n` : "";
-      const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
+      const accepted = await sessions.send(session.id, { text: (wf ? "" : bound.context) + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` }, wf?.id);
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
     } catch (error: any) {
@@ -380,7 +401,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
   // 任务在 Runner submit 前已 durable 登记；这里不能再用旧快照整对象回写，
   // 否则极快的 terminal event 可能刚投影出的 endedAt/exitCode 会被覆盖。
   log(`work dispatched: [${t.id}] ${project} (${mode}${branch ? ", " + branch : ""})${t.roleId ? ` · 角色 ${t.roleId}${bound.created ? "（新建）" : ""}` : ""}`);
-  titleFor(id, task).catch(() => {});   // 异步补精炼标题，不阻塞派发
+  if (!wf) titleFor(id, task).catch(() => {});   // 异步补精炼标题，不阻塞派发
   return t;
 }
 
@@ -526,7 +547,7 @@ export function buildWindowsTerminalPowerShellCommand(
 }
 
 async function launchTerminal(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string } | undefined, roleContextFile?: string, role?: RoleEngineFields | null) {
-  const port = cfg.dashboard?.port || 4517;
+  const port = dashboardPort();
   if (process.platform === "win32") {
     const psCmd = buildWindowsTerminalPowerShellCommand(cwd, task, taskId, launch, port, roleContextFile, role);
     if (Bun.which("wt") || Bun.which("wt.exe")) {
@@ -554,9 +575,10 @@ function shq(s: string): string {
 /** 分叉会话：新开一个任务，带着原任务会话的完整上下文与配置继续；原任务照常可用。
  *  沿用原任务的 cwd（常是同一个 worktree）——两个 agent 会改同一棵树，界面上提示过；
  *  新任务不跑首轮，等用户在新会话里发第一句才真正分叉原生会话。 */
-export async function forkTask(originTaskId: string): Promise<WorkTask> {
+export async function forkTask(originTaskId: string, inheritCodexServiceTier?: "priority" | "default"): Promise<WorkTask> {
   const origin = loadTasks().find((x) => x.id === originTaskId);
   if (!origin) throw new Error("原任务不存在");
+  if (origin.workflowAttemptId) throw new Error("流程节点不能分叉");
   if (!origin.engine || origin.mode === "terminal") throw new Error("只有后台引擎会话能分叉");
   const { SessionRepository } = await import("./sessions/repository.ts");
   const session = new SessionRepository(DATA).getByTaskId(originTaskId);
@@ -578,7 +600,7 @@ export async function forkTask(originTaskId: string): Promise<WorkTask> {
   };
   addTask(t);
   const roots = [session.cwd, ...(session.extraDirs ?? []), ...(session.providerHome ? [session.providerHome] : [])];
-  try { await (await import("./session-service.ts")).createNewSessionService(roots).fork(originTaskId, { taskId: id }, { roots, access: session.access ?? "workspace" }); }
+  try { await (await import("./session-service.ts")).createNewSessionService(roots).fork(originTaskId, { taskId: id, inheritCodexServiceTier }, { roots, access: session.access ?? "workspace" }); }
   catch (error) { removeTask(id); throw error; }
   log(`session forked: [${originTaskId}] → [${id}] ${origin.project}`);
   return t;

@@ -121,16 +121,14 @@ chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs" "$DATA_ROOT/secrets"
 if [ "$BUNDLED" = 1 ] || [ "$(ownward_realpath "$CONFIG_ROOT")" = "$(ownward_realpath "$(pwd)")" ]; then
   mkdir -p "$CONFIG_ROOT/prompts"
   if [ ! -f "$CONFIG_ROOT/config.json" ]; then
-    OWNER_NAME=""
     VAULT_ROOT="~/Documents/ownward-vault"
     if [ "$BUNDLED" = 1 ]; then VAULT_ROOT="~/.ownward/vault"; fi
     if [ -t 0 ]; then
-      read -r -p "$(msg "What should Ownward call you? (used in notifications and drafts; optional)" "你的称呼（通知/文档草稿里怎么称呼你，可留空）"): " OWNER_NAME || true
       read -r -p "$(msg "Vault directory for work logs and notes (press Enter for ${VAULT_ROOT})" "vault 目录（工作日志与笔记落盘处，回车用默认 ${VAULT_ROOT}）"): " V || true
       [ -n "${V:-}" ] && VAULT_ROOT="$V"
     fi
-    OWNWARD_INSTALL_CONFIG="$CONFIG_ROOT/config.json" OWNWARD_BUNDLED="$BUNDLED" OWNER_NAME="$OWNER_NAME" VAULT_ROOT="$VAULT_ROOT" bun -e '
-      const cfg = { owner: { name: process.env.OWNER_NAME || "" }, vault: { root: process.env.VAULT_ROOT || "~/Documents/ownward-vault" } };
+    OWNWARD_INSTALL_CONFIG="$CONFIG_ROOT/config.json" OWNWARD_BUNDLED="$BUNDLED" VAULT_ROOT="$VAULT_ROOT" bun -e '
+      const cfg = { vault: { root: process.env.VAULT_ROOT || "~/Documents/ownward-vault" } };
       if (process.env.OWNWARD_BUNDLED === "1") Object.assign(cfg, { architecture: { allowedRoots: [] } });
       await Bun.write(process.env.OWNWARD_INSTALL_CONFIG, JSON.stringify(cfg, null, 2) + "\n");
     '
@@ -140,7 +138,13 @@ if [ "$BUNDLED" = 1 ] || [ "$(ownward_realpath "$CONFIG_ROOT")" = "$(ownward_rea
   fi
   bun scripts/config-bootstrap.ts "$CONFIG_ROOT/config.json" "$(pwd)" >/dev/null
   if [ ! -f "$CONFIG_ROOT/prompts/owner.md" ]; then
-    NAME_LINE="$(grep -o '"name": *"[^"]*"' "$CONFIG_ROOT/config.json" 2>/dev/null | head -1 | sed 's/.*: *"\(.*\)"/\1/' || true)"
+    NAME_LINE="$(OWNWARD_INSTALL_CONFIG="$CONFIG_ROOT/config.json" bun -e '
+      const name = (await Bun.file(process.env.OWNWARD_INSTALL_CONFIG).json()).owner?.name;
+      if (typeof name === "string") process.stdout.write(name);
+    ' 2>/dev/null || true)"
+    if [ -t 0 ] && [ -z "$NAME_LINE" ]; then
+      read -r -p "$(msg "Name for your owner profile (optional)" "个人画像里的称呼（可留空）"): " NAME_LINE || true
+    fi
     cat > "$CONFIG_ROOT/prompts/owner.md" <<EOF
 # Owner 画像（个人，不进 git）
 

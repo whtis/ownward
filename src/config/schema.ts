@@ -4,7 +4,10 @@ export type SettingTier = "public" | "advanced" | "internal";
 export type SettingValueType = "object" | "array" | "string" | "number" | "boolean";
 export type SettingRisk = "low" | "high" | "critical";
 
+export type SettingEffect = "hot" | "next-session" | "next-fork" | "reconnect" | "restart";
+
 export interface SettingLeafMetadata {
+  effect: SettingEffect;
   editable: boolean;
   sensitive: boolean;
   restart: "hot" | "restart";
@@ -25,7 +28,6 @@ export interface SettingsSchema {
 }
 
 const TIERS: Record<string, SettingTier> = {
-  owner: "public",
   timezone: "public",
   lang: "public",
   quietHours: "public",
@@ -63,9 +65,16 @@ function valueType(value: unknown): SettingValueType {
 
 const INTERNAL_PATH = /^(?:\/connectors\/lark\/eventKeys$|\/providers\/[^/]+\/version$)/;
 const ADVANCED_PATH = /^(?:\/dashboard\/|\/triage\/|\/llm\/|\/dispatch\/|\/roles\/|\/watchdog\/|\/engine\/|\/providers\/|\/architecture\/)/;
-const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$|\/share\/root$)/;
-const RESTART_REQUIRED_PATH = /^\/dashboard\/(?:port|listen)$/;
-const SENSITIVE_PATH = /(?:password|secret|token|api[-_]?key|credential)/i;
+const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/mcpServers$|^\/providers\/[^/]+\/enabled$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$|\/share\/root$)/;
+/** 配置文件热重载不等于运行中的进程重新构造了适配器、路径常量或定时器。 */
+export function settingEffect(path: string): SettingEffect {
+  if (/^\/(?:dashboard\/(?:port|listen)|providers\/[^/]+\/(?:enabled|command|idleTtlMs|mcpServers)|vault\/(?:root|workRemoteMatch|workRemoteExclude)|triage\/intervalMin|heartbeat\/intervalMin|dispatch\/watchSec)$/.test(path)) return "restart";
+  if (path.startsWith("/connectors/")) return "reconnect";
+  if (path === "/providers/codex/fork") return "next-fork";
+  if (/^\/(?:providers\/[^/]+\/(?:defaultModel|defaultEffort|serviceTier)|activeEngine\/.+|dispatch\/defaults\/.+|assistant\/(?:provider|model))$/.test(path)) return "next-session";
+  return "hot";
+}
+const SENSITIVE_PATH = /(?:\/command$|\/mcpServers$|password|secret|token|api[-_]?key|credential)/i;
 
 function leafTier(path: string, inherited: SettingTier): SettingTier {
   if (INTERNAL_PATH.test(path)) return "internal";
@@ -85,7 +94,8 @@ function node(value: unknown, tier: SettingTier, path = ""): SettingSchemaNode {
   const metadata: SettingLeafMetadata | undefined = !leaf ? undefined : {
     editable: resolvedTier !== "internal",
     sensitive: SENSITIVE_PATH.test(path),
-    restart: RESTART_REQUIRED_PATH.test(path) ? "restart" : "hot",
+    restart: settingEffect(path) === "restart" ? "restart" : "hot",
+    effect: settingEffect(path),
     risk: resolvedTier === "internal" ? "critical" : HIGH_RISK_PATH.test(path) ? "high" : "low",
   };
   return { type, tier: resolvedTier, default: structuredClone(value), ...(children ? { children } : {}), ...(metadata ? { metadata } : {}) };

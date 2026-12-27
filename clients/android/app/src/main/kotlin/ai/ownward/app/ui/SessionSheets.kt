@@ -4,7 +4,6 @@ import ai.ownward.app.data.AgentState
 import ai.ownward.app.data.ApprovalRuleView
 import ai.ownward.app.data.Decision
 import ai.ownward.app.data.OwnwardClient
-import ai.ownward.app.data.ProvidersUsage
 import ai.ownward.app.data.ProviderUsage
 import ai.ownward.app.data.RepoStatus
 import ai.ownward.app.data.TurnSummary
@@ -81,7 +80,9 @@ fun SessionDrawerSheet(
     state: AgentState?,
     detail: WorkItemDetailLite?,
     segs: List<Segment>,
-    usage: ProvidersUsage?,
+    quota: ComposerQuota?,
+    forkBlocked: String?,
+    onFork: () -> Unit,
     allowFullAccess: Boolean,
     timezone: String?,
     initialTab: SessionSheetTab,
@@ -222,11 +223,12 @@ fun SessionDrawerSheet(
                     },
                 )
                 SessionSheetTab.TASK -> TaskInfoSheetBody(
-                    client = client,
                     state = state,
                     detail = detail,
                     taskId = taskId,
-                    usage = usage,
+                    quota = quota,
+                    forkBlocked = forkBlocked,
+                    onFork = onFork,
                     allowFullAccess = allowFullAccess,
                     timezone = timezone,
                     infoRules = infoRules,
@@ -728,11 +730,12 @@ private fun DiffFileCard(file: DiffFile, onQuote: (String) -> Unit) {
 /* ---------------- 任务页（原 InfoSheet 整合） ---------------- */
 @Composable
 private fun TaskInfoSheetBody(
-    client: OwnwardClient,
     state: AgentState?,
     detail: WorkItemDetailLite?,
     taskId: String,
-    usage: ProvidersUsage?,
+    quota: ComposerQuota?,
+    forkBlocked: String?,
+    onFork: () -> Unit,
     allowFullAccess: Boolean,
     timezone: String?,
     infoRules: List<ApprovalRuleView>?,
@@ -750,9 +753,7 @@ private fun TaskInfoSheetBody(
         return
     }
     val clipboard = LocalClipboardManager.current
-    val currentProvider = agentProvider(state)
-    val providerUsage = usage?.forProvider(currentProvider)
-    val quotaText = usageLabel(providerUsage)
+    val providerUsage = quota?.usage
     val who = detail?.card?.let { whoName(it) }.orEmpty()
     val started = detail?.card?.startedAt ?: detail?.item?.startedAt
 
@@ -785,19 +786,17 @@ private fun TaskInfoSheetBody(
             val total = it.total ?: ((it.input ?: 0) + (it.output ?: 0))
             SheetKvRow("Token", "%.1fk".format(total / 1000.0))
         }
-        if (currentProvider == "agy") {
-            var text by remember(client) { mutableStateOf<String?>(null) }
-            Poller(key = client) {
-                val next = runCatching { client.agyUsage() }.getOrNull()
-                text = if (next == null) tr("额度刷新失败", "Quota refresh failed") else agyUsageLabel(next.forProvider("agy"))
-                60_000L
+        if (quota != null) {
+            val agy = quota.engine == "AGY"
+            val quotaText = when {
+                providerUsage?.windows.isNullOrEmpty() -> quota.notice.orEmpty()
+                agy -> agyUsageLabel(providerUsage)
+                else -> usageLabel(providerUsage).orEmpty()
             }
-            SheetKvRow(tr("AGY 额度", "AGY quota"), text ?: tr("加载中…", "Loading…"))
-        } else if (quotaText != null) {
             SheetKvRow(
-                tr("订阅额度", "Quota"),
+                if (agy) tr("AGY 额度", "AGY quota") else tr("订阅额度", "Quota"),
                 quotaText,
-                valueColor = when (usageSeverity(providerUsage)) {
+                valueColor = when (if (agy) 0 else usageSeverity(providerUsage)) {
                     2 -> ownwardColors.Danger
                     1 -> ownwardColors.Warn
                     else -> MaterialTheme.colorScheme.onSurface
@@ -820,6 +819,13 @@ private fun TaskInfoSheetBody(
                     "observing" -> Button(onClick = { onSetControl("take") }) { Text(tr("接管输入", "Take over input")) }
                 }
             }
+        }
+
+        OutlinedButton(onClick = onFork, enabled = forkBlocked == null, modifier = Modifier.fillMaxWidth()) {
+            Text(tr("分叉", "Fork"))
+        }
+        forkBlocked?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
         // 审批档位 + 记住的规则 + 最近 10 条已决定
@@ -897,24 +903,15 @@ fun agyUsageLabel(usage: ProviderUsage?, now: Long = System.currentTimeMillis())
     when (usage?.status) {
         "sign_in" -> return tr("请检查 agy 登录", "Check agy sign-in")
         "rate_limited" -> return tr("查询限频，稍后重试", "Rate limited. Try later")
+        "disabled" -> return tr("未启用", "Disabled")
         "failed" -> return tr("额度刷新失败", "Quota refresh failed")
         "unsupported" -> return tr("请检查 agy 版本和登录方式", "Check agy version and sign-in method")
         "ok" -> Unit
         else -> return tr("暂无额度数据", "No quota data")
     }
-    val lines = usage.windows.mapNotNull { w ->
-        val group = w.group?.takeIf { it == "Gemini" || it == "Claude/GPT" } ?: return@mapNotNull null
-        val percent = w.percent?.takeIf { it in 0.0..100.0 } ?: return@mapNotNull null
-        if (w.seconds != 604800L && w.seconds != 18000L) return@mapNotNull null
-        if (w.resetsAt != null && (runCatching { java.time.Instant.parse(w.resetsAt).toEpochMilli() }.getOrNull() ?: 0) <= now) return@mapNotNull null
+    val lines = validWindows(usage, agy = true, now).map { w ->
         val eta = usageEta(w.resetsAt, now)
-        val pct = when {
-            percent > 0 && percent < 1 -> "<1"
-            percent > 99 && percent < 100 -> ">99"
-            else -> Math.round(percent).toString()
-        }
-        val window = if (w.seconds == 604800L) tr("周", "Week") else "5h"
-        "$group · $window $pct%" + (if (eta.isEmpty()) "" else tr("，$eta 后重置", ", resets in $eta"))
+        "${w.group} · ${w.windowText()}" + (if (eta.isEmpty()) "" else tr("，$eta 后重置", ", resets in $eta"))
     }
     if (lines.isEmpty()) return tr("暂无额度数据", "No quota data")
     val updated = usage.fetchedAt?.let { " · " + timeAgoIso(it) }.orEmpty()

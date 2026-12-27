@@ -2,11 +2,13 @@
 // 这里锁的是"入参没到落盘层之前就该被拦下"的部分——尤其是破坏性动作的 body 校验：
 // 归档接口以前 `b?.archived !== false` 会把空 body / 坏 JSON 当成"归档吧"，
 // 用户是从列表里少了个角色才发现的，属于典型的"猜了一个方向还报成功"。
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import * as cli from "./config/cli-probe.ts";
 import { createRole, getRole, useVaultForTest } from "./roles.ts";
+import { cfg } from "./util.ts";
 import { handleWorkbench } from "./workbench.ts";
 
 const roots: string[] = [];
@@ -141,6 +143,50 @@ describe("Role 路由的状态码映射", () => {
 });
 
 describe("GET /api/roles 的客户端能力字段", () => {
+  test("列表和详情共用自动档路由，缺少角色 CLI 时预览派发默认值，保留原角色偏好", async () => {
+    freshVault();
+    createRole({ id: "dev", name: "研发", engine: "codex", draftEngine: { provider: "pi" } });
+    createRole({ id: "review", name: "评审", engine: "claude", model: "opus" });
+    const onlyClaude = cli.probeInstalledClis({
+      config: { providers: { "claude-code": { command: [process.execPath] } } }, pathEnv: "", extraDirs: [],
+    });
+    const probe = spyOn(cli, "probeInstalledClis").mockReturnValue(onlyClaude);
+    const saved = { activeEngine: cfg.activeEngine, dispatch: cfg.dispatch };
+    try {
+      cfg.activeEngine = { provider: "agy" };
+      cfg.dispatch = { ...cfg.dispatch, defaults: { provider: "claude", model: "sonnet", effort: "high" } };
+      const list = await call("GET", "/api/roles");
+      expect(probe).toHaveBeenCalledTimes(1);
+      const byId = Object.fromEntries(list.body.roles.map((r: any) => [r.id, r]));
+      const expected = { provider: "claude", model: "sonnet", effort: "high" };
+      expect(byId.dev.engine).toBe("codex");
+      expect(byId.dev.draftEngine).toEqual(expected);
+      expect(byId.review.draftEngine).toEqual({ ...expected, model: "opus" });
+      expect((await call("GET", "/api/roles/dev")).body.role.draftEngine).toEqual(expected);
+      expect(getRole("dev")).not.toHaveProperty("draftEngine");
+      await call("POST", "/api/roles/dev/archive", { archived: true });
+      expect((await call("GET", "/api/roles/dev")).body.role).not.toHaveProperty("draftEngine");
+    } finally {
+      probe.mockRestore();
+      Object.assign(cfg, saved);
+    }
+  });
+
+  test("无法解析派发配置时仍能查看角色，省略预览字段", async () => {
+    freshVault();
+    createRole({ id: "dev", name: "研发" });
+    const saved = cfg.dispatch;
+    try {
+      cfg.dispatch = { ...saved, defaults: { provider: "unknown" } };
+      const list = await call("GET", "/api/roles");
+      expect(list.body.roles[0].id).toBe("dev");
+      expect(list.body.roles[0]).not.toHaveProperty("draftEngine");
+      expect((await call("GET", "/api/roles/dev")).body.role).not.toHaveProperty("draftEngine");
+    } finally {
+      cfg.dispatch = saved;
+    }
+  });
+
   test("声明 /api/work 收 role 键（手机端据此决定画不画「角色」那一节、发不发 role）", async () => {
     freshVault();
     const r = await call("GET", "/api/roles");
