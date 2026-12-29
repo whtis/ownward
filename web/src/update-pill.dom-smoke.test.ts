@@ -188,7 +188,10 @@ test("远程 macOS 客户端模式：远端 build 变更仍展示刷新界面胶
       daemonState.value = { version: "4.8.1", build: "ddd444555666" } as any;
       await sleep(10);
     });
-    expect(root.querySelector('[data-kind="web-reload"]')?.textContent).toContain("刷新界面");
+    const reload = root.querySelector('[data-kind="web-reload"] [data-act="web-reload-update"]')!;
+    expect(reload.querySelector(".nx-upd-label")?.textContent).toBe("远端已更新");
+    expect(reload.querySelector(".nx-upd-refresh")?.textContent).toBe("刷新界面");
+    expect(reload.getAttribute("aria-label")).toBe("远端已更新 · 刷新界面");
 
     // 远端客户端自身收到 ready 更新包时，展开 Popover 不应提示「中断后台任务」
     await act(async () => {

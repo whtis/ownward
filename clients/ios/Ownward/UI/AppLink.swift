@@ -39,7 +39,7 @@ enum Route: Hashable, Sendable {
     case larkChat(id: String, name: String)         // 来源 → 一个飞书会话（只读）
     case justSentAssistant(String)                  // 仅由当前草稿发送成功后替换进入，不可通过深链伪造
     case assistant(focus: String?)                  // 主助手页；focus = 定位到哪一问（ask 卡 as:<id> 的 id）
-    case draft(NewTarget)                           // ＋ 新建选了主助手 / 角色：草稿态（头部 + 输入框）
+    case draft(NewTarget, text: String = "")                           // ＋ 新建选了主助手 / 角色：草稿态（头部 + 输入框）
     case notes                                      // 更多 → 笔记库
     case noteDetail(String)                         // 笔记库 → 单篇阅读/编辑
     case roleHub(String)                            // 角色主页（进行中 / 历史 / 记忆 / 续聊与新派）

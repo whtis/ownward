@@ -403,6 +403,10 @@ private fun MainShell(
                             composable("assistant") {
                                 ChatInboxScreen(
                                     state = chats,
+                                    onConsult = { draft ->
+                                        nav.navigate("draft?target=assistant&name=" + navEnc(chats.work.assistantName))
+                                        nav.currentBackStackEntry?.savedStateHandle?.set("consult", draft)
+                                    },
                                     pendingSessionIds = pendingSessionIds,
                                     onNew = { showNewSheet = true },
                                     onOpen = { navigateAppRoute(AppRoute.Item(it, "chat")) },
@@ -593,6 +597,7 @@ private fun MainShell(
                                 val target = entry.arguments?.getString("target") ?: "assistant"
                                 DraftScreen(
                                     client = client,
+                                    initialText = remember(entry) { entry.savedStateHandle.remove<String>("consult").orEmpty() },
                                     target = target,
                                     name = entry.arguments?.getString("name") ?: "Ownward",
                                     sub = entry.arguments?.getString("sub").orEmpty(),

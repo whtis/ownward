@@ -262,15 +262,17 @@ export function reconcileArchivedThreads(input: {
   return out;
 }
 
-/** 判定一组关联任务/协作室中是否存在正在运行或有待处理请求（非失败）的条目，存在则返回其 ID 阻止归档。 */
-async function findActiveLinkedWork(
+/** 对一批会话共用一次看板与索引检查。单卡遇到活跃关联即拒绝，多选只跳过命中的归档目标。 */
+async function activeArchiveTargets(
   taskIds: readonly string[],
   roomIds: readonly string[],
   tasksById: ReadonlyMap<string, WorkTask>,
   roomByTask: ReadonlyMap<string, Room>,
   root: string,
-): Promise<string | null> {
-  if (!taskIds.length && !roomIds.length) return null;
+  batch = false,
+): Promise<Set<string>> {
+  const blocked = new Set<string>();
+  if (!taskIds.length && !roomIds.length) return blocked;
   const taskSet = new Set(taskIds);
   const roomSet = new Set(roomIds);
 
@@ -278,13 +280,13 @@ async function findActiveLinkedWork(
   for (const rid of roomSet) {
     const room = getRoom(rid, root);
     if (room && (room.status === "running" || room.status === "ready_to_deliver" || room.status === "halted")) {
-      return `room:${rid}`;
+      blocked.add(`room:${rid}`);
     }
   }
   for (const tid of taskSet) {
     const room = roomByTask.get(tid);
     if (room && (room.status === "running" || room.status === "ready_to_deliver" || room.status === "halted")) {
-      return `room:${room.id}`;
+      blocked.add(tid);
     }
   }
 
@@ -293,20 +295,35 @@ async function findActiveLinkedWork(
   if (root === DATA) {
     try {
       const snap = await workItemsSnapshot({ fresh: true });
+      // 编排助手和协作室的审批可能挂在隐藏席位上，按已知的归属行保护。
+      if (batch) {
+        const { approvalService, resolveDecisionNotifyTarget } = await import("./kernel/approval/service.ts");
+        const pending = approvalService().list({ state: "pending" });
+        for (const d of pending) {
+          const target = await resolveDecisionNotifyTarget(d, root, tasksById);
+          blocked.add(target.itemId);
+        }
+      }
       for (const it of snap.items) {
         const sid = it.links?.sessionId || it.id;
         const hitTask = taskSet.has(it.id) || taskSet.has(sid);
         const hitRoom = Boolean(it.room && roomSet.has(it.room.id));
-        if (!hitTask && !hitRoom) continue;
+        const parent = it.collaboration?.rootTaskId;
+        if (!hitTask && !hitRoom && !(batch && parent && taskSet.has(parent))) continue;
         if (hitTask) { checkedOnBoard.add(it.id); checkedOnBoard.add(sid); }
-        if (it.column === "running") return it.id;
-        if (it.pending > 0) return it.id;
-        if (it.column === "needs-you" && !it.failed) return it.id;
-        if (it.room && (it.room.status === "running" || it.room.status === "ready_to_deliver" || it.room.status === "halted")) {
-          return it.id;
+        if (it.column === "running" || it.pending > 0 || (it.column === "needs-you" && (batch || !it.failed))
+            || (batch && ((it.failed && !it.seen) || it.collaboration?.running || it.collaboration?.needsAttention || blocked.has(it.id)))
+            || (it.room && (it.room.status === "running" || it.room.status === "ready_to_deliver" || it.room.status === "halted"))) {
+          blocked.add(it.id);
+          blocked.add(sid);
+          if (it.room) blocked.add(`room:${it.room.id}`);
+          if (parent) blocked.add(parent);
         }
       }
-    } catch { /* 回退到底层任务与索引检查 */ }
+    } catch (error) {
+      // 批量操作不能在无法核对待办的情况下继续，旧的单卡路径仍可回退到索引。
+      if (batch) throw error;
+    }
   }
 
   // 3) 独立 dataRoot（测试）或不在 3 天看板窗口内的任务：检查派生索引 / legacy 文件 / tasks.json
@@ -318,7 +335,8 @@ async function findActiveLinkedWork(
     }
   }
   for (const tid of taskSet) {
-    if (checkedOnBoard.has(tid)) continue;
+    // 多选即便有看板记录也要复核索引，最近会话的快照可能还没反映刚发起的续跑。
+    if (!batch && checkedOnBoard.has(tid)) continue;
     const t = tasksById.get(tid);
     if (!t || t.kind === "role-main") continue;
     const row = idxByTask.get(tid);
@@ -326,22 +344,23 @@ async function findActiveLinkedWork(
       const state = row.kind === "legacy"
         ? normalizeLegacySessionState(t, { turn: row.turn, pending: row.pending })
         : { turn: row.turn, pending: row.pending };
-      if (state.pending.length > 0 || state.turn === "running") return tid;
+      if (state.pending.length > 0 || state.turn === "running") blocked.add(tid);
       continue;
     }
+    if (checkedOnBoard.has(tid)) continue;
     const legacyFile = join(root, "tasks", `${tid}.session.json`);
     if (existsSync(legacyFile)) {
       try {
         const s = JSON.parse(readFileSync(legacyFile, "utf8"));
         const state = normalizeLegacySessionState(t, s);
-        if (state.pending.length > 0 || state.turn === "running") return tid;
+        if (state.pending.length > 0 || state.turn === "running") blocked.add(tid);
         continue;
       } catch { /* ignore */ }
     }
-    if (t.status === "running" && !t.uncertain) return tid;
+    if (t.status === "running" && !t.uncertain) blocked.add(tid);
   }
 
-  return null;
+  return blocked;
 }
 
 export interface SyncThreadArchiveResult {
@@ -360,7 +379,10 @@ export interface SyncThreadArchiveResult {
 export async function syncArchiveThread(
   threadId: string,
   archived: boolean,
-  opts: { root?: string; taskIds?: readonly string[]; roomIds?: readonly string[]; skipNotify?: boolean } = {},
+  opts: {
+    root?: string; taskIds?: readonly string[]; roomIds?: readonly string[]; skipNotify?: boolean;
+    batch?: { blocked: ReadonlySet<string>; archivedThreads: Readonly<Record<string, string>> };
+  } = {},
 ): Promise<SyncThreadArchiveResult> {
   const root = opts.root ?? DATA;
   const rawId = String(threadId || "").trim();
@@ -381,8 +403,16 @@ export async function syncArchiveThread(
   const linkedRoomIds = [...new Set(linkedTasks.map((tid) => roomByTask.get(tid)?.id).filter((x): x is string => !!x))];
 
   if (archived) {
-    const activeId = await findActiveLinkedWork(linkedTasks, linkedRoomIds, tasksById, roomByTask, root);
-    if (activeId) {
+    if (opts.batch) {
+      const prior = opts.batch.archivedThreads[rootId];
+      const group = links.groupsByThread.get(rootId);
+      if (!group || (prior && (!group.lastTs || group.lastTs <= prior))) {
+        return { ok: false, status: 409, threadId: rootId, archived: true, syncedTaskIds: [], syncedRoomIds: [], msg: "该会话已归档或不存在" };
+      }
+    }
+    const active = await activeArchiveTargets(linkedTasks, linkedRoomIds, tasksById, roomByTask, root);
+    if (active.size || linkedTasks.some((tid) => opts.batch?.blocked.has(tid))
+        || linkedRoomIds.some((rid) => opts.batch?.blocked.has(`room:${rid}`))) {
       return {
         ok: false,
         status: 409,
@@ -490,6 +520,7 @@ export async function syncMainCardsForTasks(
   taskIds: readonly string[],
   archived: boolean,
   root = DATA,
+  undoThreads?: readonly string[],
 ): Promise<string[]> {
   const uniqueTasks = [...new Set(taskIds.filter(Boolean))];
   if (!uniqueTasks.length) return [];
@@ -511,7 +542,10 @@ export async function syncMainCardsForTasks(
   const syncedThreadIds: string[] = [];
 
   if (!archived) {
+    // 批量撤销按归档回执取交集。空数组表示没有联动主卡，未传则沿用主动恢复的行为。
+    const allowed = undoThreads && new Set(undoThreads);
     for (const threadId of candidateThreads) {
+      if (allowed && !allowed.has(threadId)) continue;
       if (!(threadId in archivedThreadsMap)) continue;
       const res = A.setThreadArchived(threadId, false, root);
       if (res.ok) syncedThreadIds.push(threadId);
@@ -576,6 +610,7 @@ export async function syncArchiveSessions(
   rawIds: readonly string[],
   restore: boolean,
   root = DATA,
+  opts: { skipActive?: boolean; threadIds?: readonly string[]; taskIds?: readonly string[]; roomIds?: readonly string[] } = {},
 ): Promise<SyncSessionsArchiveResult> {
   const targetIds = [...new Set(rawIds.map((x) => x.trim()).filter(Boolean))];
   if (!targetIds.length) {
@@ -614,11 +649,28 @@ export async function syncArchiveSessions(
   const syncedRoomIds: string[] = [];
   let firstError: { status: number; errorCode?: string; msg: string } | null = null;
 
+  const guarded = !restore && opts.skipActive;
+  const blocked = guarded ? await activeArchiveTargets(
+    targetIds.filter((id) => !id.startsWith("room:")),
+    targetIds.filter((id) => id.startsWith("room:")).map((id) => id.slice(5)),
+    tasksById, readRoomsByTask(root), root, true,
+  ) : null;
+  const archivedThreads = guarded && targetIds.some((id) => id.startsWith("as:"))
+    ? (await import("./assistant.ts")).assistantSearchHistory(root).archivedThreads : {};
   for (const id of targetIds) {
+    // 角色长期会话在看板上按问分行，不能因勾选某一问就归档整条会话。
+    if (guarded && tasksById.get(id)?.kind === "role-main") continue;
+    if (blocked?.has(id)) {
+      firstError ??= { status: 409, errorCode: "SESSION_ACTIVE", msg: "会话正在进行中或有待处理事项，已跳过归档" };
+      continue;
+    }
     if (id.startsWith("as:")) {
       const key = id.slice(3).trim();
       if (!key) continue;
-      const r = await syncArchiveThread(key, !restore, { root, skipNotify: true });
+      const r = await syncArchiveThread(key, !restore, {
+        root, skipNotify: true, taskIds: opts.taskIds, roomIds: opts.roomIds,
+        batch: blocked ? { blocked, archivedThreads } : undefined,
+      });
       if (r.ok) {
         processed.push(id);
         for (const tid of r.syncedTaskIds) if (!syncedTaskIds.includes(tid)) syncedTaskIds.push(tid);
@@ -632,6 +684,7 @@ export async function syncArchiveSessions(
       if (!roomsEnabled) continue;
       const roomId = id.slice("room:".length).trim();
       if (!roomId || !isValidRoomId(roomId)) continue;
+      if (guarded && getRoom(roomId, root)?.archived) continue;
       const updated = roomEngine?.setRoomArchived(roomId, !restore, root);
       if (!updated) continue;
       if (!restore) {
@@ -646,6 +699,7 @@ export async function syncArchiveSessions(
       restoreSession(id, root);
     } else {
       const lastAt = taskLastAtMs(tasksById.get(id), indexLastAts, id);
+      if (guarded && isArchived(id, lastAt, root)) continue;
       archiveSession(id, Math.max(nowMs, lastAt), root);
       unpinSession("task", id, root);
       clearManualUnread([id], root);
@@ -668,7 +722,7 @@ export async function syncArchiveSessions(
   }
 
   if (touchedTaskIds.length) {
-    const syncedThreads = await syncMainCardsForTasks(touchedTaskIds, !restore, root);
+    const syncedThreads = await syncMainCardsForTasks(touchedTaskIds, !restore, root, opts.threadIds);
     for (const th of syncedThreads) if (!syncedThreadIds.includes(th)) syncedThreadIds.push(th);
   }
 

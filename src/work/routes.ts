@@ -505,13 +505,32 @@ export async function routeWork(req: Request, url: URL): Promise<Response | null
     const assistantArchived = assistantState().archivedThreads ?? readArchivedThreads();
     return json({ ok: true, archived: archivedSessions(), assistantArchived, roomsArchived });
   }
-  if (req.method === "POST" && p === "/api/sessions/archive") {
-    const body = await req.json().catch(() => ({})) as { id?: unknown; ids?: unknown; restore?: unknown };
+  // 旧工作台会忽略 skipActive 和撤销范围。新客户端用独立路径，让旧服务拒绝而非静默执行。
+  const batchArchive = p === "/api/sessions/archive-batch";
+  if (req.method === "POST" && (batchArchive || p === "/api/sessions/archive")) {
+    const body = await req.json().catch(() => ({})) as {
+      id?: unknown; ids?: unknown; restore?: unknown; skipActive?: unknown; threadIds?: unknown; taskIds?: unknown; roomIds?: unknown;
+    };
+    const validIds = (ids: unknown): ids is string[] =>
+      Array.isArray(ids) && ids.every(id => typeof id === "string" && !!id.trim());
+    if (!body || (batchArchive && (
+      !validIds(body.ids) || !body.ids.length || body.ids.length > 200
+      || (body.restore !== undefined && typeof body.restore !== "boolean")
+      || (body.restore === true
+        ? !validIds(body.taskIds) || !validIds(body.roomIds) || !validIds(body.threadIds)
+        : body.skipActive !== true)
+    ))) return json({ ok: false, msg: "请核对批量归档的会话与撤销范围" }, 400);
     const rawIds = Array.isArray(body.ids)
       ? body.ids.filter((x): x is string => typeof x === "string" && !!x.trim()).slice(0, 200)
       : (typeof body.id === "string" && body.id.trim() ? [body.id.trim()] : []);
     const { syncArchiveSessions } = await import("../archive-sync.ts");
-    const r = await syncArchiveSessions(rawIds, body.restore === true);
+    const undoIds = (ids: unknown) => Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string" && !!id.trim()) : undefined;
+    const r = await syncArchiveSessions(rawIds, body.restore === true, DATA, {
+      skipActive: body.skipActive === true,
+      threadIds: batchArchive ? undoIds(body.threadIds) : undefined,
+      taskIds: undoIds(body.taskIds),
+      roomIds: undoIds(body.roomIds),
+    });
     const { status, ...payload } = r;
     return json(payload, status);
   }

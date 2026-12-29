@@ -4,8 +4,9 @@
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postJSON } from "./api.ts";
+import { usesIntegratedFooter } from "./desktop-bridge.ts";
 import type { EngineTuple, EngineTuplePickerProps } from "./EngineTuplePicker.tsx";
-import { t } from "./i18n.ts";
+import { lang, t } from "./i18n.ts";
 import { toastImportError } from "./lazy.tsx";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
@@ -70,10 +71,11 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
   const title = activeProvider
     ? t("派发默认引擎：{0}（点击切换）", tupleText)
     : t("派发默认引擎：跟随角色（点击切换）");
+  const integrated = !slim && usesIntegratedFooter();
 
   return (
     <div class="nx-default-engine" ref={rowRef}>
-      {!slim && <span>{t("派发默认引擎")}</span>}
+      {!slim && !integrated && <span>{t("派发默认引擎")}</span>}
       <button
         type="button"
         class={slim ? "nx-rail-engine" : "nx-sb-engine"}
@@ -84,6 +86,13 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
         aria-expanded={open ? "true" : "false"}
         onClick={() => setOpen((v) => !v)}
       >
+        {integrated && <>
+          <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">
+            <rect x="4" y="4" width="12" height="12" rx="2.2" />
+            <path d="M7 2v2m6-2v2m5 3h-2m2 6h-2m-3 5v-2m-6 2v-2m-5-3h2M2 7h2M8 8h4v4H8z" />
+          </svg>
+          <span class="nx-nav-label">{lang === "en" ? t("默认引擎") : t("派发默认引擎")}</span>
+        </>}
         <span class={slim ? "nx-rail-engine-val" : "nx-sb-engine-v"}>{shortLabel}</span>
         <span class="nx-sb-engine-chev" aria-hidden="true">▾</span>
       </button>

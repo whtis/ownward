@@ -32,10 +32,13 @@ export const shareGroupMode = signal<"flat" | "duplicates">("flat");
 export const selectedShareId = signal<string | null>(null);
 export const mobileShareView = signal<"list" | "detail">("list");
 
+let requestSeq = 0;
 export async function loadShares(): Promise<void> {
+  const seq = ++requestSeq;
   sharesLoading.value = true;
   try {
-    const r = await getJSON<{ ok?: boolean; shares?: ShareAdminItem[]; counts?: ShareListCounts }>("/api/shares?includeExpired=1");
+    const r = await getJSON<{ ok?: boolean; shares?: ShareAdminItem[]; counts?: ShareListCounts }>("/api/shares?includeExpired=1&includeArchived=1");
+    if (seq !== requestSeq) return;
     const list = Array.isArray(r.shares) ? r.shares : [];
     batch(() => {
       shares.value = list;
@@ -44,12 +47,13 @@ export async function loadShares(): Promise<void> {
       sharesLoaded.value = true;
     });
   } catch (e) {
+    if (seq !== requestSeq) return;
     batch(() => {
       sharesError.value = (e as ApiError).message || String(e);
       sharesLoaded.value = true;
     });
   } finally {
-    sharesLoading.value = false;
+    if (seq === requestSeq) sharesLoading.value = false;
   }
 }
 
@@ -87,44 +91,34 @@ export async function rollbackShareItem(
   return res;
 }
 
-export async function deleteShareItem(id: string): Promise<PostResult<{ msg?: string }>> {
-  const res = await postResult<{ msg?: string }>(`/api/shares/${encodeURIComponent(id)}`, undefined, "DELETE");
-  if (res.ok) {
-    const next = shares.value.filter((x) => x.token !== id);
-    batch(() => {
-      shares.value = next;
-      shareCounts.value = computeShareCounts(next);
-      if (selectedShareId.value === id) selectedShareId.value = next[0]?.token ?? null;
-    });
-  }
-  return res;
-}
+export type ShareAction = "archive" | "restore" | "delete";
 
-export async function batchDeleteShareItems(
-  ids: readonly string[],
-): Promise<PostResult<{ deletedIds: string[]; notFoundIds: string[]; freedBytes: number; msg?: string }>> {
-  const res = await postResult<{ deletedIds: string[]; notFoundIds: string[]; freedBytes: number; msg?: string }>(
-    "/api/shares/batch-delete",
-    { ids: [...ids] },
-    "POST",
+export async function organizeShareItems(action: ShareAction, rows: readonly ShareAdminItem[]) {
+  const items = rows.map(({ token, stateTag }) => ({ id: token, stateTag }));
+  const res = await postResult<{ count: number; tags?: Record<string, string>; cleanupFailedCount?: number }>(
+    "/api/shares/organize", { action, items },
   );
-  if (res.ok) {
-    const delSet = new Set(res.deletedIds ?? []);
-    if (delSet.size > 0) {
-      const next = shares.value.filter((x) => !delSet.has(x.token));
-      batch(() => {
-        shares.value = next;
-        shareCounts.value = computeShareCounts(next);
-        if (selectedShareId.value && delSet.has(selectedShareId.value)) {
-          selectedShareId.value = next[0]?.token ?? null;
-        }
-      });
-    }
+  if (!res.ok) {
+    if (res.status === 409 || !res.status) await loadShares();
+    return res;
   }
+  // 延迟返回的刷新请求不应将刚整理完的分享重新写回旧列表。
+  requestSeq++;
+  const ids = new Set(items.map(x => x.id));
+  const next = action === "delete"
+    ? shares.value.filter(x => !ids.has(x.token))
+    : shares.value.map(x => ids.has(x.token)
+      ? { ...x, archived: action === "archive", stateTag: res.tags![x.token]! } : x);
+  batch(() => {
+    sharesLoading.value = false;
+    shares.value = next;
+    shareCounts.value = computeShareCounts(next);
+  });
   return res;
 }
 
 export function resetSharesStore(): void {
+  requestSeq++;
   batch(() => {
     shares.value = [];
     shareCounts.value = { total: 0, active: 0, expired: 0, private: 0, passcode: 0, link: 0 };

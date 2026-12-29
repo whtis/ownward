@@ -25,7 +25,7 @@ import { topLayer } from "../a11y.ts";
 import type { WorkItem } from "../types.ts";
 import { paneKind } from "../new/route-kinds.ts";
 import { keyboardPick } from "../new/picker-open.ts";
-import { SidebarGroups } from "../work/SidebarGroups.tsx";
+import type { SidebarGroups as MobileGroups } from "../work/SidebarGroups.tsx";
 import { bucketOf, composeTarget, headlineOf } from "../work/list-model.ts";
 import { RoleRow } from "./RoleRow.tsx";
 import { WorkspaceChromeContext, type WorkspaceChrome } from "./chrome-context.ts";
@@ -36,6 +36,9 @@ import { archivedReady, isArchivedNow, loadArchivedIndex, loadRoleEntry, roleRec
 import type { MattersPanelProps } from "./MattersPanel.tsx";
 import type { RoleSessionsResponse } from "./types.ts";
 
+// 桌面有自己的 SidebarMatters，只有窄屏才需要按状态分组的手机列表。
+const SidebarGroups = lazyPage<Parameters<typeof MobileGroups>[0]>(
+  () => import("../work/SidebarGroups.tsx").then(m => m.SidebarGroups), { inline: true });
 const RoleChat = lazyPage<Parameters<typeof RoleChatPane>[0]>(() => import("./RoleChat.tsx").then((module) => module.RoleChat));
 const wideSidebar = () => typeof matchMedia === "function" && matchMedia("(min-width: 1100px)").matches;
 /** 最近记录只在「人打开一件事 / 归档」时写一次：跟着快捷切换那块按需加载，不占首屏。 */
@@ -340,7 +343,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey, deskto
         </div>
         <div class="nx-list-scroll nx-rw-work-scroll" role="tabpanel" id="nx-rw-pane-matters" aria-labelledby="nx-rw-tab-matters" hidden={sidebarTab !== "matters"} ref={sidebarScroll} onScroll={(e) => { lastSidebarTop.current = e.currentTarget.scrollTop; }}>
           <SidebarGroups item={item} selected={r.item} onItem={(it) => openFromSidebar(it.id, ownerOf(it.id, it) || UNASSIGNED)}
-            savedGroups={mobileGroups} />
+            active={sidebarVisible && sidebarTab === "matters"} savedGroups={mobileGroups} />
         </div>
         <div class="nx-list-scroll" role="tabpanel" id="nx-rw-pane-observe" aria-labelledby="nx-rw-tab-observe" hidden={sidebarTab !== "observe"}>
           <ObserveSidebar selected={r.item} visible={sidebarVisible && sidebarTab === "observe"} onOpen={(id) => openFromSidebar(id, ASSISTANT)} />

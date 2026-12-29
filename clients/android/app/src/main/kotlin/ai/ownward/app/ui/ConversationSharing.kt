@@ -42,7 +42,8 @@ internal fun visibleShareLine(viewport: Rect, rows: List<Pair<ShareLine, Rect>>)
         if (rect.isEmpty) null else line to rect.height
     }.maxByOrNull { it.second }?.first
 
-private class ChatActions(val open: (ShareLine) -> Unit) {
+private class ChatActions(val preview: (ShareLine, String?) -> Unit) {
+    fun open(line: ShareLine) = preview(line, null)
     // LazyColumn 会预排屏外行，不能只看是否在组合树里。
     val bodies = mutableMapOf<ShareLine, LayoutCoordinates>()
     var viewport: LayoutCoordinates? = null
@@ -74,13 +75,13 @@ internal fun ConversationSharing(
     var draft by remember { mutableStateOf<ShareDraft?>(null) }
     var busy by remember { mutableStateOf(false) }
     val actions = remember {
-        ChatActions { origin ->
+        ChatActions { origin, selection ->
             if (draft == null && !busy) {
                 busy = true
                 val lines = snapshot()
                 scope.launch {
                     try {
-                        draft = withContext(Dispatchers.Default) { shareDraft(lines, origin) }
+                        draft = withContext(Dispatchers.Default) { shareDraft(lines, origin, selection) }
                         if (draft == null) Toast.makeText(context, tr("消息已变化，请重新选择", "Message changed, try again"), Toast.LENGTH_SHORT).show()
                     } finally { busy = false }
                 }
@@ -95,7 +96,7 @@ internal fun ConversationSharing(
         CompositionLocalProvider(LocalChatActions provides actions, LocalQuoteAction provides pick) { content() }
     }
     if (Build.VERSION.SDK_INT >= 34 && listen && draft == null && !busy) {
-        CaptureEffect { actions.visible()?.let(actions.open) }
+        CaptureEffect { actions.visible()?.let(actions::open) }
     }
     draft?.let { SharePreview(it) { draft = null } }
 }
@@ -165,8 +166,13 @@ internal fun MessageBody(
     Column(modifier, horizontalAlignment = if (line?.user == true) Alignment.End else Alignment.Start) {
         // 引文预览位于选区与分享截图范围外，再次引用只会拿到本条正文。
         if (sentQuote != null) QuotePreview(sentQuote)
-        if (source != null && quote != null) key(source) {
-            QuoteSelection(onQuote = { selected -> quote(source, selected) }) {
+        val quoteEnabled = source != null && quote != null
+        val shareEnabled = actions != null && share != null
+        if (quoteEnabled || shareEnabled) key(source, share) {
+            QuoteSelection(
+                onQuote = if (quoteEnabled) { selected -> quote(source, selected) } else null,
+                onShare = if (shareEnabled) { selected -> actions.preview(share, selected) } else null,
+            ) {
                 SelectionContainer(bounds, content)
             }
         } else SelectionContainer(bounds, content)

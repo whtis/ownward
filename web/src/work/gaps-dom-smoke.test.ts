@@ -246,3 +246,81 @@ test("任务卡切模型只重配当前会话，保留侧栏的默认档位", as
   expect(daemonState.value.activeEngine).toEqual(globalEngine);
   render(null, root);
 });
+
+test("手机多选不打开会话，局部已读不碰待处理，归档用安全模式，一起问只填摘要草稿", async () => {
+  const { workItems } = await import("../state/work.ts");
+  const { SidebarGroups } = await import("./SidebarGroups.tsx");
+  const { getDraft } = await import("./drafts.ts");
+  const { route, navigate } = await import("../router.ts");
+  navigate({ tab: "work", item: null });
+  const board = {
+    items: [
+      item("batch-active", "running"),
+      item("batch-wait", "needs-you", { pending: 1, seen: false }),
+      ...["first", "other", "skip"].map(id => item(id, "done", {
+        seen: false, fresh: true, acts: ["seen"], conclusion: "摘要" + id + "。".repeat(400) + "不应带入",
+      })),
+    ], columns: { "needs-you": 1, running: 1, done: 3 }, generatedAt: "",
+  };
+  replies["/api/work/items"] = { status: 200, body: board };
+  replies["/api/work/items/seen-all"] = { status: 200, body: { ok: true, marked: ["first"] } };
+  replies["/api/sessions/archive-batch"] = { status: 409, body: { ok: false, msg: "稍后重试" } };
+  workItems.value = board as any;
+  const root = mount();
+  const opened: string[] = [];
+  const btn = (name: string) => root.querySelector<HTMLButtonElement>(`[data-act="${name}"]`)!;
+  const row = (id: string) => root.querySelector<HTMLElement>(`.nx-row[data-id="${id}"]`)!;
+  await act(() => render(h(SidebarGroups, { item: null, selected: null, onItem: (it: any) => opened.push(it.id) }), root));
+  calls.length = 0;
+  await click(btn("consult-select"));
+  await click(row("batch-active"));
+  expect(btn("consult-ask").disabled).toBe(true);
+  await click(row("batch-wait"));
+  expect(btn("sb-batch-read").disabled).toBe(true);
+  await click(row("first"));
+  expect(row("first").querySelector('[data-act="seen"]')).toBeNull();
+  await click(btn("sb-batch-archive"));
+  expect(posts("/api/sessions/archive-batch").map(c => c.body)).toEqual([{ ids: ["first"], skipActive: true }]);
+  expect(row("first").getAttribute("aria-pressed")).toBe("true");
+  await click(btn("sb-batch-read"));
+  expect(posts("/api/work/items/seen-all").map(c => c.body)).toEqual([{ ids: ["first"] }]);
+  expect(root.querySelector(".nx-sb-batch")).toBeNull();
+  await click(btn("consult-select"));
+  await click(row("other"));
+  await click(row("first"));
+  calls.length = 0;
+  await click(btn("consult-ask"));
+  expect(opened).toEqual([]);
+  expect(route.value.item).toStartWith("new:consult:");
+  const draft = getDraft(route.value.item!);
+  expect(draft).toContain("摘要first");
+  expect(draft).toContain("摘要other");
+  expect(draft).not.toContain("不应带入");
+  expect(draft).not.toContain("摘要skip");
+  expect(calls.filter(c => c.body)).toHaveLength(0);
+  render(null, root);
+  navigate({ tab: "work", item: null });
+});
+
+test("手机列表归档协作室后，旧看板、当前项和置顶快照都不能让它重新出现", async () => {
+  const { daemonState } = await import("../state.ts");
+  const { workItems } = await import("../state/work.ts");
+  const { pinned } = await import("./task-actions.ts");
+  const { archivedRooms } = await import("../role-workspace/store.ts");
+  const { SidebarGroups } = await import("./SidebarGroups.tsx");
+  const before = [daemonState.value, workItems.value, pinned.value, archivedRooms.value] as const;
+  const room = item("room:r1", "done", { room: { id: "r1", status: "delivered" }, seen: false });
+  const root = mount();
+  try {
+    daemonState.value = { labs: { rooms: true } } as any;
+    pinned.value = [{ kind: "room", ref: "r1", title: "测试", pinnedAt: 1 }];
+    workItems.value = { items: [room] } as any;
+    await act(() => render(h(SidebarGroups, { item: room, selected: room.id, onItem: () => {} }), root));
+    expect(root.querySelector('[data-id="room:r1"]')).not.toBeNull();
+    await act(() => { archivedRooms.value = { r1: Date.now() }; });
+    expect(root.querySelector('[data-id="room:r1"]')).toBeNull();
+  } finally {
+    render(null, root);
+    [daemonState.value, workItems.value, pinned.value, archivedRooms.value] = before;
+  }
+});

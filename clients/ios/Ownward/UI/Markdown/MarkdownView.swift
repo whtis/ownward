@@ -18,6 +18,7 @@ struct SelectableText: UIViewRepresentable {
     @Environment(\.libraryBase) private var base
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.quoteSelection) private var quoteSelection
+    @Environment(\.shareSelection) private var shareSelection
 
     init(_ text: String, style: UIFont.TextStyle = .callout, color: Color = OW.text, bold: Bool = false,
          plain: Bool = false, code: Bool = false, cursor: Bool = false, limit: Int? = nil) {
@@ -33,16 +34,25 @@ struct SelectableText: UIViewRepresentable {
 
     @MainActor final class Coordinator: NSObject, UITextViewDelegate {
         var quote: (@MainActor (String) -> Void)?
+        var share: (@MainActor (String) -> Void)?
 
         func textView(_ textView: UITextView, editMenuForTextInRanges ranges: [NSValue],
                       suggestedActions: [UIMenuElement]) -> UIMenu? {
-            guard let quote, ranges.count == 1, let range = Range(ranges[0].rangeValue, in: textView.text) else { return nil }
+            guard quote != nil || share != nil, ranges.count == 1, let range = Range(ranges[0].rangeValue, in: textView.text) else { return nil }
             let selected = String(textView.text[range])
             guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let action = UIAction(title: tr("引用回复", "Quote reply"), image: UIImage(systemName: "quote.bubble")) { _ in
-                quote(selected)
+            var actions: [UIMenuElement] = []
+            if let quote {
+                actions.append(UIAction(title: tr("引用回复", "Quote reply"), image: UIImage(systemName: "quote.bubble")) { _ in
+                    quote(selected)
+                })
             }
-            return UIMenu(children: [action] + suggestedActions)
+            if let share {
+                actions.append(UIAction(title: tr("分享所选", "Share selection"), image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                    share(selected)
+                })
+            }
+            return UIMenu(children: actions + suggestedActions)
         }
     }
 
@@ -65,6 +75,7 @@ struct SelectableText: UIViewRepresentable {
     func updateUIView(_ v: UITextView, context: Context) {
         _ = typeSize
         context.coordinator.quote = quoteSelection
+        context.coordinator.share = shareSelection
         v.textContainer.maximumNumberOfLines = limit ?? 0
         v.textContainer.lineBreakMode = limit == nil ? .byWordWrapping : .byTruncatingTail
         let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: v.traitCollection)

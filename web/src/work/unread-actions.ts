@@ -148,39 +148,43 @@ export async function markUnread(ids: string[]): Promise<boolean> {
 
 /** 一键「全部已读」：仅清除普通未读项，绝不清除待处理（待回复/待确认/出错）动作标记；附带一键撤销提示 */
 export async function markAllPlainUnread(ids?: string[]): Promise<{ marked: string[]; preservedActionCount: number }> {
-  const scopeIds = ids?.length ? [...new Set(ids.filter(Boolean))] : undefined;
+  // 只有未指定范围才是全部已读。服务端把空数组也当作全部，必须在发请求前拦住。
+  const scopeIds = ids && [...new Set(ids.filter(Boolean))];
+  if (scopeIds && !scopeIds.length) return { marked: [], preservedActionCount: 0 };
   const cur = workItems.value;
-  const optimisticIds = cur
-    ? cur.items
-        .filter((it) => canAutoMarkSeen(it) && (!it.automated || it.manualUnread) && (!scopeIds || scopeIds.includes(it.id)))
-        .map((it) => it.id)
-    : (scopeIds ?? []);
-  if (optimisticIds.length) {
-    clearManualUnreadGuard(optimisticIds);
-    if (cur) {
-      const idSet = new Set(optimisticIds);
-      workItems.value = {
-        ...cur,
-        items: cur.items.map((it) => (idSet.has(it.id) ? { ...it, seen: true, fresh: false, manualUnread: undefined, unreadCount: undefined } : it)),
-      };
-    }
-  }
+  const optimisticIds = !scopeIds && cur
+    ? cur.items.filter((it) => canAutoMarkSeen(it) && (!it.automated || it.manualUnread)).map((it) => it.id)
+    : [];
+  const applyMarked = (marked: string[]) => {
+    if (!marked.length) return;
+    clearManualUnreadGuard(marked);
+    if (!cur || workItems.peek() !== cur) return;
+    const idSet = new Set(marked);
+    workItems.value = {
+      ...cur,
+      items: cur.items.map((it) => (idSet.has(it.id) ? { ...it, seen: true, fresh: false, manualUnread: undefined, unreadCount: undefined } : it)),
+    };
+  };
+  applyMarked(optimisticIds);
   const res = await postResult<{ marked?: string[]; preservedActionCount?: number; msg?: string }>(
     "/api/work/items/seen-all",
     scopeIds ? { ids: scopeIds } : {},
   );
   if (!res.ok) {
-    toast(t(res.msg || "全部已读失败"), "bad");
+    toast(t(res.msg || (scopeIds ? "标为已读失败" : "全部已读失败")), "bad");
     await refreshWork();
     return { marked: [], preservedActionCount: 0 };
   }
   const marked = Array.isArray(res.marked) ? res.marked : optimisticIds;
+  // 局部选择要能在断网时原地重试，收到回执才清未读，不能覆盖更新的 SSE。
+  if (scopeIds) applyMarked(marked);
   const preservedActionCount = Number(res.preservedActionCount || 0);
   if (marked.some((id) => id.startsWith("as:"))) {
     void import("../assistant/store.ts").then((m) => m.pollAssistant(), () => {});
   }
   await refreshWork();
-  if (marked.length > 0 && preservedActionCount > 0) {
+  // preservedActionCount 是整个看板的计数，局部操作只报告实际标记的条数。
+  if (marked.length > 0 && preservedActionCount > 0 && !scopeIds) {
     toast(t("已将 {0} 项标为已读，保留 {1} 项待处理", marked.length, preservedActionCount), "info", {
       label: t("撤销"),
       run: () => void markUnread(marked),
@@ -190,6 +194,8 @@ export async function markAllPlainUnread(ids?: string[]): Promise<{ marked: stri
       label: t("撤销"),
       run: () => void markUnread(marked),
     });
+  } else if (scopeIds) {
+    toast(t("所选会话已没有普通未读项"));
   } else if (preservedActionCount > 0) {
     toast(t("暂无普通未读项，已保留 {0} 项待处理", preservedActionCount), "info");
   }

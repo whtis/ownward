@@ -123,8 +123,11 @@ test("划选分享：只处理当前对话正文，点击保留选区并打开�
     });
     expect(button()).toBeNull();
     await select(message.querySelector(".nx-msg-text")!.firstChild!, 2, 6);
-    expect(button()?.textContent).toBe("分享所选");
-    expect(button()?.style.top).toBe("186px");
+    expect(button()?.getAttribute("aria-label")).toBe("分享所选");
+    expect(button()?.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    const bar = root.querySelector<HTMLElement>(".nx-selection")!;
+    expect(bar.querySelectorAll("button")).toHaveLength(1);
+    expect(bar.style.left).toBe("278px");
     await act(async () => {
       document.getSelection()!.removeAllRanges();
       document.dispatchEvent(new Event("selectionchange"));

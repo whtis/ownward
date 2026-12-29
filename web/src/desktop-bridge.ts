@@ -75,6 +75,11 @@ export function isRemoteDesktopClient(): boolean {
   return !!b && (b.isRemote === true || b.mode === "remote");
 }
 
+/** 桌面壳和本机浏览器共用侧栏底部。外部浏览器仍单列连接状态。 */
+export function usesIntegratedFooter(): boolean {
+  return !!desktopBridge() || (typeof location !== "undefined" && isLo(location.hostname));
+}
+
 /** 当前客户端键盘修饰键是否使用 Ctrl（Windows / Linux），否则使用 macOS ⌘ */
 export function isCtrlClient(): boolean {
   const p = desktopBridge()?.platform;

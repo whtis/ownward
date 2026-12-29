@@ -39,7 +39,9 @@ function isoTime(ms: number | undefined): string | undefined {
 
 const Sep = () => <i class="nx-sep" aria-hidden="true">·</i>;
 
+type Picking = { ids: ReadonlySet<string>; selectable: ReadonlySet<string>; busy: boolean };
 type RowProps = {
+  picking?: Picking;
   it: WorkItemX;
   on: boolean;
   sub?: boolean;
@@ -52,7 +54,7 @@ type RowProps = {
   onToggleSub?: () => void;
 };
 
-function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openItem, peek, compact, subtasksCount = 0, subExpanded = false, onToggleSub }: RowProps & { peek: boolean; compact: boolean }) {
+function Row({ picking, it, on, sub, inPinnedGroup, noProject, searching, onOpen = openItem, peek, compact, subtasksCount = 0, subExpanded = false, onToggleSub }: RowProps & { peek: boolean; compact: boolean }) {
   const b = bucketOf(it);
   // 需要你那一行按第一条 pending Decision 的类别说（「需要你批准 Bash: git push …」「等你回答：…」）
   const d = b === "needs-you" && it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id, it.id) : null;
@@ -63,7 +65,7 @@ function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openIt
   const fam = n ? it.family!.key : "";
   const expanded = !!fam && expandedFamilies.value.includes(fam);
   const delegatedOnlyContainer = !sub && subtasksCount > 0 && it.pending === 0 && Boolean(it.collaboration?.ownColumn && it.collaboration.ownColumn !== "needs-you");
-  const peekable = b === "needs-you" && !delegatedOnlyContainer;
+  const peekable = !picking && b === "needs-you" && !delegatedOnlyContainer;
   // 待看里的普通结论：行首圆圈本身就是勾选框——悬停变勾、点了标看过（不再在右边另放一个「看过」按钮）
   const canSee = b === "review" && !it.failed && !it.seen && it.acts.includes("seen");
   const ds = compact ? null : diffstatOf(it);
@@ -81,9 +83,10 @@ function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openIt
     ? <button key="s" type="button" class="nx-row-st" data-tone={st.tone} aria-expanded={peek} title={t("原地看（Space）")} onClick={(e) => { e.stopPropagation(); togglePeek(it.id, compact); }}>{t(st.text)}</button>
     : <span key="s" class="nx-row-st" data-tone={st.tone}>{t(st.text)}</span>);
   return (
-    <div class="nx-row" role="button" tabIndex={0} data-id={it.id} data-on={on ? "true" : undefined} aria-current={on ? "true" : undefined} data-bucket={b} data-col={it.column} data-kind={it.kind} data-room={isRoom ? "true" : undefined} data-sub={sub ? "true" : undefined}
-      onClick={() => onOpen(it)} onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) { e.preventDefault(); onOpen(it); } }}>
-      {canSee
+    <div class="nx-row" role="button" aria-pressed={picking?.ids.has(it.id)}
+      aria-disabled={picking && (picking.busy || !picking.selectable.has(it.id)) || undefined} tabIndex={0} data-id={it.id} data-on={on ? "true" : undefined} aria-current={on ? "true" : undefined} data-bucket={b} data-col={it.column} data-kind={it.kind} data-room={isRoom ? "true" : undefined} data-sub={sub ? "true" : undefined}
+      onClick={() => onOpen(it)} onKeyDown={(e) => { if ((e.key === "Enter" || (picking && e.key === " ")) && e.target === e.currentTarget) { e.preventDefault(); e.stopPropagation(); onOpen(it); } }}>
+      {picking ? <span class="nx-sb-pick-check" aria-hidden="true">{picking.ids.has(it.id) ? "✓" : ""}</span> : canSee
         ? <button type="button" class="nx-glyph-btn" data-act="seen" title={t("标为已读，有新进展时再提醒")} aria-label={t("看过了：挪到已完成，有新动静会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>
             <StatusGlyph it={it} />
             <span class="nx-glyph nx-glyph-check" data-glyph="check" data-tone="accent" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5" /><path d="m7.2 10.2 2 2 3.8-4.4" /></svg></span>
@@ -107,9 +110,9 @@ function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openIt
       </span>
       {ds && <span class="nx-ds" aria-label={t("改动 +{0} −{1}", ds.add, ds.del)}><span class="p">+{ds.add}</span> <span class="m">−{ds.del}</span></span>}
       {/* PR 行（「不再提醒」）与失败行（「忽略」）：同一 seen 机制，不进「全部标为看过」 */}
-      {it.kind === "pr" && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("不再提醒")}</button>}
-      {!d && it.failed && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" title={t("不用再管：挪到已完成，再出错会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("忽略")}</button>}
-      {pinRef && <MoreMenu entries={[pinEntry(pinRef)]} />}
+      {!picking && it.kind === "pr" && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("不再提醒")}</button>}
+      {!picking && !d && it.failed && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" title={t("不用再管：挪到已完成，再出错会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("忽略")}</button>}
+      {!picking && pinRef && <MoreMenu entries={[pinEntry(pinRef)]} />}
     </div>
   );
 }
@@ -117,7 +120,7 @@ function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openIt
 /** 行 + 它下面原地展开的 peek（只有需要你的行能 peek）。peek 收起时焦点在它的键上，会掉到 body：还给这一行（点了别处的不抢） */
 function RowWrap(p: RowProps) {
   const compact = !!p.onOpen;
-  const peek = peekItem.value === p.it.id && sidebarPeek.value === compact && bucketOf(p.it) === "needs-you";
+  const peek = !p.picking && peekItem.value === p.it.id && sidebarPeek.value === compact && bucketOf(p.it) === "needs-you";
   const wrap = useRef<HTMLDivElement>(null), was = useRef(false);
   useEffect(() => {
     if (was.current && !peek && (!document.activeElement || document.activeElement === document.body)) wrap.current?.querySelector<HTMLElement>(".nx-row")?.focus();
@@ -136,7 +139,8 @@ function hasActiveChildren(children: readonly WorkItemX[], sel: string | null): 
   });
 }
 
-export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false }: {
+export function GroupBlock({ picking, g, all, sel, disclosure, onOpen, searching = false }: {
+  picking?: Picking;
   g: Group; all?: WorkItemX[]; sel: string | null; searching?: boolean;
   disclosure?: { open: boolean; toggle: () => void }; onOpen?: RowProps["onOpen"];
 }) {
@@ -171,6 +175,7 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
             return (
               <Fragment key={it.id}>
                 <RowWrap
+                  picking={picking}
                   it={it}
                   on={it.id === sel}
                   sub={sub}
@@ -184,7 +189,7 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
                 />
                 {subExpanded && (
                   <div class="nx-row-children" role="group" aria-label={t("子任务")}>
-                    {children.map((c) => <RowWrap key={c.id} it={c} on={c.id === sel} sub noProject={!!g.project} onOpen={onOpen} searching={searching} />)}
+                    {children.map((c) => <RowWrap picking={picking} key={c.id} it={c} on={c.id === sel} sub noProject={!!g.project} onOpen={onOpen} searching={searching} />)}
                   </div>
                 )}
               </Fragment>

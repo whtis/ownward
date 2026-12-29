@@ -87,10 +87,15 @@ private fun ShareLine.safe(codes: Collection<String>) =
 // 点按/截屏时冻结，之后翻页、流式更新都不让选择漂到另一条。
 internal data class ShareDraft(val lines: List<ShareLine>, val selected: String)
 
-internal fun shareDraft(lines: List<ShareLine>, origin: ShareLine): ShareDraft? {
+internal fun shareDraft(lines: List<ShareLine>, origin: ShareLine, selection: String? = null): ShareDraft? {
     val counts = lines.groupingBy { it.id }.eachCount()
     if (origin.id.isBlank() || counts[origin.id] != 1 || origin !in lines) return null
     val codes = lines.flatMapTo(mutableSetOf()) { shareCodes(it.text) }.sortedByDescending { it.length }
+    // 选区可能只含单独的访问码，仍需从完整上下文收集要遮盖的码；预览不混入其它正文。
+    if (selection != null) {
+        val snippet = shareText(selection, codes + shareCodes(selection))
+        return if (snippet.isBlank()) null else ShareDraft(listOf(origin.copy(text = snippet)), origin.id)
+    }
     val clean = lines.filter { it.id.isNotBlank() && counts[it.id] == 1 }
         .map { it.safe(codes) }.filter { it.text.isNotBlank() }
     return if (clean.any { it.id == origin.id }) ShareDraft(clean, origin.id) else null

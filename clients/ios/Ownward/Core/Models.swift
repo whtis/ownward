@@ -1937,7 +1937,34 @@ struct ShareRevisionItem: Decodable, Sendable, Equatable, Hashable, Identifiable
     var id: Int { revision }
 }
 
+enum ShareOperation: String {
+    case archive, restore, delete
+
+    func body(_ items: [ShareAdminItem]) throws -> [String: JSONValue] {
+        guard (1...200).contains(items.count) else {
+            throw ApiError(code: 400, message: tr("每次请选择 1–200 份分享", "Select 1–200 shares at a time"))
+        }
+        guard items.allSatisfy({ !$0.token.isEmpty && !$0.stateTag.isEmpty && (self == .delete || $0.archived == (self == .restore)) }),
+              Set(items.map(\.token)).count == items.count else {
+            throw ApiError(code: 409, message: tr("分享已变更或服务端版本过旧，请刷新后重试", "Shares changed or the server is outdated. Refresh and try again."))
+        }
+        return [
+            "action": .string(rawValue),
+            "items": .array(items.map { .object(["id": .string($0.token), "stateTag": .string($0.stateTag)]) })
+        ]
+    }
+}
+
+struct ShareOrganizationResult: Decodable, Sendable {
+    let ok: Bool
+    let count: Int
+    let tags: [String: String]?
+    let cleanupFailedCount: Int?
+}
+
 struct ShareAdminItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    @Defaulted var archived: Bool
+    @Defaulted var stateTag: String
     @Defaulted var id: String
     @Defaulted var token: String
     @Defaulted var title: String

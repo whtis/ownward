@@ -6,6 +6,7 @@
 // - 当前选中事项保底可见：深链 / ⌘K / 今日页跳进折叠组或分页之后时，精准定位所在组并确保激活行可见。
 import type { DecisionView, DevRecentItem } from "../types.ts";
 import type { SidebarKindFilter, SidebarScope } from "../state/work.ts";
+import { archiveTargetId, canArchiveItem } from "./archive-model.ts";
 import { bucketOf, headlineOf, mergeAll, projectOf, roleColor, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
 import type { PinnedView } from "./task-types.ts";
 import { compareNeedsYou, delegatedOnlyParentIds, effectiveBucket, resolvePinnedItems } from "./triage-model.ts";
@@ -13,6 +14,7 @@ import { compareNeedsYou, delegatedOnlyParentIds, effectiveBucket, resolvePinned
 export const SIDEBAR_PAGE_SIZE = 20;
 export const SIDEBAR_PIN_CAP = 5;
 export const IDLE_ARCHIVE_DAYS = 7;
+export const SESSION_ARCHIVE_LIMIT = 200;
 
 export type SidebarViewMode = GroupMode;
 export type SidebarGroupKind = "pinned" | "working" | "auto" | "project";
@@ -243,6 +245,36 @@ export function plainUnreadIdsOf(pool: readonly WorkItemX[], delegatedParents?: 
     out.push(it.id);
   }
   return out;
+}
+
+/** 已读按工作项，归档按会话。同会话的其它轮次或子任务可能在当前筛选之外。 */
+export function sidebarBatchTargets(
+  pool: readonly WorkItemX[],
+  chosen: readonly WorkItemX[],
+  plainUnreadIds: readonly string[],
+) {
+  const blocked = new Set<string>();
+  const blockedParents = new Set<string>();
+  for (const it of pool) {
+    if (canArchiveItem(it) && it.column !== "needs-you" && !(it.failed && !it.seen)
+        && !it.collaboration?.running && !it.collaboration?.needsAttention) continue;
+    blocked.add(archiveTargetId(it));
+    if (it.collaboration) blockedParents.add(it.collaboration.rootTaskId);
+  }
+  const unread = new Set(plainUnreadIds);
+  const readIds: string[] = [];
+  const archiveIds = new Set<string>();
+  let skipped = 0;
+  for (const it of chosen) {
+    if (unread.has(it.id) && it.column === "done" && !it.pending && !it.failed) readIds.push(it.id);
+    const id = archiveTargetId(it);
+    if (it.kind === "thread" || blocked.has(id) || blockedParents.has(it.id) || (it.collaboration && it.collaboration.rootTaskId !== it.id)) {
+      skipped++;
+    } else {
+      archiveIds.add(id);
+    }
+  }
+  return { archiveIds: [...archiveIds], readIds, skipped };
 }
 
 function dedupeFamilyRepsForCount(pool: readonly WorkItemX[]): WorkItemX[] {

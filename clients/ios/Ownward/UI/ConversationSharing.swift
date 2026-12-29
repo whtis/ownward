@@ -32,18 +32,26 @@ struct ShareDraft: Identifiable, Sendable {
     let id: String
     let lines: [ShareLine]
 
-    init?(_ all: [ShareLine], origin: ShareLine) {
+    init?(_ all: [ShareLine], origin: ShareLine, selection: String? = nil) {
         let groups = Dictionary(grouping: all, by: \.id)
         guard !origin.id.isEmpty, groups[origin.id] == [origin] else { return nil }
         id = origin.id
         let codes = Set(all.flatMap { shareCodes($0.text) })
-        lines = all.filter { !$0.id.isEmpty && groups[$0.id]?.count == 1 }.compactMap { $0.safe(codes: codes) }
+        lines = all.filter { !$0.id.isEmpty && groups[$0.id]?.count == 1 }.compactMap { line in
+            if let selection {
+                guard line.id == origin.id else { return nil }
+                let text = shareText(selection, codes: codes)
+                return text.isEmpty ? nil : ShareLine(id: line.id, user: line.user, text: text)
+            }
+            return line.safe(codes: codes)
+        }
         guard lines.contains(where: { $0.id == origin.id }) else { return nil }
     }
 }
 
-private extension EnvironmentValues {
-    @Entry var startCard: (@MainActor (ShareLine) -> Void)?
+extension EnvironmentValues {
+    @Entry var shareSelection: (@MainActor (String) -> Void)?
+    @Entry fileprivate var startCard: (@MainActor (ShareLine, String?) -> Void)?
 }
 
 extension View {
@@ -63,11 +71,11 @@ private struct ConversationSharing: ViewModifier {
     @State private var preparing: Task<Void, Never>?
 
     func body(content: Content) -> some View {
-        content.environment(\.startCard, { origin in
+        content.environment(\.startCard, { origin, selection in
             guard preparing == nil else { return }
             let all = candidates()
             preparing = Task {
-                let snapshot = await Task.detached { ShareDraft(all, origin: origin) }.value
+                let snapshot = await Task.detached { ShareDraft(all, origin: origin, selection: selection) }.value
                 guard !Task.isCancelled else { return }
                 preparing = nil
                 draft = snapshot
@@ -93,9 +101,14 @@ private struct MessageActions: ViewModifier {
         return { quoteMessage(quoteID, line.user ? "user" : "assistant", $0) }
     }
 
+    private var shareAction: (@MainActor (String) -> Void)? {
+        guard let line, let startCard else { return nil }
+        return { startCard(line, $0) }
+    }
+
     func body(content: Content) -> some View {
         VStack(alignment: line?.user == true ? .trailing : .leading, spacing: 0) {
-            content.environment(\.quoteSelection, quoteAction)
+            content.environment(\.quoteSelection, quoteAction).environment(\.shareSelection, shareAction)
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack(spacing: 14) {
                     Button {
@@ -104,7 +117,7 @@ private struct MessageActions: ViewModifier {
                         copied = true
                     } label: {
                         Label(copied ? tr("已复制", "Copied") : tr("复制", "Copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
-                            .frame(minHeight: 40)
+                            .frame(minHeight: 44)
                     }
                     .accessibilityLabel(tr("复制整条", "Copy message"))
                     .task(id: copied) {
@@ -119,8 +132,8 @@ private struct MessageActions: ViewModifier {
                         }
                     }
                     if let line, let startCard {
-                        Button { startCard(line) } label: {
-                            Label(tr("分享", "Share"), systemImage: "square.and.arrow.up").frame(minHeight: 40)
+                        Button { startCard(line, nil) } label: {
+                            Label(tr("分享", "Share"), systemImage: "square.and.arrow.up").frame(minHeight: 44)
                         }
                     }
                 }

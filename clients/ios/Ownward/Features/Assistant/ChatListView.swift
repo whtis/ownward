@@ -148,6 +148,79 @@ private final class ChatListStore {
         } catch { mutating.remove(row.id); toast = ActionToast(message: error.userMessage); Haptics.error() }
     }
 
+    var batchBusy = false
+
+    func batch(_ rows: [ChatRow]) -> ChatBatch {
+        ChatBatch(rows: rows, items: work?.items ?? [], pending: pending)
+    }
+
+    func archive(_ ids: [String], skipped: Int = 0, undo: SessionArchiveResult? = nil) async -> Bool {
+        guard !batchBusy, !ids.isEmpty else { return false }
+        guard ids.count <= 200 else {
+            toast = ActionToast(message: tr("每次最多归档 200 个会话", "Archive up to 200 chats at a time"))
+            return false
+        }
+        batchBusy = true
+        defer { batchBusy = false }
+        do {
+            let result = try await client.archiveBatch(ids: ids, undo: undo)
+            guard result.ok, !result.ids.isEmpty else { throw ApiError(code: 200, message: firstError(result.msg)) }
+            let done = String(result.ids.count)
+            let omitted = String(skipped + ids.count - result.ids.count)
+            hits.removeAll { result.ids.contains($0.taskId) }
+            if undo == nil {
+                toast = ActionToast(message: tr("已归档 \(done) 个会话，跳过 \(omitted) 个", "Archived \(done), skipped \(omitted)"),
+                                    actionLabel: tr("撤销", "Undo")) { [weak self] in
+                    Task { _ = await self?.archive(result.ids, undo: result) }
+                }
+            } else {
+                archive.removeAll { result.ids.contains($0.id) }
+                toast = ActionToast(message: tr("已恢复 \(done) 个会话，跳过 \(omitted) 个", "Restored \(done), skipped \(omitted)"))
+            }
+            Task {
+                await refresh()
+                if let request = activeSearch { await search(request) }
+            }
+            return true
+        } catch {
+            toast = ActionToast(message: error.userMessage)
+            return false
+        }
+    }
+
+    func markRead(_ ids: [String], undo: Bool = false) async -> Bool {
+        guard !batchBusy, !ids.isEmpty else { return false }
+        guard ids.count <= 500 else {
+            toast = ActionToast(message: tr("每次最多标记 500 个会话", "Mark up to 500 chats at a time"))
+            return false
+        }
+        batchBusy = true
+        defer { batchBusy = false }
+        do {
+            if undo {
+                try await client.workItemsUnread(ids: ids).requireOk()
+                toast = ActionToast(message: tr("已标为未读", "Marked as unread"))
+            } else {
+                let result = try await client.workItemsSeenAll(ids: ids, includeAutomated: false)
+                guard result.ok else { throw ApiError(code: 200, message: firstError(result.msg)) }
+                if result.marked.isEmpty {
+                    toast = ActionToast(message: tr("暂无普通未读项", "No plain unread items"))
+                } else {
+                    let done = String(result.marked.count)
+                    toast = ActionToast(message: tr("已将 \(done) 项标为已读", "Marked \(done) read"),
+                                        actionLabel: tr("撤销", "Undo")) { [weak self] in
+                        Task { _ = await self?.markRead(result.marked, undo: true) }
+                    }
+                }
+            }
+            Task { await refresh() }
+            return true
+        } catch {
+            toast = ActionToast(message: error.userMessage)
+            return false
+        }
+    }
+
     private func firstError(_ message: String) -> String {
         message.isEmpty ? tr("操作失败", "Action failed") : message
     }
@@ -163,6 +236,8 @@ struct ChatListView: View {
     @State private var query = ""
     @FocusState private var editing: Bool
     @State private var roomToOpen: String?
+    @State private var picking = false
+    @State private var picked = Set<String>()
 
     init(client: OwnwardClient, pendingSessionIds: [String], initialQuery: String = "", archiveOnly: Bool = false,
          open: @escaping (Route) -> Void, newChat: (() -> Void)? = nil) {
@@ -181,8 +256,12 @@ struct ChatListView: View {
     var body: some View {
         let rows = store.index?.visible(scope: scope, query: q, hits: store.results(for: request)) ?? []
         VStack(spacing: 0) {
-            searchBar
-            if !archiveOnly { scopeBar } else { Spacer().frame(height: 8) }
+            if picking {
+                batchBar(store.batch(rows.filter { picked.contains($0.id) }))
+            } else {
+                searchBar
+                if !archiveOnly { scopeBar } else { Spacer().frame(height: 8) }
+            }
             Divider()
             if let incident = store.breaker { AssistantBreakerBanner(incident: incident) }
             if let error = store.error ?? store.searchError {
@@ -194,22 +273,35 @@ struct ChatListView: View {
                 .padding(.horizontal, 16).frame(minHeight: 44)
             }
             List {
-                if q.isEmpty, scope == .all || scope == .assistant,
+                if !picking, q.isEmpty, scope == .all || scope == .assistant,
                    let state = store.assistant, let controls = store.index?.otherControls, !controls.isEmpty {
                     AssistantControls(client: store.client, state: state, controls: controls,
                                       notice: { store.toast = ActionToast(message: $0) }) { await store.refresh() }
                         .listRowBackground(Color.clear)
                 }
                 ForEach(rows) { row in
-                    Button { select(row) } label: {
-                        ChatListCell(row: row, timezone: store.timezone, query: q)
+                    Button {
+                        if picking {
+                            if !picked.insert(row.id).inserted { picked.remove(row.id) }
+                        } else { select(row) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            if picking {
+                                Image(systemName: picked.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(picked.contains(row.id) ? OW.accent : OW.textDim)
+                                    .accessibilityHidden(true)
+                            }
+                            ChatListCell(row: row, timezone: store.timezone, query: q)
+                        }.contentShape(Rectangle())
                     }
+                    .accessibilityAddTraits(picked.contains(row.id) ? .isSelected : [])
+                    .disabled(store.batchBusy || (picking && row.archived))
                     .buttonStyle(.plain)
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                     .listRowBackground(Color.clear)
                     .listRowSeparatorTint(OW.outlineFaint)
-                    .contextMenu { actions(row) }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) { actions(row) }
+                    .contextMenu { if !picking { actions(row) } }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) { if !picking { actions(row) } }
                 }
             }
             .listStyle(.plain)
@@ -227,7 +319,23 @@ struct ChatListView: View {
         .navigationTitle(archiveOnly ? tr("已归档", "Archive") : tr("会话", "Chats"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let newChat {
+            if scope != .archive {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(picking ? tr("取消", "Cancel") : tr("多选", "Select")) {
+                        editing = false
+                        roomToOpen = nil
+                        picking.toggle()
+                        picked.removeAll()
+                    }
+                    .disabled(store.batchBusy || !store.mutating.isEmpty || (!picking && rows.isEmpty))
+                }
+            }
+            if picking {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Text(tr("已选 \(String(rows.filter { picked.contains($0.id) && !$0.archived }.count))", "\(String(rows.filter { picked.contains($0.id) && !$0.archived }.count)) selected"))
+                        .font(.owLabelM)
+                }
+            } else if let newChat {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { editing = false; newChat() } label: { Image(systemName: "square.and.pencil") }
                         .accessibilityLabel(tr("新建会话", "New chat"))
@@ -253,6 +361,41 @@ struct ChatListView: View {
                 else { store.toast = ActionToast(message: tr("该协作室暂无可打开的任务", "No task is available in this room")) }
             } catch { if !Task.isCancelled { store.toast = ActionToast(message: error.userMessage) } }
         }
+    }
+
+    private func endPicking() {
+        picked.removeAll()
+        picking = false
+    }
+
+    private func batchBar(_ batch: ChatBatch) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 20) {
+                Button(tr("归档", "Archive")) {
+                    if batch.archiveIds.isEmpty {
+                        store.toast = ActionToast(message: tr("已跳过所选会话，进行中、待处理、协作子任务或长期会话无法批量归档", "Skipped all. Active chats, pending actions, subtasks and role threads cannot be batch archived."))
+                    } else {
+                        Task { if await store.archive(batch.archiveIds, skipped: batch.skipped) { endPicking() } }
+                    }
+                }.disabled(batch.rows.isEmpty)
+                Button(tr("标为已读", "Mark as read")) {
+                    Task { if await store.markRead(batch.readIds) { endPicking() } }
+                }.disabled(batch.readIds.isEmpty)
+                Button(tr("一起问", "Ask together")) {
+                    guard let text = batch.draft() else {
+                        store.toast = ActionToast(message: tr("摘要太长，请少选几个会话", "Summaries too long. Select fewer chats."))
+                        return
+                    }
+                    endPicking()
+                    open(.draft(.assistant, text: text))
+                }.disabled(batch.rows.count < 2)
+            }
+            .font(.owBodyM)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+        }.disabled(store.batchBusy)
     }
 
     private func reload() async {

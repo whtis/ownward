@@ -80,7 +80,14 @@ describe("archive-sync：主对话事卡与侧边栏会话双向归档同步", (
     expect(readArchivedThreads(root).u1).toBeTruthy();
     expect(isArchived("t1", Date.parse("2026-12-10T08:10:00.000Z"), root)).toBeTrue();
 
-    const rest = await syncArchiveSessions(["t1"], true, root);
+    const limited = await syncArchiveSessions(["t1"], true, root, { threadIds: [] });
+    expect(limited.syncedThreadIds).toEqual([]);
+    expect(readArchivedThreads(root).u1).toBeTruthy();
+    const again = await syncArchiveSessions(["t1"], false, root, { skipActive: true });
+    expect(again.syncedThreadIds).toEqual([]);
+    await syncArchiveSessions(again.ids, true, root, { threadIds: again.syncedThreadIds });
+    expect(readArchivedThreads(root).u1).toBeTruthy();
+    const rest = await syncArchiveSessions(["t1"], true, root, { threadIds: arch.syncedThreadIds });
     expect(rest).toMatchObject({ ok: true, ids: ["t1"], syncedThreadIds: ["u1"] });
     expect(readArchivedThreads(root).u1).toBeUndefined();
     expect(isArchived("t1", Date.parse("2026-12-10T08:10:00.000Z"), root)).toBeFalse();
@@ -157,6 +164,36 @@ describe("archive-sync：主对话事卡与侧边栏会话双向归档同步", (
     expect(fullRestore.syncedTaskIds.sort()).toEqual(["t1", "t2"]);
     expect(isArchived("t1", Date.parse("2026-12-09T09:00:00.000Z"), root)).toBeFalse();
     expect(isArchived("t2", Date.parse("2026-12-09T11:00:00.000Z"), root)).toBeFalse();
+  });
+
+  test("多选复核活跃与历史归档，部分成功时只撤销本次归档的任务和关联子集", async () => {
+    const root = freshRoot();
+    const base = { project: "internal", cwd: root, task: "测试", mode: "agy-bg", engine: true, startedAt: "2026-12-10T08:00:00.000Z" };
+    writeJson(root, "tasks.json", [
+      ...["done", "prior", "child"].map((id) => ({ ...base, id, status: "exited", exitCode: 0 })),
+      { ...base, id: "still-running", status: "running" },
+      { ...base, id: "role-chat", kind: "role-main", status: "exited" },
+    ]);
+    writeThread(root, [
+      { id: "other", role: "user", text: "已归档的对话", ts: "2026-12-10T07:00:00.000Z" },
+      { id: "parent", role: "user", text: "两件事", ts: "2026-12-10T08:00:00.000Z" },
+      ...["prior", "child"].map((taskId) => ({
+        id: "dispatch-" + taskId, role: "assistant", replyTo: "parent", text: "已交接", ts: "2026-12-10T08:01:00.000Z",
+        dispatch: { taskId, mode: "new" },
+      })),
+    ]);
+    archiveSession("prior", Date.now(), root);
+    setThreadArchived("other", true, root);
+    const result = await syncArchiveSessions(["prior", "done", "still-running", "as:parent", "as:other", "role-chat"], false, root, { skipActive: true });
+    expect(result.ids).toEqual(["done", "as:parent"]);
+    expect(result.syncedTaskIds).toEqual(["child"]);
+    expect(archivedSessions(root)["still-running"]).toBeUndefined();
+    expect(await syncArchiveSessions(["still-running"], false, root, { skipActive: true })).toMatchObject({
+      ok: false, status: 409, ids: [],
+    });
+    await syncArchiveSessions(result.ids, true, root, { taskIds: result.syncedTaskIds, roomIds: result.syncedRoomIds });
+    expect(Object.keys(archivedSessions(root))).toEqual(["prior"]);
+    expect(Object.keys(readArchivedThreads(root))).toEqual(["other"]);
   });
 
   test("活跃任务拦截主卡归档（409），但已中断/失败（含 legacy 残留 running）的会话允许正常归档并双侧同步", async () => {

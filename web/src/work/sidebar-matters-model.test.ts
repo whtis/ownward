@@ -22,6 +22,7 @@ import {
   mergeSidebarPool,
   plainUnreadIdsOf,
   scopeSidebarPool,
+  sidebarBatchTargets,
   SIDEBAR_PAGE_SIZE,
   SIDEBAR_PIN_CAP,
   sidebarRowSignal,
@@ -63,6 +64,40 @@ const recentRow = (id: string, over: Partial<DevRecentItem> = {}): DevRecentItem
   msgs: 4,
   last: "已完成",
   ...over,
+});
+
+test("多选区分归档目标和未读工作项，同会话多轮只归档一次，保留助手与协作室 ID", () => {
+  const shared = { sessionId: "task-a" };
+  const first = item("turn-1", "done", { links: shared, acts: ["seen"] });
+  const second = item("turn-2", "done", { links: shared, seen: true });
+  const ask = item("as:question", "done", { kind: "ask", acts: ["seen"], links: { sessionId: "dispatcher" } });
+  const room = item("room:group", "done", { links: { sessionId: "seat" } });
+  const rest = item("other", "done", { acts: ["seen"] });
+  const chosen = [first, second, ask, room];
+  const pool = [...chosen, rest];
+  expect(sidebarBatchTargets(pool, chosen, plainUnreadIdsOf(pool))).toEqual({
+    archiveIds: ["task-a", "as:question", "room:group"], readIds: ["turn-1", "as:question"], skipped: 0,
+  });
+});
+
+test("批量归档检查筛选外的进行中轮次、待处理子任务和未读失败，子行不能独立归档", () => {
+  const shared = { sessionId: "task-a" };
+  const parent = item("root", "done", { seen: true });
+  const child = item("child", "needs-you", { pending: 1, collaboration: {
+    rootTaskId: parent.id, total: 2, running: 0, needsAttention: 1, reported: 1,
+  } });
+  const done = item("old", "done", { links: shared, seen: true });
+  const busy = item("new", "running", { links: shared });
+  const failed = item("failed", "needs-you", { failed: true });
+  const roleTurn = item("main#1", "done", { kind: "thread", links: { sessionId: "main" }, seen: true });
+  const selected = [parent, done, failed, roleTurn];
+  expect(sidebarBatchTargets([...selected, busy, child], selected, [])).toEqual({
+    archiveIds: [], readIds: [], skipped: 4,
+  });
+  const finished = { ...child, column: "done" as const, pending: 0, collaboration: { ...child.collaboration!, needsAttention: 0 } };
+  expect(sidebarBatchTargets([parent, finished], [finished], [finished.id])).toEqual({
+    archiveIds: [], readIds: ["child"], skipped: 1,
+  });
 });
 
 test("隐藏项目只影响普通项目组，置顶、选中、待处理与主助手仍可见", () => {

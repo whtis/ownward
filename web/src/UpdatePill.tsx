@@ -160,11 +160,14 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
     return (
       <div class="nx-upd-wrap">
         <div class="nx-upd-pill" data-kind="web-reload">
-          <button type="button" class="nx-upd-main" data-act="web-reload-update" onClick={() => location.reload()}>
+          <button type="button" class="nx-upd-main" data-act="web-reload-update" title={reloadTitle} aria-label={reloadLabel} onClick={() => location.reload()}>
             <svg class="nx-upd-ic" viewBox="0 0 20 20" aria-hidden="true">
               <path d="M15.8 10a5.8 5.8 0 1 1-1.7-4.1M15.8 4.2v3.3h-3.3" />
             </svg>
-            <span class="nx-upd-label">{reloadLabel}</span>
+            {isRemote ? <>
+              <span class="nx-upd-label">{t("远端已更新")}</span>
+              <span class="nx-upd-refresh">{t("刷新界面")}</span>
+            </> : <span class="nx-upd-label">{reloadLabel}</span>}
           </button>
           <button
             type="button"

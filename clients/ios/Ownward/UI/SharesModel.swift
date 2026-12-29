@@ -64,10 +64,12 @@ func filterShares(
     _ items: [ShareAdminItem],
     query: String = "",
     visibility: ShareVisibilityFilter = .all,
-    hideExpired: Bool = false
+    hideExpired: Bool = false,
+    archived: Bool = false
 ) -> [ShareAdminItem] {
     items
         .filter { item in
+            if item.archived != archived { return false }
             if hideExpired && item.expired { return false }
             if visibility != .all && item.visibility != visibility.rawValue { return false }
             return matchesShareQuery(item, query: query)
@@ -94,7 +96,7 @@ struct ShareDuplicateGroup: Equatable, Sendable, Identifiable {
 
 func findDuplicateShareGroups(_ items: [ShareAdminItem]) -> [ShareDuplicateGroup] {
     var buckets: [String: (kind: String, sourceId: String, items: [ShareAdminItem])] = [:]
-    for item in items {
+    for item in items where !item.archived {
         guard let src = item.source else { continue }
         let meta: (key: String, kind: String, id: String)? = {
             if let tid = src.taskId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
@@ -261,4 +263,30 @@ func formatShareBytes(_ bytes: Int64) -> String {
         return bytes < 10 * 1024 ? String(format: "%.1f KB", kb) : "\(String(Int(kb.rounded()))) KB"
     }
     return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+}
+
+struct ShareSelection {
+    private var tags: [String: String] = [:]
+
+    static let limit = 200
+    var full: Bool { tags.count >= Self.limit }
+
+    static func stillListed(_ items: [ShareAdminItem], in visible: [ShareAdminItem]) -> Bool {
+        let available = Dictionary(visible.map { ($0.token, $0.stateTag) }, uniquingKeysWith: { a, _ in a })
+        return items.allSatisfy { available[$0.token] == $0.stateTag }
+    }
+
+    func contains(_ item: ShareAdminItem) -> Bool { tags[item.token] == item.stateTag }
+    func chosen(in visible: [ShareAdminItem]) -> [ShareAdminItem] { visible.filter(contains) }
+
+    mutating func toggle(_ item: ShareAdminItem) {
+        if contains(item) { tags.removeValue(forKey: item.token) }
+        else if !full { tags[item.token] = item.stateTag }
+    }
+
+    mutating func toggleAll(_ visible: [ShareAdminItem]) {
+        guard visible.count <= Self.limit else { return }
+        if visible.allSatisfy(contains) { tags.removeAll() }
+        else { tags = Dictionary(visible.map { ($0.token, $0.stateTag) }, uniquingKeysWith: { a, _ in a }) }
+    }
 }

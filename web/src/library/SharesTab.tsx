@@ -11,10 +11,10 @@ import { ListSkeleton } from "../skeleton.tsx";
 import { toast } from "../state/toast.ts";
 import { currentTimeZone, formatTime } from "../time.ts";
 import { relAge } from "../work/list-model.ts";
+import { MoreMenu } from "../MoreMenu.tsx";
 import { LibrarySearch } from "./LibrarySearch.tsx";
 import {
   calcCleanupBytes,
-  defaultCleanupTokenIds,
   defaultCustomExpiryDate,
   filterShares,
   findDuplicateShareGroups,
@@ -37,8 +37,8 @@ import {
   type ShareVisibilityFilter,
 } from "./shares-model.ts";
 import {
-  batchDeleteShareItems,
-  deleteShareItem,
+  organizeShareItems,
+  type ShareAction,
   hideExpiredShares,
   loadShares,
   mobileShareView,
@@ -92,8 +92,8 @@ async function copyText(str: string, okMsg: string): Promise<void> {
   }
 }
 
-function DeleteShareDialog({ item, busy, onCancel, onConfirm }: {
-  item: ShareAdminItem | null;
+function DeleteShareDialog({ items, busy, onCancel, onConfirm }: {
+  items: ShareAdminItem[] | null;
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -103,9 +103,9 @@ function DeleteShareDialog({ item, busy, onCancel, onConfirm }: {
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
-    if (item) openModalDialog(d);
+    if (items) openModalDialog(d);
     else closeModalDialog(d);
-  }, [item]);
+  }, [items]);
   useEffect(() => {
     const d = ref.current;
     return () => { if (d) closeModalDialog(d); };
@@ -116,22 +116,30 @@ function DeleteShareDialog({ item, busy, onCancel, onConfirm }: {
       tabIndex={-1}
       class="nx-dialog lib-confirm-dialog"
       {...backdrop}
-      onClose={() => { if (item && !busy) onCancel(); }}
+      onClose={() => { if (items && !busy) onCancel(); }}
       aria-labelledby="lib-del-title"
     >
-      {item && (
+      {items && (
         <>
           <div class="nx-dialog-head">
             <b id="lib-del-title">{t("删除分享")}</b>
             <DialogCloseButton disabled={busy} onClick={onCancel} />
           </div>
           <div class="lib-confirm-body">
-            <p>{t("确认彻底删除「{0}」？", item.title)}</p>
+            <p>{items.length === 1 ? t("确认彻底删除「{0}」？", items[0]!.title) : t("永久删除这 {0} 份分享？", items.length)}</p>
+            <ul class="lib-delete-list">
+              {items.map(it => (
+                <li key={it.token}>
+                  {items.length > 1 && <strong>{it.title}</strong>}
+                  <span>{visShortText(it.visibility)} · {formatTime(it.createdAt, "short")} · {t("{0} 份快照", it.revisions?.length ?? 0)}</span>
+                </li>
+              ))}
+            </ul>
             <p class="lib-confirm-note">{t("删除后分享链接将立即失效，并永久清理本地分享目录及历史快照，无法恢复。如只是暂不对外公开，可将其切换为「私密」。")}</p>
           </div>
           <div class="nx-dialog-foot lib-confirm-acts">
             <button type="button" class="nx-btn ghost" disabled={busy} onClick={onCancel}>{t("取消")}</button>
-            <button type="button" class="nx-btn danger" disabled={busy} onClick={onConfirm}>{busy ? t("删除中…") : t("确认删除")}</button>
+            <button type="button" class="nx-btn danger" disabled={busy} onClick={onConfirm}>{busy ? t("删除中…") : items.length === 1 ? t("确认删除") : t("永久删除 {0} 份", items.length)}</button>
           </div>
         </>
       )}
@@ -212,7 +220,7 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
     const d = ref.current;
     if (!d) return;
     if (group) {
-      setSelected(defaultCleanupTokenIds(group));
+      setSelected([]);
       openModalDialog(d);
     } else {
       closeModalDialog(d);
@@ -248,7 +256,7 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
           </div>
           <div class="lib-confirm-body">
             <p class="lib-confirm-note">
-              {t("以下 {0} 份分享均来自「{1}」。默认勾选除最新一份外的旧副本，取消勾选即可保留；不会自动改动任何未勾选的旧链接。", group.items.length, group.label)}
+              {t("以下 {0} 份分享均来自「{1}」，可能是不同报告。勾选后确认将永久删除分享和快照，链接立即失效。", group.items.length, group.label)}
             </p>
             <div class="lib-cleanup-list">
               {group.items.map((it) => {
@@ -261,7 +269,7 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
                     <input
                       type="checkbox"
                       checked={checked}
-                      disabled={busy}
+                      disabled={busy || (!checked && selected.length >= 200)}
                       data-cleanup-token={it.token}
                       onChange={() => toggleToken(it.token)}
                     />
@@ -269,7 +277,7 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
                       <div class="lib-cleanup-item-l1">
                         <span class="lib-cleanup-item-title">{it.title}</span>
                         <span class="lib-rev-tag mono">v{rev}</span>
-                        {isLatest && <span class="nx-chip lib-latest-chip">{t("最新（默认保留）")}</span>}
+                        {isLatest && <span class="nx-chip lib-latest-chip">{t("最近更新")}</span>}
                       </div>
                       <div class="lib-cleanup-item-l2 mono">
                         <span>{visShortText(it.visibility)}</span>
@@ -286,7 +294,7 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
               })}
             </div>
             <p class="lib-cleanup-summary">
-              {selected.length > 0
+              {selected.length >= 200 ? t("每次最多选择 200 份") : selected.length > 0
                 ? t("已勾选 {0} 份（将释放 {1}），未勾选的 {2} 份保持不变", selected.length, formatShareBytes(freedBytes), group.items.length - selected.length)
                 : t("请至少勾选 1 份要清理的分享")}
             </p>
@@ -296,7 +304,7 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
             <button
               type="button"
               class="nx-btn danger"
-              disabled={busy || selected.length === 0}
+              disabled={busy || selected.length === 0 || selected.length > 200}
               onClick={() => onConfirm(selected)}
             >
               {busy ? t("清理中…") : t("确认清理 ({0})", selected.length)}
@@ -308,11 +316,12 @@ function CleanupDuplicatesDialog({ group, busy, onCancel, onConfirm }: {
   );
 }
 
-function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
+function ShareDetail({ item, dupGroup, onOpenCleanup, onDelete, organizing }: {
+  organizing: boolean;
   item: ShareAdminItem;
   dupGroup: ShareDuplicateGroup | null;
   onOpenCleanup: (group: ShareDuplicateGroup) => void;
-  onDeleted: () => void;
+  onDelete: () => void;
 }) {
   const shareFrame = useShareNavigation();
   const [busy, setBusy] = useState(false);
@@ -328,7 +337,6 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
   const detailsOpen = details !== null;
   const showCode = details?.showCode ?? false;
   const detailsButton = useRef<HTMLButtonElement>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
   const [rollbackTarget, setRollbackTarget] = useState<ShareRevisionItem | null>(null);
 
@@ -460,16 +468,6 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
     setEditingExpiry(false);
     const nextDate = formatShareExpiryDate(r.share.expiresAt, tz) || check.date;
     toast(t("有效期已修改至 {0}", nextDate));
-  };
-
-  const doDelete = async () => {
-    setBusy(true);
-    const r = await deleteShareItem(item.token);
-    setBusy(false);
-    setConfirmDelete(false);
-    if (!r.ok) { toast(r.msg, "bad"); return; }
-    toast(t("分享已删除"));
-    onDeleted();
   };
 
   const doRollback = async () => {
@@ -854,8 +852,8 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
           <button
             type="button"
             class="nx-btn sm danger lib-sh-del-btn"
-            disabled={busy}
-            onClick={() => setConfirmDelete(true)}
+            disabled={busy || organizing}
+            onClick={onDelete}
           >
             <Ic d={IC_TRASH} size={13} />
             <span>{t("删除")}</span>
@@ -930,13 +928,6 @@ function ShareDetail({ item, dupGroup, onOpenCleanup, onDeleted }: {
         )}
       </div>
 
-      <DeleteShareDialog
-        item={confirmDelete ? item : null}
-        busy={busy}
-        onCancel={() => setConfirmDelete(false)}
-        onConfirm={() => void doDelete()}
-      />
-
       <RollbackShareDialog
         item={item}
         target={rollbackTarget}
@@ -956,53 +947,75 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
   const groupMode = shareGroupMode.value;
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [cleanupGroup, setCleanupGroup] = useState<ShareDuplicateGroup | null>(null);
-  const [cleanupBusy, setCleanupBusy] = useState(false);
-
-  const filtered = useMemo(() => filterShares(all, { q: searchQuery, visibility: vis, hideExpired: hideExp }), [all, searchQuery, vis, hideExp]);
+  const [archived, setArchived] = useState(false);
+  const [selection, setSelection] = useState<ShareAdminItem[] | null>(null);
+  const [toDelete, setToDelete] = useState<ShareAdminItem[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [menuAbove, setMenuAbove] = useState("");
+  const selecting = selection !== null;
+  const filtered = useMemo(() => filterShares(all, { q: searchQuery, visibility: vis, hideExpired: hideExp, archived }),
+    [all, searchQuery, vis, hideExp, archived]);
+  // 详情和列表共用当前结果。折叠组内的行不进入全选，也不能从详情跨组清理。
   const dupGroups = useMemo(() => findDuplicateShareGroups(filtered, t), [filtered]);
-  const allDupGroups = useMemo(() => findDuplicateShareGroups(all, t), [all]);
+  const grouped = groupMode === "duplicates";
+  const visible = useMemo(() => grouped ? dupGroups.flatMap(g => collapsedGroups[g.key] ? [] : g.items) : filtered,
+    [grouped, dupGroups, collapsedGroups, filtered]);
+  const chosen = new Set(selection?.map(row => row.token));
+  const allChecked = visible.length > 0 && visible.every(row => chosen.has(row.token));
+  const selected = selection?.length ?? 0;
+  const toggleRow = (item: ShareAdminItem) => {
+    if (!selection || busy) return;
+    if (chosen.has(item.token)) setSelection(selection.filter(x => x.token !== item.token));
+    else if (selected >= 200) toast(t("每次最多选择 200 份"), "bad");
+    else setSelection([...selection, item]);
+  };
 
-  const dupGroupByToken = useMemo(() => {
-    const map = new Map<string, ShareDuplicateGroup>();
-    for (const g of allDupGroups) {
-      for (const it of g.items) map.set(it.token, g);
-    }
-    return map;
-  }, [allDupGroups]);
-
-  // 全部重复组都清理完后自动切回平铺列表
   useEffect(() => {
-    if (groupMode === "duplicates" && allDupGroups.length === 0) {
-      shareGroupMode.value = "flat";
-    }
-  }, [groupMode, allDupGroups.length]);
+    if (grouped && !dupGroups.length) shareGroupMode.value = "flat";
+  }, [grouped, dupGroups.length]);
 
-  // 地址 ?tab=shares&id=<id> 驱动选中项
   useEffect(() => {
-    if (!sharesLoaded.value) return;
-    if (r.shareId) {
-      const hit = all.find((x) => x.token === r.shareId);
-      if (hit) {
-        selectedShareId.value = hit.token;
-        mobileShareView.value = "detail";
-        return;
-      }
-    }
-    if (!r.shareId && window.innerWidth <= 760) mobileShareView.value = "list";
-    if (!selectedShareId.value || !all.some((x) => x.token === selectedShareId.value)) {
-      const first = filtered[0]?.token ?? all[0]?.token ?? null;
-      selectedShareId.value = first;
-    }
-  }, [r.shareId, sharesLoaded.value, all.length]);
+    setSelection(null);
+    setCleanupGroup(null);
+    setToDelete(null);
+  }, [searchQuery, vis, hideExp, archived, groupMode]);
 
-  const current = useMemo(() => {
-    const id = selectedShareId.value;
-    if (id) {
-      const exact = filtered.find((x) => x.token === id) || all.find((x) => x.token === id);
-      if (exact) return exact;
+  const available = useMemo(() => new Map(visible.map(row => [row.token, row.stateTag])), [visible]);
+  const stillListed = (rows: ShareAdminItem[]) => rows.every(row => available.has(row.token) && available.get(row.token) === row.stateTag);
+  useEffect(() => {
+    if (!busy && selection && !stillListed(selection)) {
+      setSelection(null);
+      setToDelete(null);
+      toast(t("列表有变化，请重新选择"), "bad");
     }
-    return filtered[0] ?? null;
-  }, [selectedShareId.value, filtered, all]);
+  }, [available, busy]);
+
+  useEffect(() => {
+    if (!selecting || busy || toDelete) return;
+    const cancel = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || document.querySelector("dialog[open]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setSelection(null);
+    };
+    document.addEventListener("keydown", cancel, true);
+    return () => document.removeEventListener("keydown", cancel, true);
+  }, [selecting, busy, toDelete]);
+
+  // 已加载过的列表可能尚未包含深链目标，等新数据命中后再定位。普通刷新不抢回手机详情。
+  const linked = r.shareId ? all.find(item => item.token === r.shareId) : undefined;
+  useEffect(() => {
+    if (!sharesLoaded.value || busy) return;
+    if (linked) {
+      setArchived(!!linked.archived);
+      selectedShareId.value = linked.token;
+      mobileShareView.value = "detail";
+    } else if (window.innerWidth <= 760) mobileShareView.value = "list";
+  }, [r.shareId, sharesLoaded.value, linked?.token, linked?.archived]);
+
+  const id = selectedShareId.value;
+  const current = r.shareId ? linked ?? null : visible.find(x => x.token === id) ?? visible[0] ?? null;
+  const currentGroup = dupGroups.find(g => (!grouped || !collapsedGroups[g.key]) && g.items.some(it => it.token === current?.token));
 
   const selectShare = (token: string) => {
     selectedShareId.value = token;
@@ -1010,21 +1023,45 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
     navigate({ tab: "notes", libraryTab: "shares", shareId: token }, { replace: false });
   };
 
-  const doCleanupDuplicates = async (tokens: string[]) => {
-    if (!tokens.length || cleanupBusy) return;
-    setCleanupBusy(true);
-    const res = await batchDeleteShareItems(tokens);
-    setCleanupBusy(false);
+  const showList = (nextArchive: boolean) => {
+    setArchived(nextArchive);
+    shareGroupMode.value = "flat";
+    selectedShareId.value = null;
+    mobileShareView.value = "list";
+    navigate({ tab: "notes", libraryTab: "shares", shareId: null }, { replace: true });
+  };
+
+  const organize = async (action: ShareAction, rows: ShareAdminItem[]) => {
+    if (busy || !rows.length) return;
+    if ((selection || cleanupGroup) && !stillListed(rows)) {
+      setSelection(null);
+      setCleanupGroup(null);
+      setToDelete(null);
+      toast(t("列表有变化，请重新选择"), "bad");
+      return;
+    }
+    setBusy(true);
+    const res = await organizeShareItems(action, rows);
+    setBusy(false);
+    setToDelete(null);
     setCleanupGroup(null);
     if (!res.ok) {
       toast(res.msg, "bad");
       return;
     }
-    toast(t("已清理 {0} 份旧分享（释放 {1}）", res.deletedIds.length, formatShareBytes(res.freedBytes)));
-    const nextId = selectedShareId.value;
-    navigate({ tab: "notes", libraryTab: "shares", shareId: nextId }, { replace: true });
+    setSelection(null);
+    if (route.value === r && rows.some(row => row.token === selectedShareId.value)) {
+      selectedShareId.value = null;
+      mobileShareView.value = "list";
+      navigate({ tab: "notes", libraryTab: "shares", shareId: null }, { replace: true });
+    }
+    if (res.cleanupFailedCount) toast(t("链接已失效，{0} 份分享的文件未完全清理", res.cleanupFailedCount), "bad");
+    else toast(action === "archive" ? t("已归档 {0} 份，访问权限不变", res.count)
+      : action === "restore" ? t("已恢复 {0} 份分享", res.count) : t("已删除 {0} 份分享", res.count));
   };
 
+  const archiveAction = archived ? "restore" : "archive";
+  const archiveLabel = archived ? t("恢复") : t("归档");
   const filterTabs: { id: ShareVisibilityFilter; label: string }[] = [
     { id: "all", label: t("全部") },
     { id: "passcode", label: t("凭码") },
@@ -1033,7 +1070,6 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
   ];
 
   const hasFilters = vis !== "all" || hideExp || Boolean(searchQuery.trim());
-  const dupTotalItems = useMemo(() => dupGroups.reduce((s, g) => s + g.items.length, 0), [dupGroups]);
 
   const renderShareRow = (item: ShareAdminItem, opts: { isLatest?: boolean } = {}) => {
     const active = current?.token === item.token;
@@ -1042,34 +1078,52 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
     const rev = shareRevisionOf(item);
     const ts = item.updatedAt || item.createdAt;
     const age = relAge(ts, Date.now(), t) || formatTime(ts, "short");
-    return (
-      <button
-        key={item.token}
-        type="button"
-        class="lib-sh-row"
-        data-nav-row=""
-        data-share-id={item.token}
-        data-on={active ? "true" : undefined}
-        aria-current={active ? "true" : undefined}
-        onClick={() => selectShare(item.token)}
-      >
-        <div class="lib-sh-row-l1">
-          <span class="lib-sh-row-title">{item.title}</span>
+    const checked = chosen.has(item.token);
+    const content = (
+      <span class="lib-sh-row-text">
+        <span class="lib-sh-row-l1">
+          <span class="lib-sh-row-title" title={item.title}>{item.title}</span>
           {opts.isLatest && <span class="lib-latest-tag">{t("最新")}</span>}
           <span class="lib-rev-tag mono" data-updated={rev > 1 ? "true" : undefined}>v{rev}</span>
           <span class="lib-vis-badge" data-vis={item.visibility}>
             <Ic d={visIcon(item.visibility)} size={11} />
             <span>{visShortText(item.visibility)}</span>
           </span>
-        </div>
-        <div class="lib-sh-row-l2">
+        </span>
+        <span class="lib-sh-row-l2">
           {roleLabel && <span class="lib-sh-row-role">{roleLabel}</span>}
           <span class="lib-sh-row-age mono" title={item.updatedAt ? t("更新于 {0}", formatTime(item.updatedAt, "short")) : formatTime(item.createdAt, "short")}>
             {age}
           </span>
           <span class="lib-sh-row-exp" data-tone={val.tone}>{val.text}</span>
-        </div>
-      </button>
+        </span>
+      </span>
+    );
+    return selecting ? (
+      <label key={item.token} class="lib-sh-line lib-sh-pick" data-on={checked || undefined}>
+        <input type="checkbox" disabled={busy || (!checked && selected >= 200)} checked={checked} aria-label={t("选择「{0}」", item.title)}
+          data-pick={item.token} onChange={() => toggleRow(item)} />
+        {content}
+      </label>
+    ) : (
+      <div key={item.token} class="lib-sh-line" data-on={active || undefined}>
+        <button type="button" class="lib-sh-row" data-nav-row="" data-share-id={item.token}
+          data-on={active || undefined} aria-current={active ? "true" : undefined} onClick={() => selectShare(item.token)}>
+          {content}
+        </button>
+        <span class="lib-sh-more" inert={busy} onClickCapture={e => {
+          const list = e.currentTarget.closest(".lib-sh-list");
+          if (!list) return;
+          const { bottom, top } = list.getBoundingClientRect();
+          const box = e.currentTarget.getBoundingClientRect();
+          setMenuAbove(bottom - box.bottom < 110 && box.top - top > bottom - box.bottom ? item.token : "");
+        }}>
+          <MoreMenu label={t("管理「{0}」", item.title)} down={menuAbove !== item.token} entries={[
+            { key: archiveAction, label: archiveLabel, run: () => organize(archiveAction, [item]) },
+            { key: "delete", label: t("删除"), danger: true, run: () => setToDelete([item]) },
+          ]} />
+        </span>
+      </div>
     );
   };
 
@@ -1093,44 +1147,45 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
               </button>
             ))}
           </div>
-          <div class="lib-sh-subbar">
-            <label class="lib-check">
-              <input
-                type="checkbox"
-                checked={hideExp}
-                onChange={(e) => { hideExpiredShares.value = (e.currentTarget as HTMLInputElement).checked; }}
-              />
-              <span>{t("隐藏已过期")}</span>
-            </label>
-            <div class="lib-sh-subbar-r">
-              {allDupGroups.length > 0 && (
-                <button
-                  type="button"
-                  class="lib-pill lib-dup-pill"
-                  aria-pressed={groupMode === "duplicates"}
-                  aria-label={t("按同来源重复筛选")}
-                  data-dup-toggle="true"
-                  data-on={groupMode === "duplicates" ? "true" : undefined}
-                  onClick={() => { shareGroupMode.value = groupMode === "duplicates" ? "flat" : "duplicates"; }}
-                >
-                  {t("重复组 · {0}", allDupGroups.length)}
+          {selecting ? (
+            <div class="lib-sh-subbar lib-sh-batch" role="group" aria-label={t("批量操作")}>
+              <label class="lib-check" title={t("全选当前列表的 {0} 份分享", visible.length)}>
+                <input type="checkbox" checked={allChecked} disabled={busy || !visible.length || visible.length > 200}
+                  ref={el => { if (el) el.indeterminate = selected > 0 && !allChecked; }}
+                  onChange={() => setSelection(allChecked ? [] : [...visible])} />
+                {t("全选")}
+              </label>
+              <span aria-live="polite">{t("已选 {0} 项", selected)}</span>
+              <button type="button" class="nx-btn sm" disabled={busy || !selected} onClick={() => void organize(archiveAction, selection)}>{archiveLabel}</button>
+              <button type="button" class="nx-btn sm danger" disabled={busy || !selected} onClick={() => setToDelete(selection)}>{t("删除")}</button>
+              <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => setSelection(null)}>{t("取消")}</button>
+              {visible.length > 200 && <span role="status">{t("每次最多选择 200 份")}</span>}
+            </div>
+          ) : (
+            <div class="lib-sh-subbar">
+              <label class="lib-check">
+                <input type="checkbox" checked={hideExp} onChange={e => { hideExpiredShares.value = e.currentTarget.checked; }} />
+                <span>{t("隐藏已过期")}</span>
+              </label>
+              <button type="button" class="lib-pill" aria-pressed={archived} data-on={archived || undefined}
+                data-share-archive="" disabled={busy} onClick={() => showList(!archived)}>
+                {t("已归档")}
+              </button>
+              {dupGroups.length > 0 && (
+                <button type="button" class="lib-pill lib-dup-pill" aria-pressed={grouped} title={t("按同来源重复筛选")}
+                  data-dup-toggle="true" data-on={grouped || undefined}
+                  onClick={() => { shareGroupMode.value = grouped ? "flat" : "duplicates"; }}>
+                  {t("同来源 {0}", dupGroups.length)}
                 </button>
               )}
-              <button type="button" class="nx-icon-btn lib-sh-refresh" title={t("刷新")} aria-label={t("刷新")} onClick={() => void loadShares()}>
-                <Ic d={IC_REFRESH} size={14} />
-              </button>
-            </div>
-          </div>
-          {dupGroups.length > 0 && (
-            <div class="lib-dup-banner">
-              <span class="lib-dup-banner-txt">{t("发现 {0} 组同来源重复（共 {1} 份）", dupGroups.length, dupTotalItems)}</span>
-              <button
-                type="button"
-                class="nx-btn sm ghost lib-dup-banner-btn"
-                onClick={() => { shareGroupMode.value = groupMode === "duplicates" ? "flat" : "duplicates"; }}
-              >
-                {groupMode === "duplicates" ? t("全部平铺") : t("按来源分组")}
-              </button>
+              <div class="lib-sh-subbar-r">
+                <button type="button" class="nx-btn sm" data-share-batch="" disabled={!visible.length || busy}
+                  onClick={() => setSelection([])}>{t("批量")}</button>
+                <button type="button" class="nx-icon-btn lib-sh-refresh" title={t("刷新")} aria-label={t("刷新")}
+                  disabled={busy} onClick={() => void loadShares()}>
+                  <Ic d={IC_REFRESH} size={14} />
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1149,7 +1204,8 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
                 <span>{t("还没有已发布的分享页。角色通过 publish_share 生成的报告会自动出现在这里。")}</span>
               ) : (
                 <>
-                  <span>{t("没有符合条件的分享")}</span>
+                  <span>{archived && !hasFilters ? t("暂无已归档的分享") : t("没有符合条件的分享")}</span>
+                  {archived && <button class="nx-btn sm ghost" type="button" onClick={() => showList(false)}>{t("返回当前分享")}</button>}
                   {hasFilters && (
                     <button
                       type="button"
@@ -1176,6 +1232,7 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
                       <button
                         type="button"
                         class="lib-dup-head-toggle"
+                        disabled={selecting}
                         aria-expanded={!collapsed}
                         onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
                       >
@@ -1186,8 +1243,12 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
                       <button
                         type="button"
                         class="nx-btn sm ghost lib-dup-clean-btn"
+                        disabled={selecting || busy}
                         data-cleanup-group={group.key}
-                        onClick={() => setCleanupGroup(group)}
+                        onClick={() => {
+                          if (collapsed) setCollapsedGroups(prev => ({ ...prev, [group.key]: false }));
+                          setCleanupGroup(group);
+                        }}
                       >
                         {t("清理旧版")}
                       </button>
@@ -1214,30 +1275,30 @@ export function SharesTab({ searchQuery, onQueryChange }: { searchQuery: string;
         </div>
       </aside>
 
+      <DeleteShareDialog items={toDelete} busy={busy}
+        onCancel={() => setToDelete(null)}
+        onConfirm={() => { if (toDelete) void organize("delete", toDelete); }}
+      />
+
       <section class="lib-sh-main">
         {current ? (
-          <ShareDetail
-            key={current.token}
-            item={current}
-            dupGroup={dupGroupByToken.get(current.token) ?? null}
-            onOpenCleanup={(g) => setCleanupGroup(g)}
-            onDeleted={() => {
-              const nextId = selectedShareId.value;
-              navigate({ tab: "notes", libraryTab: "shares", shareId: nextId }, { replace: true });
-            }}
+          <ShareDetail key={current.token} item={current} organizing={selecting || busy}
+            dupGroup={selecting ? null : currentGroup ?? null}
+            onOpenCleanup={setCleanupGroup}
+            onDelete={() => setToDelete([current])}
           />
         ) : (
-          <div class="nx-state">
-            {sharesLoaded.value ? t("选择一条分享查看详情与预览") : t("正在载入分享…")}
+          <div class="lib-sh-empty">
+            {!sharesLoaded.value ? t("正在载入分享…") : r.shareId ? t("找不到这份分享") : t("选择一条分享查看详情与预览")}
           </div>
         )}
       </section>
 
-      <CleanupDuplicatesDialog
-        group={cleanupGroup}
-        busy={cleanupBusy}
+      <CleanupDuplicatesDialog group={cleanupGroup} busy={busy}
         onCancel={() => setCleanupGroup(null)}
-        onConfirm={(tokens) => void doCleanupDuplicates(tokens)}
+        onConfirm={tokens => {
+          if (cleanupGroup) void organize("delete", cleanupGroup.items.filter(x => tokens.includes(x.token)));
+        }}
       />
     </div>
   );

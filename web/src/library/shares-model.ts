@@ -25,6 +25,8 @@ export interface ShareRevisionItem {
 }
 
 export interface ShareAdminItem {
+  archived: boolean;
+  stateTag: string;
   id: string;
   token: string;
   title: string;
@@ -119,13 +121,14 @@ export function matchesShareQuery(item: Pick<ShareAdminItem, "title" | "summary"
 
 export function filterShares(
   items: readonly ShareAdminItem[],
-  opts: { q?: string; visibility?: ShareVisibilityFilter; hideExpired?: boolean },
+  opts: { q?: string; visibility?: ShareVisibilityFilter; hideExpired?: boolean; archived?: boolean },
 ): ShareAdminItem[] {
   const q = opts.q || "";
   const vis = opts.visibility || "all";
   const hideExpired = Boolean(opts.hideExpired);
   return items
     .filter((item) => {
+      if (!!item.archived !== !!opts.archived) return false;
       if (hideExpired && item.expired) return false;
       if (vis !== "all" && item.visibility !== vis) return false;
       return matchesShareQuery(item, q);
@@ -193,10 +196,6 @@ export function findDuplicateShareGroups(items: readonly ShareAdminItem[], t: Tr
     });
   }
   return groups.sort((a, b) => shareActivityMs(b.latest) - shareActivityMs(a.latest));
-}
-
-export function defaultCleanupTokenIds(group: Pick<ShareDuplicateGroup, "older">): string[] {
-  return group.older.map((x) => x.token);
 }
 
 export function calcCleanupBytes(items: readonly ShareAdminItem[], selectedTokens: ReadonlySet<string>): number {

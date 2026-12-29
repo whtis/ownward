@@ -1026,7 +1026,10 @@ test("划选引用仅限单条消息正文，保留分享，送出时带选字�
     expect(quoteSelection()).toBeNull();
     expect(root.querySelector('[data-act="share-selection"]')).not.toBeNull();
     await select(risk, risk);
-    expect(root.querySelector('[data-act="share-selection"]')).not.toBeNull();
+    const bar = root.querySelector(".nx-selection")!;
+    expect([...bar.querySelectorAll("button")].map(b => b.getAttribute("aria-label"))).toEqual(["引用回复", "分享所选"]);
+    expect(bar.querySelectorAll('svg[aria-hidden="true"]')).toHaveLength(2);
+    expect(bar.textContent).toBe("");
     await click(quoteSelection());
     expect(preview()?.textContent).toContain("并发风险");
     expect(preview()?.textContent).not.toContain("头部");

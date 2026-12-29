@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -104,6 +105,7 @@ internal class ChatInboxState(val client: OwnwardClient) {
 @Composable
 internal fun ChatInboxScreen(
     state: ChatInboxState,
+    onConsult: (String) -> Unit,
     pendingSessionIds: List<String>,
     onNew: () -> Unit,
     onOpen: (String) -> Unit,
@@ -150,6 +152,13 @@ internal fun ChatInboxScreen(
         chatRows(assistant, items, state.recent, if (withHistory) state.archived else emptyList(), hits,
             work.pinned, scope, q, pendingSessionIds, work.assistantName)
     }
+    var picked by remember(scope, q) { mutableStateOf<Set<String>?>(null) }
+    var batchBusy by remember { mutableStateOf(false) }
+    val choosing = picked != null
+    val chosen = rows.filter { !it.archived && it.id in picked.orEmpty() }
+    val batch = remember(items, chosen, pendingSessionIds) {
+        if (chosen.isEmpty()) ChatBatch(emptyList(), emptyList()) else chatBatch(items, chosen, pendingSessionIds)
+    }
     val controls = remember(assistant) { chatControls(assistant, null) }
     val otherConsults = remember(assistant) { activityByThread(assistant).other }
     val error = listOfNotNull(
@@ -175,6 +184,52 @@ internal fun ChatInboxScreen(
                     launch { state.refreshRecent(false) }
                 }
             } finally { refreshing = false }
+        }
+    }
+    fun runBatch(archive: Boolean) {
+        val ids = if (archive) batch.archiveIds else batch.readIds
+        if (batchBusy || ids.isEmpty()) return
+        val limit = if (archive) 200 else 500
+        if (ids.size > limit) {
+            jobs.launch { snackbar.showSnackbar(tr("一次最多处理 $limit 个会话", "Select at most $limit chats")) }
+            return
+        }
+        batchBusy = true
+        jobs.launch {
+            try {
+                val receipt = if (archive) client.archiveSelected(ids) else null
+                val changed = if (receipt != null) {
+                    if (!receipt.ok) error(receipt.msg)
+                    receipt.ids
+                } else {
+                    val result = client.workItemsSeenAll(ids, includeAutomated = false)
+                    if (!result.ok) error(result.msg)
+                    result.marked
+                }.intersect(ids.toSet()).toList()
+                if (changed.isNotEmpty()) picked = null
+                state.results = null
+                refresh()
+                val count = changed.size
+                val skipped = chosen.size - count
+                val message = if (archive) tr("已归档 $count 个会话，跳过 $skipped 个", "Archived $count, skipped $skipped")
+                    else tr("已读 $count 个会话，跳过 $skipped 个", "Marked $count read, skipped $skipped")
+                val action = snackbar.showSnackbar(message, if (count > 0) tr("撤销", "Undo") else null, duration = SnackbarDuration.Short)
+                if (action == SnackbarResult.ActionPerformed && changed.isNotEmpty()) {
+                    if (receipt != null) {
+                        val restored = client.archiveSelected(changed, undo = receipt)
+                        if (!restored.ok || !restored.ids.containsAll(changed)) error(restored.msg)
+                    } else {
+                        val restored = client.workItemsUnread(changed)
+                        if (!restored.ok) error(restored.msg)
+                    }
+                    state.results = null
+                    refresh()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                refresh()
+                snackbar.showSnackbar(e.message?.takeIf { it.isNotBlank() } ?: tr("操作失败", "Action failed"))
+            } finally { batchBusy = false }
         }
     }
     fun open(row: ChatRow) {
@@ -231,41 +286,68 @@ internal fun ChatInboxScreen(
         focus.clearFocus()
         changeFilter("", scope)
     }
+    BackHandler(enabled = choosing) { if (!batchBusy) picked = null }
     Scaffold(
         containerColor = ownwardColors.Bg,
         contentWindowInsets = WindowInsets.statusBars,
         snackbarHost = { SnackbarHost(snackbar, Modifier.padding(bottom = LocalBottomBarPadding.current)) },
         topBar = {
             Column(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp)) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("会话", "Chats"), style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { focus.clearFocus(); onNew() }) {
-                        Box(Modifier.size(38.dp).background(ownwardColors.Accent, CircleShape), contentAlignment = Alignment.Center) {
-                            Icon(Icons.Filled.Add, tr("新建会话", "New chat"), tint = MaterialTheme.colorScheme.onPrimary)
+                if (choosing) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("已选 ${chosen.size} 个会话", "${chosen.size} selected"), modifier = Modifier.weight(1f))
+                        TextButton(enabled = !batchBusy, onClick = { picked = null }) { Text(tr("取消", "Cancel")) }
+                    }
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                        TextButton(enabled = !batchBusy && chosen.isNotEmpty() && work.payload != null, onClick = {
+                            if (batch.archiveIds.isEmpty()) jobs.launch {
+                                snackbar.showSnackbar(tr("已跳过进行中、待处理、子任务或长期会话", "Skipped active, pending, child or persistent chats"))
+                            } else runBatch(true)
+                        }) { Text(tr("归档", "Archive")) }
+                        TextButton(enabled = !batchBusy && batch.readIds.isNotEmpty(), onClick = { runBatch(false) }) {
+                            Text(tr("标为已读", "Mark read"))
+                        }
+                        TextButton(enabled = !batchBusy && chosen.size >= 2, onClick = {
+                            val draft = chatConsultDraft(chosen)
+                            if (draft == null) jobs.launch { snackbar.showSnackbar(tr("摘要太长，请少选几个会话", "Summary too long. Select fewer chats.")) }
+                            else { picked = null; onConsult(draft) }
+                        }) { Text(tr("一起问", "Ask together")) }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("会话", "Chats"), style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        if (scope != ChatScope.ARCHIVED) {
+                            TextButton(enabled = !batchBusy && mutating.isEmpty() && rows.any { !it.archived },
+                                onClick = { focus.clearFocus(); picked = emptySet() }) { Text(tr("多选", "Select")) }
+                        }
+                        IconButton(onClick = { focus.clearFocus(); onNew() }) {
+                            Box(Modifier.size(38.dp).background(ownwardColors.Accent, CircleShape), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Filled.Add, tr("新建会话", "New chat"), tint = MaterialTheme.colorScheme.onPrimary)
+                            }
                         }
                     }
-                }
-                SearchField(
-                    query, { changeFilter(it, scope) }, { changeFilter("", scope); focus.clearFocus() },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = tr("搜索会话、角色、项目或消息", "Search chats, roles, projects or messages"),
-                    persistent = true,
-                )
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                    ChatScope.entries.forEach { tab ->
-                        val selected = scope == tab
-                        Column(
-                            Modifier.heightIn(min = 50.dp).widthIn(min = 44.dp)
-                                .selectable(selected, role = Role.Tab) { focus.clearFocus(); changeFilter(query, tab) },
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text(tab.label, style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                color = if (selected) ownwardColors.Accent else ownwardColors.TextDim,
-                                modifier = Modifier.padding(top = 14.dp, bottom = 11.dp))
-                            if (selected) Box(Modifier.width(26.dp).height(3.dp).background(ownwardColors.Accent, CircleShape))
+                    SearchField(
+                        query, { changeFilter(it, scope) }, { changeFilter("", scope); focus.clearFocus() },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = tr("搜索会话、角色、项目或消息", "Search chats, roles, projects or messages"),
+                        persistent = true,
+                    )
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        ChatScope.entries.forEach { tab ->
+                            val selected = scope == tab
+                            Column(
+                                Modifier.heightIn(min = 50.dp).widthIn(min = 44.dp)
+                                    .selectable(selected, role = Role.Tab) { focus.clearFocus(); changeFilter(query, tab) },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(tab.label, style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (selected) ownwardColors.Accent else ownwardColors.TextDim,
+                                    modifier = Modifier.padding(top = 14.dp, bottom = 11.dp))
+                                if (selected) Box(Modifier.width(26.dp).height(3.dp).background(ownwardColors.Accent, CircleShape))
+                            }
                         }
                     }
                 }
@@ -284,7 +366,7 @@ internal fun ChatInboxScreen(
                     ErrorBanner(error)
                     TextButton(onClick = ::refresh, modifier = Modifier.padding(start = 12.dp)) { Text(tr("重试", "Retry")) }
                 }
-                if (!withHistory && scope != ChatScope.ROLE) {
+                if (!choosing && !withHistory && scope != ChatScope.ROLE) {
                     assistant?.breaker?.let { item("breaker") { AssistantBreakerBanner(it) } }
                     if (controls.isNotEmpty()) item("controls") {
                         ThreadControls(client, controls, snackbar) { state.refreshAssistant() }
@@ -311,8 +393,13 @@ internal fun ChatInboxScreen(
                     }
                 }
                 items(rows, key = { "chat-${it.id}" }) { row ->
-                    InboxRow(row, work.timezone, onClick = { open(row) },
-                        onMenu = if (row.sessionId !in mutating &&
+                    InboxRow(row, work.timezone, checked = picked?.contains(row.id), enabled = !choosing || (!row.archived && !batchBusy),
+                        onClick = {
+                            val ids = picked
+                            if (ids == null) open(row)
+                            else if (!row.archived && !batchBusy) picked = if (row.id in ids) ids - row.id else ids + row.id
+                        },
+                        onMenu = if (!choosing && !batchBusy && row.sessionId !in mutating &&
                             (row.archived || (work.payload != null && row.canArchive) || row.item?.let(::pinRefOfItem) != null))
                             ({ menu = row }) else null)
                 }
@@ -350,16 +437,19 @@ internal fun ChatInboxScreen(
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun InboxRow(row: ChatRow, timezone: String?, onClick: () -> Unit, onMenu: (() -> Unit)?) {
+private fun InboxRow(row: ChatRow, timezone: String?, checked: Boolean?, enabled: Boolean, onClick: () -> Unit, onMenu: (() -> Unit)?) {
     val palette = ownwardColors
     val whenLabel = chatTimeLabel(row.lastAt, System.currentTimeMillis(), timezone)
     val sender = row.sender.trim()
-    val actions = if (onMenu != null) Modifier.combinedClickable(onClick = onClick, onLongClick = onMenu)
+    val actions = if (checked != null) Modifier.toggleable(checked, enabled, Role.Checkbox) { onClick() }
+        else if (onMenu != null) Modifier.combinedClickable(onClick = onClick, onLongClick = onMenu)
         else Modifier.clickable(onClick = onClick)
     Column(Modifier.fillMaxWidth().then(actions)) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            if (row.assistant) {
+            if (checked != null) {
+                Checkbox(checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.size(44.dp))
+            } else if (row.assistant) {
                 Image(painterResource(R.drawable.achai_avatar), null, contentScale = ContentScale.Crop,
                     modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)))
             } else {

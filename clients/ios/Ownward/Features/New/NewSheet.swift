@@ -93,7 +93,15 @@ struct DraftView: View {
     let target: NewTarget
     var openAssistant: () -> Void = {}
     let onSent: (WorkFocus) -> Void
-    @State private var text = ""
+    @State private var text: String
+
+    init(client: OwnwardClient, target: NewTarget, text: String = "", openAssistant: @escaping () -> Void = {}, onSent: @escaping (WorkFocus) -> Void) {
+        self.client = client
+        self.target = target
+        self.openAssistant = openAssistant
+        self.onSent = onSent
+        _text = State(initialValue: text)
+    }
     @State private var pendingImages: [PendingImage] = []
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var uploadScope: String?

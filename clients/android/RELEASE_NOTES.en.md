@@ -1,9 +1,9 @@
-# Ownward for Android 4.13.0
+# Ownward for Android 4.14.0
 
-Build 202612271.
+Build 202612291.
 
-- Added mobile session forking and moved live per-session / per-role engine quota usage and reset times into the composer.
-- Fixed Markdown links inside bold spans and Library relative/preview URLs, separated link taps from text selection and whole-message copy, and added redacted local share card previews with Android 14+ foreground screenshot callback support (without reading gallery photos).
-- Includes in-app updater stability fixes: keeps the update bottom sheet steady during downloads, allows collapsing non-forced downloads to run in the background, and retries automatically on stream drops or timeouts.
+- Select conversations to archive them, mark ordinary results as read, or prepare a comparison draft. Review and edit before sending. Pending requests stay open.
+- Manage shares from the row menu or select filtered results to archive, restore or delete together. Permanent deletion requires confirmation.
+- Quote selected chat text or preview a redacted share card.
 
-Check for updates in Settings or install the signed APK from the release page.
+Use Ownward 4.14.0 or later on the host for batch management.

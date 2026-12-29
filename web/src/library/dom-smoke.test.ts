@@ -101,21 +101,25 @@ const { win, h, render, act, mount, until, sleep, click, pressKey, inputValue, b
     }
     if (p === "/api/vault/prefs") return { ok: true, recent: [], pinned: [], tabs: vaultTabsDb };
     if (p === "/api/vault/search") return noteSearchResponse ?? { ok: true, hits: [], total: 0, skipped: 0, truncated: false };
-    if (p === "/api/shares" && method === "GET") return { ok: true, shares: shareDb };
-    if (p === "/api/shares/batch-delete" && method === "POST") {
-      const ids: string[] = Array.isArray(body?.ids) ? body.ids : [];
-      const idSet = new Set(ids);
-      let freedBytes = 0;
-      const deletedIds: string[] = [];
-      shareDb = shareDb.filter((x) => {
-        if (idSet.has(x.token)) {
-          deletedIds.push(x.token);
-          freedBytes += x.storageBytes ?? x.bytes ?? 0;
-          return false;
+    if (p === "/api/shares" && method === "GET") {
+      for (const row of shareDb) row.stateTag ??= "initial";
+      return { ok: true, shares: shareDb };
+    }
+    if (p === "/api/shares/organize" && method === "POST") {
+      const tags: Record<string, string> = {};
+      for (const item of body.items) {
+        const row = shareDb.find(x => x.token === item.id);
+        if (!row || row.stateTag !== item.stateTag) return jsonRes({ ok: false, msg: "已变更" }, 409);
+      }
+      for (const item of body.items) {
+        if (body.action === "delete") shareDb = shareDb.filter(x => x.token !== item.id);
+        else {
+          const row = shareDb.find(x => x.token === item.id);
+          row.archived = body.action === "archive";
+          tags[row.token] = row.stateTag = body.action;
         }
-        return true;
-      });
-      return { ok: true, deletedIds, notFoundIds: [], freedBytes, msg: `已删除 ${deletedIds.length} 份分享` };
+      }
+      return { ok: true, count: body.items.length, tags };
     }
     if (p.startsWith("/api/shares/") && p.endsWith("/rollback") && method === "POST") {
       const id = decodeURIComponent(p.slice("/api/shares/".length, -"/rollback".length));
@@ -186,11 +190,6 @@ const { win, h, render, act, mount, until, sleep, click, pressKey, inputValue, b
       shareDb[idx] = cur;
       const result = { ok: true, share: cur, ...(generatedPasscode ? { generatedPasscode: true } : {}) };
       return body.resetPasscode && resetResponse ? resetResponse.then(() => result) : result;
-    }
-    if (p.startsWith("/api/shares/") && method === "DELETE") {
-      const id = decodeURIComponent(p.slice("/api/shares/".length));
-      shareDb = shareDb.filter((x) => x.token !== id);
-      return { ok: true, msg: "分享已删除" };
     }
     return { ok: true };
   },
@@ -693,11 +692,146 @@ test("分享权限/访问码/永久/溯源/沙箱预览与删除确认", async (
   const dialog = root.querySelector("dialog.lib-confirm-dialog") as HTMLDialogElement;
   expect(dialog?.textContent).toContain("确认彻底删除「Q4 竞品价格分析」");
   await act(async () => { findBtn(dialog, "确认删除")!.click(); await sleep(40); });
-  expect(requests.some((r) => r.method === "DELETE" && r.url === `/api/shares/${SHARE_1}`)).toBe(true);
+  expect(requests.find(r => r.path === "/api/shares/organize")?.body).toEqual({ action: "delete", items: [{ id: SHARE_1, stateTag: "initial" }] });
 
   render(null, root);
   resetSharesStore();
   resetNotes();
+});
+
+test("行尾菜单不打开预览，归档、刷新、搜索、恢复和取消删除均只作用于点击行", async () => {
+  resetDb();
+  requests.length = 0;
+  const router = await import("../router.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const store = await import("./shares-store.ts");
+  store.resetSharesStore();
+  history.replaceState(null, "", "/library?tab=shares");
+  router.resetRouteForTests();
+  const root = await mount(h(LibraryPage, {}));
+  const rows = () => [...root.querySelectorAll<HTMLElement>(".lib-sh-row")].map(x => x.dataset.shareId);
+  const more = () => click(root.querySelector(`[data-share-id="${SHARE_2}"] + .lib-sh-more button`));
+  const action = (key: string) => click(root.querySelector(`.lib-sh-more [data-key="${key}"]`));
+  const archiveList = () => click(root.querySelector("[data-share-archive]"));
+  await until(() => rows().length === 2);
+  await more();
+  expect(root.querySelector(".lib-sh-title")?.textContent).toBe(shareDb[0].title);
+  await action("delete");
+  const dialog = root.querySelector("#lib-del-title")!.closest("dialog")!;
+  expect(dialog.textContent).toContain(shareDb[1].title);
+  await click(findBtn(dialog, "取消"));
+  expect(requests.some(r => r.path === "/api/shares/organize")).toBe(false);
+  await more();
+  await action("archive");
+  expect(rows()).toEqual([SHARE_1]);
+  await click(root.querySelector(".lib-sh-refresh"));
+  expect(rows()).toEqual([SHARE_1]);
+  await archiveList();
+  expect(rows()).toEqual([SHARE_2]);
+  await inputValue(root.querySelector("input[type=search]")!, "历史");
+  await more();
+  await action("restore");
+  expect(rows()).toEqual([]);
+  await archiveList();
+  expect(rows()).toEqual([SHARE_2]);
+  expect(shareDb[1].expired).toBe(true);
+  render(null, root);
+  store.resetSharesStore();
+});
+
+test("批量全选只选当前筛选，过滤变化清空，支持跨来源、逐行取消和过期项恢复", async () => {
+  resetDb();
+  requests.length = 0;
+  const extra = "AnotherShareToken123456";
+  shareDb.push({ ...shareDb[0], token: extra, id: extra, title: "另一个报告", summary: "" });
+  const router = await import("../router.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const store = await import("./shares-store.ts");
+  store.resetSharesStore();
+  history.replaceState(null, "", "/library?tab=shares");
+  router.resetRouteForTests();
+  const root = await mount(h(LibraryPage, {}));
+  const batch = () => click(root.querySelector("[data-share-batch]"));
+  const pick = () => click(root.querySelector(".lib-sh-batch input"));
+  const button = (name: string) => click(findBtn(root.querySelector(".lib-sh-batch")!, name));
+  const checked = () => [...root.querySelectorAll<HTMLInputElement>("[data-pick]:checked")].map(x => x.dataset.pick);
+  const writes = () => requests.filter(r => r.path === "/api/shares/organize");
+  const search = await until(() => root.querySelector<HTMLInputElement>("input[type=search]"));
+  await until(() => root.querySelectorAll(".lib-sh-row").length === 3);
+  await batch();
+  expect(checked()).toEqual([]);
+  await pick();
+  expect(checked()).toHaveLength(3);
+  await inputValue(search, "竞品");
+  expect(checked()).toEqual([]);
+  expect(root.querySelector(".lib-dup-chip")).toBeNull();
+  await batch();
+  await pick();
+  expect(checked()).toEqual([SHARE_1]);
+  await button("删除");
+  const dialog = root.querySelector("#lib-del-title")!.closest("dialog")!;
+  expect(dialog.textContent).not.toContain("另一个报告");
+  await click(findBtn(dialog, "取消"));
+  expect(writes()).toHaveLength(0);
+  await click(root.querySelector('[aria-label="清空搜索"]'));
+  await batch();
+  await pick();
+  await click(root.querySelector(`[data-pick="${extra}"]`));
+  expect(checked().sort()).toEqual([SHARE_1, SHARE_2]);
+  await button("归档");
+  expect(writes().at(-1)?.body.items.map((x: any) => x.id).sort()).toEqual([SHARE_1, SHARE_2]);
+  await click(root.querySelector("[data-share-archive]"));
+  await batch();
+  await pick();
+  await button("恢复");
+  expect(shareDb.some(x => x.archived)).toBe(false);
+  await click(root.querySelector("[data-share-archive]"));
+  await batch();
+  await pick();
+  await click(root.querySelector(`[data-pick="${extra}"]`));
+  await button("删除");
+  expect(dialog.querySelectorAll("li")).toHaveLength(2);
+  expect(dialog.textContent).not.toContain("另一个报告");
+  await click(findBtn(dialog, "永久删除 2 份"));
+  expect(shareDb.map(x => x.id)).toEqual([extra]);
+  render(null, root);
+  store.resetSharesStore();
+});
+
+test("已归档深链等待新列表，分组缩小后不保留离开当前视图的选择", async () => {
+  resetDb();
+  const router = await import("../router.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const store = await import("./shares-store.ts");
+  store.resetSharesStore();
+  await store.loadShares();
+  const first = "AnotherShareToken123456";
+  const second = "AnotherShareToken123457";
+  shareDb[1].source = { taskId: "task-2" };
+  shareDb.push({ ...shareDb[0], id: first, token: first, title: "第一组同源" },
+    { ...shareDb[1], id: second, token: second, title: "第二组同源" },
+    { ...shareDb[0], id: "ArchivedShareToken12345", token: "ArchivedShareToken12345", archived: true, title: "归档深链" });
+  history.replaceState(null, "", "/library?tab=shares&id=ArchivedShareToken12345");
+  router.resetRouteForTests();
+  const root = await mount(h(LibraryPage, {}));
+  await until(() => root.querySelector(".lib-sh-title")?.textContent === "归档深链");
+  expect(root.querySelectorAll(".lib-sh-row")).toHaveLength(1);
+  await click(root.querySelector("[data-share-archive]"));
+  await click(root.querySelector("[data-dup-toggle]"));
+  expect(root.querySelectorAll(".lib-dup-group")).toHaveLength(2);
+  await click(root.querySelector("[data-share-batch]"));
+  await click(root.querySelector(`[data-pick="${SHARE_1}"]`));
+  shareDb = shareDb.filter(row => row.token !== first);
+  await act(async () => { await store.loadShares(); });
+  await until(() => root.querySelectorAll(".lib-dup-group").length === 1);
+  expect(root.querySelector(".lib-sh-batch")).toBeNull();
+  await click(root.querySelector("[data-share-batch]"));
+  await click(root.querySelector(".lib-sh-batch input"));
+  expect([...root.querySelectorAll<HTMLInputElement>("[data-pick]:checked")].map(x => x.dataset.pick).sort()).toEqual([second, SHARE_2]);
+  await pressKey("Escape");
+  expect(root.querySelector(".lib-sh-batch")).toBeNull();
+  render(null, root);
+  store.resetSharesStore();
 });
 
 test("版本展示、历史快照一键回滚与同来源重复分组快捷清理", async () => {
@@ -786,15 +920,19 @@ test("版本展示、历史快照一键回滚与同来源重复分组快捷清�
   const iframeAfterRb = root.querySelector("iframe.lib-sh-iframe") as HTMLIFrameElement;
   expect(iframeAfterRb.getAttribute("src")).toContain("_rev=3");
 
-  // 2. 同来源重复识别：出现重复提示条与分组视角，点「清理旧版」默认勾选 2 条旧副本、取消勾选 1 条后仅清理所选 1 条
-  expect(root.querySelector(".lib-dup-banner")?.textContent).toContain("发现 1 组同来源重复");
+  // 同源未必是同一份内容。只提供一个来源筛选入口，默认零勾选。
+  expect(root.querySelector(".lib-dup-banner")).toBeNull();
+  expect(root.querySelector(".lib-dup-pill")?.textContent).toContain("同来源 1");
   const dupToggle = root.querySelector('[data-dup-toggle="true"]') as HTMLButtonElement;
   expect(dupToggle).toBeTruthy();
   await act(async () => { dupToggle.click(); await sleep(20); });
   expect(root.querySelector('[data-dup-group="task:task-pricing-1"]')).toBeTruthy();
 
+  await click(root.querySelector(".lib-dup-head-toggle"));
+  expect(root.querySelector(".lib-dup-items")).toBeNull();
   const cleanBtn = root.querySelector('[data-cleanup-group="task:task-pricing-1"]') as HTMLButtonElement;
   await act(async () => { cleanBtn.click(); await sleep(20); });
+  expect(root.querySelector(".lib-dup-items")).toBeTruthy();
   const cleanDialog = root.querySelector("dialog.lib-cleanup-dialog") as HTMLDialogElement;
   expect(cleanDialog).toBeTruthy();
 
@@ -802,19 +940,18 @@ test("版本展示、历史快照一键回滚与同来源重复分组快捷清�
   const dup1Cb = cleanDialog.querySelector(`[data-cleanup-token="${DUP_1}"]`) as HTMLInputElement;
   const dup2Cb = cleanDialog.querySelector(`[data-cleanup-token="${DUP_2}"]`) as HTMLInputElement;
   expect(latestCb.checked).toBe(false);
-  expect(dup1Cb.checked).toBe(true);
-  expect(dup2Cb.checked).toBe(true);
+  expect(dup1Cb.checked).toBe(false);
+  expect(dup2Cb.checked).toBe(false);
 
-  // 手动取消勾选 DUP_2，只删除 DUP_1
-  await act(async () => { dup2Cb.click(); await sleep(20); });
+  await click(dup1Cb);
   expect(dup2Cb.checked).toBe(false);
 
   const confirmClean = [...cleanDialog.querySelectorAll("button")].find((b) => b.textContent?.includes("确认清理 (1)")) as HTMLButtonElement;
   expect(confirmClean).toBeTruthy();
   await act(async () => { confirmClean.click(); await sleep(40); });
 
-  const batchReq = requests.find((r) => r.method === "POST" && r.url === "/api/shares/batch-delete");
-  expect(batchReq?.body).toEqual({ ids: [DUP_1] });
+  const batchReq = requests.find((r) => r.method === "POST" && r.url === "/api/shares/organize");
+  expect(batchReq?.body).toEqual({ action: "delete", items: [{ id: DUP_1, stateTag: "initial" }] });
   // DUP_1 被删，SHARE_1 与未勾选的 DUP_2 完好保留
   expect(root.querySelector(`[data-share-id="${DUP_1}"]`)).toBeNull();
   expect(root.querySelector(`[data-share-id="${DUP_2}"]`)).toBeTruthy();

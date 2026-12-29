@@ -261,7 +261,7 @@ test("V4 宽侧栏：顶栏四行 + 新建会话入口、双行轻控视图/范�
   await until(() => calls.includes("/api/dev/recent") && root.querySelectorAll('.nx-rail.nx-sidebar [data-work-sidebar] [data-group="working"] .nx-sb-matter').length === 20);
   const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
   // 第 1 行为单一视图/范围下拉触发器（默认分组 ▾），不再出现旧分段槽与悬空文字版「全部已读」
-  const viewTrigger = sb.querySelector<HTMLButtonElement>('.nx-sb-view-trigger[data-act="sb-view-menu"]')!;
+  let viewTrigger = sb.querySelector<HTMLButtonElement>('.nx-sb-view-trigger[data-act="sb-view-menu"]')!;
   expect(viewTrigger).not.toBeNull();
   expect(viewTrigger.textContent).toContain("默认分组");
   expect(sb.querySelector(".nx-sb-views")).toBeNull();
@@ -298,9 +298,17 @@ test("V4 宽侧栏：顶栏四行 + 新建会话入口、双行轻控视图/范�
 
   const pickRow = async (sel: string) => act(async () => { sb.querySelector<HTMLElement>(sel)!.click(); await sleep(20); });
   await pickRow('[data-act="consult-select"]');
+  expect(sb.querySelector(".nx-sb-sec-title")?.textContent).toBe("已选 0 个会话");
+  expect(sb.querySelector('[data-act="sb-view-menu"]')).toBeNull();
+  expect(sb.querySelector(".nx-sb-filter-bar")).toBeNull();
+  const buttons = [...sb.querySelectorAll<HTMLButtonElement>(".nx-sb-batch button")];
+  expect(buttons.map((b) => b.textContent)).toEqual(["归档", "标为已读", "一起问"]);
+  expect(buttons.every((b) => b.disabled)).toBe(true);
+  expect(buttons[2]!.title).toContain((await import("../state/assistant-name.ts")).assistantName());
   await pickRow('.nx-sb-matter[data-id="act-1"]');
   expect(sb.querySelector<HTMLButtonElement>('[data-act="consult-ask"]')?.disabled).toBe(true);
   await pickRow('.nx-sb-matter[data-id="act-6"]');
+  expect(sb.querySelector(".nx-sb-sec-title")?.textContent).toBe("已选 2 个会话");
   expect(router.route.value.item).toBe("assistant");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-6"]')?.getAttribute("data-unread")).toBe("true");
   expect(sb.querySelector('[data-act="sb-seen"]')).toBeNull();
@@ -315,6 +323,7 @@ test("V4 宽侧栏：顶栏四行 + 新建会话入口、双行轻控视图/范�
   await act(async () => { (mainEntry as HTMLElement).click(); await sleep(30); });
   expect(router.route.value.item).toBe("assistant");
 
+  viewTrigger = sb.querySelector<HTMLButtonElement>('[data-act="sb-view-menu"]')!;
   // 点击「工作中」组头可折叠释放侧栏高度，再点恢复展开
   await act(async () => { workingToggle.click(); await sleep(20); });
   expect(workingToggle.getAttribute("aria-expanded")).toBe("false");
@@ -438,6 +447,92 @@ test("V4 宽侧栏：顶栏四行 + 新建会话入口、双行轻控视图/范�
   } finally {
     render(null, root);
     root.remove();
+  }
+});
+
+test("侧栏多选只标记选中的普通未读，混选归档部分成功仅撤销成功项，失败保留勾选", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const work = await import("../state/work.ts");
+  const { toastNow } = await import("../state/toast.ts");
+  const { markAllPlainUnread } = await import("./unread-actions.ts");
+  const roleStore = await import("../role-workspace/store.ts");
+  const prevFetch = g.fetch;
+  const prevWork = work.workItems.value;
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  const button = (name: string) => root.querySelector<HTMLButtonElement>(`[data-act="${name}"]`)!;
+  const row = (id: string) => root.querySelector<HTMLElement>(`.nx-sb-matter[data-id="${id}"]`)!;
+  const click = async (el: HTMLElement) => act(async () => { el.click(); await sleep(15); });
+  const posts: Array<{ ids: string[]; skipActive?: boolean; restore?: boolean }> = [];
+  let failRead = true;
+  try {
+    work.setSidebarScope("all");
+    work.setSidebarKindFilter("all");
+    work.setGroupMode("status");
+    work.sidebarGroupsOpen.value = {};
+    work.sidebarArchiveOpen.value = false;
+    markedSeen.clear();
+    seenAllPosts.length = 0;
+    await markAllPlainUnread([]);
+    expect(seenAllPosts).toHaveLength(0);
+    g.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      if (failRead && String(input).endsWith("/api/work/items/seen-all")) {
+        failRead = false;
+        return Response.json({ ok: false, msg: "已读请求失败" }, { status: 503 });
+      }
+      if (String(input).endsWith("/api/sessions/archive-batch") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        posts.push(body);
+        if (posts.length === 1) return Response.json({ ok: false, msg: "归档被拒绝" }, { status: 409 });
+        return Response.json({ ok: true, ids: ["done-1"] });
+      }
+      return prevFetch(input, init);
+    };
+    await work.refreshWork();
+    await act(() => render(h(SidebarMatters, {}), root));
+    await click(button("consult-select"));
+    await click(row("act-1"));
+    await click(row("need-1"));
+    expect(button("sb-batch-read").disabled).toBe(true);
+    await click(button("sb-batch-archive"));
+    expect(posts).toHaveLength(0);
+    expect(toastNow.value?.text).toContain("没有可归档");
+    await click(row("act-6"));
+    await click(row("done-1"));
+    await click(button("sb-batch-read"));
+    expect(toastNow.value?.text).toBe("已读请求失败");
+    expect(row("act-6").getAttribute("aria-pressed")).toBe("true");
+    expect(row("act-6").dataset.unread).toBe("true");
+    await click(button("sb-batch-read"));
+    expect(seenAllPosts).toEqual([{ ids: ["act-6"] }]);
+    expect(markedSeen.has("act-7")).toBe(false);
+    expect(row("need-1").dataset.signal).toBe("action");
+    expect(button("sb-view-menu")).not.toBeNull();
+    await click(button("consult-select"));
+    for (const id of ["act-1", "need-1", "done-1", "done-2"]) await click(row(id));
+    await click(button("sb-batch-archive"));
+    expect(toastNow.value?.text).toBe("归档被拒绝");
+    expect(row("done-1").getAttribute("aria-pressed")).toBe("true");
+    await click(button("sb-batch-archive"));
+    expect(posts.every((p) => p.skipActive)).toBe(true);
+    expect(posts.map((p) => p.ids)).toEqual([["done-1", "done-2"], ["done-1", "done-2"]]);
+    expect(toastNow.value?.text).toBe("已归档 1 个会话，跳过 3 个");
+    expect(button("sb-view-menu")).not.toBeNull();
+    await act(async () => { toastNow.value!.action!.run(); await sleep(20); });
+    expect(posts[2]).toEqual({ ids: ["done-1"], restore: true, threadIds: [], taskIds: [], roomIds: [] });
+    await click(button("consult-select"));
+    await click(row("act-7"));
+    await act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true })));
+    expect(root.querySelector(".nx-sb-batch")).toBeNull();
+    expect(button("sb-view-menu")).not.toBeNull();
+    expect(seenAllPosts).toHaveLength(1);
+  } finally {
+    render(null, root);
+    root.remove();
+    g.fetch = prevFetch;
+    markedSeen.clear();
+    roleStore.resetArchivedIndexForTests();
+    work.workItems.value = prevWork;
   }
 });
 

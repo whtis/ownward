@@ -191,7 +191,7 @@ fun NewPickerSheet(client: OwnwardClient, onPick: (Contact) -> Unit, onDismiss: 
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String, onBack: () -> Unit, onSent: (String?) -> Unit) {
+fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String, initialText: String = "", onBack: () -> Unit, onSent: (String?) -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val isAssistant = target == "assistant"
     Scaffold(
@@ -206,7 +206,7 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
             )
         },
         bottomBar = {
-            ConversationComposer(client, target, name, snackbar, onSent = onSent)
+            ConversationComposer(client, target, name, snackbar, initialText = initialText, onSent = onSent)
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -241,6 +241,7 @@ private fun ConversationComposer(
     threadKey: String? = null,
     replyEngine: ActiveEngineSpec? = null,
     timezone: String? = null,
+    initialText: String = "",
     onEditing: () -> Unit = {},
     onNewChat: () -> Unit = {},
     quoteDraft: QuoteDraft? = null,
@@ -249,7 +250,7 @@ private fun ConversationComposer(
     sendingState: MutableState<Boolean> = remember { mutableStateOf(false) },
     onSent: (String?) -> Unit,
 ) {
-    var input by rememberSaveable(target, threadKey) { mutableStateOf("") }
+    var input by rememberSaveable(target, threadKey) { mutableStateOf(initialText) }
     var pendingImages by remember(target) { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
     var uploadScope by remember(target) { mutableStateOf<String?>(null) }
     var pendingUploads by remember(target) { mutableStateOf<List<AssistantUpload>>(emptyList()) }

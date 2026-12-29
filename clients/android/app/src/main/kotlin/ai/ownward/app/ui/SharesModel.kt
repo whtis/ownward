@@ -60,8 +60,10 @@ fun filterShares(
     query: String = "",
     visibility: ShareVisibilityFilter = ShareVisibilityFilter.ALL,
     hideExpired: Boolean = false,
+    archived: Boolean = false,
 ): List<ShareAdminItem> = items
     .filter { item ->
+        if (item.archived != archived) return@filter false
         if (hideExpired && item.expired) return@filter false
         if (visibility != ShareVisibilityFilter.ALL && item.visibility != visibility.raw) return@filter false
         matchesShareQuery(item, query)
@@ -270,4 +272,9 @@ fun formatShareBytes(bytes: Long): String {
         else "${kb.roundToLong()} KB"
     }
     return String.format(java.util.Locale.US, "%.1f MB", bytes.toDouble() / (1024.0 * 1024.0))
+}
+
+internal fun shareSelectionCurrent(visible: List<ShareAdminItem>, selected: List<ShareAdminItem>): Boolean {
+    val tags = visible.associate { it.token to it.stateTag }
+    return selected.size in 1..200 && selected.all { it.stateTag.isNotBlank() && tags[it.token] == it.stateTag }
 }

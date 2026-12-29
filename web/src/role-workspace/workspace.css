@@ -231,3 +231,17 @@ html[data-wp] .nx-roles-directory { background: transparent; }
   .nx-roles-directory h1 { font-size: 24px; }
   .nx-roles-page:not([data-selected="true"]) .nx-rw-center, .nx-roles-page[data-selected="true"] .nx-roles-directory { display: none; }
 }
+
+/* 多选时让操作始终可达，分组标题随列表滚动，避免两层吸顶互相遮挡。 */
+.nx-mobile-pick { background: var(--surface-1); }
+.nx-mobile-pick > div:first-child { display: flex; align-items: center; justify-content: space-between; padding-inline: 6px; }
+.nx-mobile-pick[data-picking="true"] { position: sticky; top: 0; z-index: 2; padding-bottom: 4px; border-bottom: 1px solid var(--border-subtle); }
+.nx-mobile-pick[data-picking="true"] ~ .nx-grp .nx-grp-head { position: static; }
+.nx-mobile-pick .nx-sb-batch { height: auto; flex-wrap: wrap; }
+.nx-mobile-pick .nx-btn, .nx-mobile-pick .nx-sb-batch .nx-btn.sm,
+.nx-rw-work-scroll .nx-row[aria-pressed] .nx-sub-toggle { min-width: 44px; min-height: 44px; }
+.nx-rw-work-scroll .nx-row[aria-pressed] { min-height: 56px; scroll-margin-top: 100px; }
+.nx-rw-work-scroll .nx-row[aria-disabled="true"] { opacity: .55; }
+.nx-rw-work-scroll .nx-row .nx-sb-pick-check { flex: none; width: 18px; height: 18px; }
+.nx-rw-work-scroll .nx-row[aria-pressed="true"] .nx-sb-pick-check { background: var(--accent); color: var(--text-inverse); border-color: var(--accent); }
+.nx-shell:has(.nx-mobile-pick[data-picking="true"]) .nx-fab { display: none; }

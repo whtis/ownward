@@ -253,6 +253,27 @@ final class OwnwardClient: Sendable {
     func archiveSessions(ids: [String], restore: Bool = false) async throws -> SessionArchiveResult {
         try await post("/api/sessions/archive", Self.archiveSessionsBody(ids: ids, restore: restore))
     }
+
+    // 老服务会默默忽略 skipActive 和撤销边界，批量操作必须走新路由。
+    static func archiveBatchBody(ids: [String], undo: SessionArchiveResult? = nil) -> [String: JSONValue] {
+        var body = archiveSessionsBody(ids: undo?.ids ?? ids, restore: undo != nil)
+        if let undo {
+            body["threadIds"] = .array(undo.syncedThreadIds.map { .string($0) })
+            body["taskIds"] = .array(undo.syncedTaskIds.map { .string($0) })
+            body["roomIds"] = .array(undo.syncedRoomIds.map { .string($0) })
+        } else {
+            body["skipActive"] = .bool(true)
+        }
+        return body
+    }
+
+    func archiveBatch(ids: [String], undo: SessionArchiveResult? = nil) async throws -> SessionArchiveResult {
+        do {
+            return try await post("/api/sessions/archive-batch", Self.archiveBatchBody(ids: ids, undo: undo))
+        } catch let error as ApiError where error.code == 404 {
+            throw ApiError(code: 404, message: tr("请升级工作台后重试，或检查所选会话是否仍存在", "Update your workbench or check that the chats still exist."))
+        }
+    }
     enum SearchScope: String, Sendable { case assistant, roles, archived }
 
     static func searchPath(query: String, limit: Int = 30, history: Bool = false, scope: SearchScope? = nil) -> String {
@@ -550,7 +571,16 @@ final class OwnwardClient: Sendable {
     // MARK: - 资料库 · HTML 分享管理（/api/shares）
 
     func shares(includeExpired: Bool = true) async throws -> SharesListResponse {
-        try await get(includeExpired ? "/api/shares?includeExpired=1" : "/api/shares")
+        try await get("/api/shares?includeArchived=1" + (includeExpired ? "&includeExpired=1" : ""))
+    }
+
+    func organizeShares(_ action: ShareOperation, items: [ShareAdminItem]) async throws -> ShareOrganizationResult {
+        let body = try action.body(items)
+        let result: ShareOrganizationResult = try await post("/api/shares/organize", body)
+        guard result.ok, result.count == items.count else {
+            throw ApiError(code: 409, message: tr("分享已变化，请刷新后核对", "Shares changed. Refresh and review."))
+        }
+        return result
     }
     func updateShare(id: String, body: [String: JSONValue]) async throws -> ShareUpdateResponse {
         try await patch("/api/shares/" + pathSegment(id), body)

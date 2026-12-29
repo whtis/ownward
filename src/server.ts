@@ -518,7 +518,7 @@ function todayHumanWrite(path: string) {
  *  评审第 2 条：本机请求不带 Origin 以前一律放行，agent 能 curl 这些接口自己批自己 */
 export function isHumanOnlyRoute(method: string, path: string): boolean {
   if (method !== "POST") return false;
-  return path === "/api/workflows" || path === "/api/boss" || path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
+  return path === "/api/shares/organize" || path === "/api/workflows" || path === "/api/boss" || path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
     || path === "/api/approvals/revoke" || path === "/api/approvals/revoke-many"
     || /^\/api\/work\/items\/.+\/note$/.test(path) || path === "/api/actions/choose" || path === "/api/assistant/control"
     || path === "/api/assistant/role-proposal" || path === "/api/local-files/open" || path === "/api/local-files/reveal"
@@ -1248,7 +1248,7 @@ location.replace(next.href);
       }
 
       if (isHumanOnlyRoute(req.method, p)) {
-        const needsIssuedSession = p === "/api/workflows" || p === "/api/assistant/control" || p === "/api/assistant/role-proposal"
+        const needsIssuedSession = p === "/api/shares/organize" || p === "/api/workflows" || p === "/api/assistant/control" || p === "/api/assistant/role-proposal"
           || p === "/api/local-files/open" || p === "/api/local-files/reveal"
           || p === "/api/vault/save" || p === "/api/vault/new" || todayHumanWrite(p)
           || /^\/api\/roles\/[\w-]+\/(?:candidates|project-candidates|auto-decisions|project-status)\//.test(p);
@@ -1443,6 +1443,7 @@ location.replace(next.href);
           const inc = url.searchParams.get("includeExpired") || url.searchParams.get("all");
           const includeExpired = inc === "1" || inc === "true";
           const { shares, counts } = listAdminShares({
+            includeArchived: url.searchParams.get("includeArchived") === "1",
             q: url.searchParams.get("q") || undefined,
             visibility: url.searchParams.get("visibility") || undefined,
             includeExpired,
@@ -1452,6 +1453,19 @@ location.replace(next.href);
             headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
           });
         } catch (err) {
+          return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
+        }
+      }
+      if (req.method === "POST" && p === "/api/shares/organize") {
+        if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
+        let body: { action?: unknown; items?: unknown } | null;
+        try { body = await req.json(); } catch { return json({ ok: false, msg: "请求体不是合法 JSON" }, 400); }
+        try {
+          const { organizeShares } = await import("./share.ts");
+          const result = organizeShares(body);
+          return json(result, result.ok === false ? result.status : 200);
+        } catch (err) {
+          if (err instanceof (await import("./share.ts")).ShareConflictError) return json({ ok: false, msg: err.message }, 409);
           return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
         }
       }
@@ -1480,6 +1494,7 @@ location.replace(next.href);
             headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
           });
         } catch (err) {
+          if (err instanceof (await import("./share.ts")).ShareConflictError) return json({ ok: false, msg: err.message }, 409);
           return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
         }
       }
@@ -1554,6 +1569,7 @@ location.replace(next.href);
           const ok = deleteShare(id);
           return json(ok ? { ok: true, msg: "分享已删除" } : { ok: false, msg: "分享不存在" }, ok ? 200 : 404);
         } catch (err) {
+          if (err instanceof (await import("./share.ts")).ShareConflictError) return json({ ok: false, msg: err.message }, 409);
           return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
         }
       }

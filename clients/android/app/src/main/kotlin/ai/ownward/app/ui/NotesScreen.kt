@@ -1,5 +1,11 @@
 package ai.ownward.app.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -167,7 +173,14 @@ fun NotesScreen(
     var sharesError by remember { mutableStateOf<String?>(null) }
     var selectedShare by remember { mutableStateOf<ShareAdminItem?>(null) }
     var pendingCleanGroup by remember { mutableStateOf<ShareDuplicateGroup?>(null) }
-    var cleaningDups by remember { mutableStateOf(false) }
+    var archived by rememberSaveable { mutableStateOf(false) }
+    var organizing by remember { mutableStateOf(false) }
+    var confirmRows by remember { mutableStateOf<List<ShareAdminItem>?>(null) }
+    var picked by remember(client, query, activeTab, shareVis, hideExpired, archived) {
+        mutableStateOf<List<ShareAdminItem>?>(null)
+    }
+    val selecting = picked != null
+    BackHandler(enabled = selecting) { if (!organizing) picked = null }
 
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -263,8 +276,8 @@ fun NotesScreen(
         recentPaths.filter { it !in pinSet }.mapNotNull { byPath[it] }.take(8)
     }
     val nameFiltered = remember(files, q) { noteNameMatches(files, q) }
-    val filteredShares = remember(shares, q, shareVis, hideExpired) {
-        filterShares(shares, q, shareVis, hideExpired)
+    val filteredShares = remember(shares, q, shareVis, hideExpired, archived) {
+        filterShares(shares, q, shareVis, hideExpired, archived)
     }
     val shareQueryHits = remember(shares, q) {
         if (q.isEmpty()) 0 else filterShares(shares, q, ShareVisibilityFilter.ALL, false).size
@@ -272,7 +285,49 @@ fun NotesScreen(
     val noteQueryHits = remember(q, nameFiltered, searchHits) {
         if (q.isEmpty()) 0 else maxOf(nameFiltered.size, searchHits.size)
     }
-    val dupGroups = remember(shares) { findDuplicateShareGroups(shares) }
+    val dupGroups = remember(filteredShares) { findDuplicateShareGroups(filteredShares) }
+    val archiveLabel = if (archived) tr("恢复", "Restore") else tr("归档", "Archive")
+    val archiveAction = if (archived) "restore" else "archive"
+    val chosen = picked.orEmpty()
+    val selectedIds = chosen.mapTo(hashSetOf()) { it.token }
+
+    fun organize(action: String, targets: List<ShareAdminItem>) {
+        if (organizing) return
+        pendingCleanGroup = null
+        confirmRows = null
+        if (!shareSelectionCurrent(filteredShares, targets)) {
+            picked = null
+            scope.launch {
+                snackbar.showSnackbar(tr("请刷新后重新选择 1–200 份分享，旧版服务需先升级", "Refresh and choose 1–200 shares. Older servers may need updating."))
+            }
+            return
+        }
+        organizing = true
+        scope.launch {
+            val message = try {
+                val result = client.organizeShares(action, targets)
+                if (!result.ok || result.count != targets.size) error(result.msg)
+                picked = null
+                val tokens = targets.mapTo(hashSetOf()) { it.token }
+                shares = if (action == "delete") shares.filterNot { it.token in tokens }
+                    else shares.map { row ->
+                        if (row.token !in tokens) row else row.copy(archived = action == "archive", stateTag = result.tags.getValue(row.token))
+                    }
+                when {
+                    result.cleanupFailedCount > 0 -> tr("链接已失效，${result.cleanupFailedCount} 份文件未完全清理", "Links removed. ${result.cleanupFailedCount} files need cleanup.")
+                    action == "delete" -> tr("已删除 ${result.count} 份分享", "Deleted ${result.count} shares")
+                    action == "restore" -> tr("已恢复 ${result.count} 份分享", "Restored ${result.count} shares")
+                    else -> tr("已归档 ${result.count} 份，访问权限不变", "Archived ${result.count} shares. Access is unchanged.")
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                picked = null
+                loadShares()
+                e.message?.takeIf { it.isNotBlank() } ?: tr("操作失败，请重试", "Action failed. Try again.")
+            } finally { organizing = false }
+            snackbar.showSnackbar(message)
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -282,7 +337,7 @@ fun NotesScreen(
                 TopAppBar(
                     title = { Text(tr("资料库", "Library"), fontWeight = FontWeight.Bold) },
                     navigationIcon = {
-                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) }
+                        IconButton(onClick = { if (selecting) picked = null else onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) }
                     },
                     actions = {
                         IconButton(onClick = { showOrderDialog = true }) {
@@ -313,7 +368,21 @@ fun NotesScreen(
                         }
                     }
                 }
-                OutlinedTextField(
+                if (selecting) {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val all = chosen.size == filteredShares.size && chosen.isNotEmpty()
+                        TextButton(enabled = !organizing && filteredShares.size in 1..200,
+                            onClick = { picked = if (all) emptyList() else filteredShares }) {
+                            Text(if (all) tr("全不选", "None") else tr("全选", "All"))
+                        }
+                        Text("${chosen.size} / ${minOf(filteredShares.size, 200)}", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.width(6.dp))
+                        TextButton(enabled = !organizing && chosen.isNotEmpty(), onClick = { organize(archiveAction, chosen) }) { Text(archiveLabel) }
+                        TextButton(enabled = !organizing && chosen.isNotEmpty(), onClick = { confirmRows = chosen }) { Text(tr("删除", "Delete")) }
+                        TextButton(enabled = !organizing, onClick = { picked = null }) { Text(tr("取消", "Cancel")) }
+                    }
+                    if (filteredShares.size > 200) Text(tr("每次最多选择 200 份", "Choose up to 200 at a time"), Modifier.padding(horizontal = 16.dp))
+                } else OutlinedTextField(
                     value = currentQuery,
                     onValueChange = ::changeQuery,
                     singleLine = true,
@@ -421,11 +490,11 @@ fun NotesScreen(
             Modifier.fillMaxSize().hazeContent(),
             contentPadding = PaddingValues(top = padding.calculateTopPadding() + 4.dp, bottom = padding.calculateBottomPadding() + 24.dp),
         ) {
-            if (q.isNotEmpty()) {
+            if (!selecting && q.isNotEmpty()) {
                 if (activeTab == "notes" && shareQueryHits > 0) {
                     item(key = "cross-shares") {
                         TextButton(
-                            onClick = { userPickedTab = true; activeTab = "shares" },
+                            onClick = { userPickedTab = true; archived = false; shareVisRaw = ShareVisibilityFilter.ALL.raw; hideExpired = false; activeTab = "shares" },
                             modifier = Modifier.padding(horizontal = 12.dp),
                         ) { Text(tr("分享命中 $shareQueryHits 项 →", "$shareQueryHits share matches →")) }
                     }
@@ -503,7 +572,15 @@ fun NotesScreen(
                     }
                 }
             } else {
-                item(key = "shares-filters") {
+                if (!selecting) item(key = "shares-filters") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(selected = archived, enabled = !organizing, onClick = { archived = !archived },
+                            label = { Text(if (archived) tr("返回当前分享", "Back to current") else tr("已归档", "Archived")) })
+                        Spacer(Modifier.weight(1f))
+                        TextButton(enabled = !organizing && filteredShares.isNotEmpty(), onClick = { picked = emptyList() }) {
+                            Text(tr("多选", "Select"))
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -522,7 +599,7 @@ fun NotesScreen(
                         )
                     }
                 }
-                if (dupGroups.isNotEmpty()) {
+                if (!selecting && dupGroups.isNotEmpty()) {
                     item(key = "hdr-dups") {
                         SectionHeader(tr("同源重复分享 (${dupGroups.size} 组)", "Duplicate source groups (${dupGroups.size})"))
                     }
@@ -541,7 +618,7 @@ fun NotesScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                TextButton(enabled = !cleaningDups, onClick = { pendingCleanGroup = g }) {
+                                TextButton(enabled = !organizing && g.older.size <= 200, onClick = { pendingCleanGroup = g }) {
                                     Text(tr("清理旧版", "Clean"), color = ownwardColors.Warn)
                                 }
                             }
@@ -552,7 +629,7 @@ fun NotesScreen(
                     if (sharesLoaded && sharesError == null) {
                         item(key = "shares-empty") {
                             Text(
-                                if (q.isEmpty()) tr("还没有发布 HTML 分享", "No HTML shares published yet")
+                                if (q.isEmpty()) tr("没有符合条件的分享", "No matching shares")
                                 else tr("没有找到匹配「$q」的分享", "No shares match \"$q\""),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -565,7 +642,13 @@ fun NotesScreen(
                         SectionHeader(tr("分享列表 (${filteredShares.size})", "Shares (${filteredShares.size})"))
                     }
                     items(filteredShares, key = { "sh-" + it.id }) { item ->
-                        ShareItemRow(item) { selectedShare = item }
+                        val checked = item.token in selectedIds
+                        ShareItemRow(item, if (selecting) checked else null, !organizing && (checked || chosen.size < 200),
+                            archiveLabel, onArchive = { organize(archiveAction, listOf(item)) },
+                            onDelete = { confirmRows = listOf(item) }) {
+                            if (!selecting) selectedShare = item
+                            else picked = if (checked) chosen.filterNot { it.token == item.token } else chosen + item
+                        }
                     }
                 }
             }
@@ -585,6 +668,10 @@ fun NotesScreen(
                 shares = shares.map { if (it.id == updated.id) updated else it }
                 selectedShare = updated
             },
+            onDeleteTagged = { target ->
+                selectedShare = null
+                organize("delete", listOf(target))
+            },
             onDeleted = { deletedId ->
                 shares = shares.filterNot { it.id == deletedId }
                 selectedShare = null
@@ -593,50 +680,36 @@ fun NotesScreen(
         )
     }
 
-    pendingCleanGroup?.let { g ->
+    val group = pendingCleanGroup
+    (confirmRows ?: group?.older)?.let { targets ->
+        fun dismiss() { pendingCleanGroup = null; confirmRows = null }
         AlertDialog(
-            onDismissRequest = { if (!cleaningDups) pendingCleanGroup = null },
-            title = { Text(tr("清理同源旧版分享？", "Clean older duplicate shares?")) },
+            onDismissRequest = ::dismiss,
+            title = { Text(tr("删除 ${targets.size} 份分享？", "Delete ${targets.size} shares?")) },
             text = {
-                Text(
-                    tr("将保留「${g.latest.title}」，删除同源的 ${g.older.size} 个旧分享链接（释放 ${formatShareBytes(g.olderBytes)}）。",
-                        "Keeps \"${g.latest.title}\" and deletes ${g.older.size} older links (${formatShareBytes(g.olderBytes)})."),
-                )
+                Column {
+                    if (group != null) Text(tr("保留最新的「${group.latest.title}」", "Keep the newest: ${group.latest.title}"))
+                    Text(targets.take(3).joinToString("\n") { it.title.ifBlank { it.slug } }, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    Text(tr("删除后原链接与历史快照都会失效，无法恢复。", "Links and snapshots will be permanently removed."))
+                }
             },
             confirmButton = {
-                Button(
-                    enabled = !cleaningDups,
-                    colors = ButtonDefaults.buttonColors(containerColor = ownwardColors.Danger),
-                    onClick = {
-                        cleaningDups = true
-                        scope.launch {
-                            try {
-                                val res = client.batchDeleteShares(g.older.map { it.id })
-                                if (res.ok) {
-                                    val delSet = res.deletedIds.toSet()
-                                    shares = shares.filterNot { it.id in delSet }
-                                    snackbar.showSnackbar(tr("已清理 ${res.deletedIds.size} 条旧版 (${formatShareBytes(res.freedBytes)})", "Cleaned ${res.deletedIds.size} older (${formatShareBytes(res.freedBytes)})"))
-                                } else {
-                                    snackbar.showSnackbar(res.msg.ifBlank { tr("清理失败", "Cleanup failed") })
-                                }
-                            } catch (e: Exception) {
-                                if (e is CancellationException) throw e
-                                snackbar.showSnackbar(e.message ?: tr("清理失败", "Cleanup failed"))
-                            } finally {
-                                cleaningDups = false
-                                pendingCleanGroup = null
-                            }
-                        }
-                    },
-                ) { Text(tr("确认清理", "Clean")) }
+                Button(colors = ButtonDefaults.buttonColors(containerColor = ownwardColors.Danger),
+                    onClick = { organize("delete", targets) }) { Text(tr("删除", "Delete")) }
             },
-            dismissButton = { TextButton(onClick = { pendingCleanGroup = null }) { Text(tr("取消", "Cancel")) } },
+            dismissButton = { TextButton(onClick = ::dismiss) { Text(tr("取消", "Cancel")) } },
         )
     }
 }
 
 @Composable
-private fun ShareItemRow(item: ShareAdminItem, onClick: () -> Unit) {
+private fun ShareItemRow(
+    item: ShareAdminItem, checked: Boolean?, enabled: Boolean, archiveLabel: String,
+    onArchive: () -> Unit, onDelete: () -> Unit, onClick: () -> Unit,
+) {
+    var menu by remember(item) { mutableStateOf(false) }
+    val action = if (checked == null) Modifier.clickable(enabled = enabled, onClick = onClick)
+        else Modifier.toggleable(checked, enabled, Role.Checkbox) { onClick() }
     val valInfo = shareValidityInfo(item)
     val rev = shareRevisionOf(item)
     val src = shareSourceLabel(item.source)
@@ -648,10 +721,11 @@ private fun ShareItemRow(item: ShareAdminItem, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = ownwardColors.Surface1,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).then(action),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (checked != null) Checkbox(checked, onCheckedChange = null, enabled = enabled)
                 Text(
                     item.title.ifBlank { item.slug },
                     style = MaterialTheme.typography.bodyMedium,
@@ -673,6 +747,14 @@ private fun ShareItemRow(item: ShareAdminItem, onClick: () -> Unit) {
                         },
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     )
+                }
+                if (checked == null) Box {
+                    IconButton(enabled = enabled, onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, tr("分享操作", "Share options")) }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text(archiveLabel) }, onClick = { menu = false; onArchive() })
+                        DropdownMenuItem(text = { Text(tr("删除", "Delete"), color = ownwardColors.Danger) },
+                            onClick = { menu = false; onDelete() })
+                    }
                 }
             }
             if (item.summary.isNotBlank()) {
@@ -701,6 +783,7 @@ private fun ShareDetailDialog(
     onDismiss: () -> Unit,
     onOpenRoute: (AppRoute) -> Unit,
     onUpdated: (ShareAdminItem) -> Unit,
+    onDeleteTagged: (ShareAdminItem) -> Unit,
     onDeleted: (String) -> Unit,
 ) {
     var item by remember(share.id) { mutableStateOf(share) }
@@ -952,6 +1035,12 @@ private fun ShareDetailDialog(
                     enabled = !busy,
                     colors = ButtonDefaults.buttonColors(containerColor = ownwardColors.Danger),
                     onClick = {
+                        if (item.stateTag.isNotBlank()) {
+                            confirmDelete = false
+                            onDeleteTagged(item)
+                            return@Button
+                        }
+                        // 只有旧版服务未返回 stateTag 时，保留原有详情单条删除。
                         busy = true
                         scope.launch {
                             try {

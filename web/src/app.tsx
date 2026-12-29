@@ -3,7 +3,7 @@
 // - 自带目录页（今日 / 角色与记忆 / 笔记库 / 来源 / 设置）：左侧自动收窄为 56px 图标轨（可点 » 临时浮出宽栏），绝不双宽栏或左右复读列表；
 // - 手机（≤ 640）：底栏三项 + 右下 48px 新建浮钮 + 右上「⋯」菜单。
 import { pendingDecisions } from "./state/decision-sync.ts";
-import { effect } from "@preact/signals";
+import { effect, signal } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, preferredLibTab, route, TODAY_CALENDAR, whence, type Tab } from "./router.ts";
@@ -22,7 +22,7 @@ import { LazyPage, preloadPage } from "./pages.tsx";
 import { bindPaletteHotkey, paletteHooks, paletteOpen } from "./palette/hotkey.ts";
 import { NotifyHost } from "./notify/NotifyHost.tsx";
 import { startNotify } from "./notify/notify.ts";
-import { lazyPage } from "./lazy.tsx";
+import { lazyPage, toastImportError } from "./lazy.tsx";
 import { afterFirstScreen, firstScreenDone } from "./first-screen.ts";
 import { adjacentTabs } from "./route.ts";
 import { bindA11y } from "./a11y.ts";
@@ -33,7 +33,7 @@ import { effectivePaneWidth, railCollapsed, setRailCollapsed, toggleRailCollapse
 import { hideSidePane, registerSidePaneBeforeOpen, sidePaneCount, sidePaneOpen, toggleSidePane } from "./side-pane/signals.ts";
 import type { SidePaneHostProps } from "./side-pane/SidePane.tsx";
 import type { SplitHandleProps } from "./layout/SplitHandle.tsx";
-import { desktopBridge, isRemoteDesktopClient, modKey, openDesktopConnectionSettings } from "./desktop-bridge.ts";
+import { desktopBridge, isRemoteDesktopClient, modKey, openDesktopConnectionSettings, usesIntegratedFooter } from "./desktop-bridge.ts";
 import { pinnedViews, refreshPinnedViews, viewIconPath } from "./state/pinned-views.ts";
 
 const ActiveEnginePill = lazyPage<{ slim?: boolean }>(() => import("./ActiveEnginePill.tsx").then((m) => m.ActiveEnginePill), { quiet: true });
@@ -196,7 +196,19 @@ function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) 
   );
 }
 
-function WorkbenchConnection() {
+// 侧栏组件加载慢或失败时，原来的设置入口仍然可以使用。
+const sidebarSettings = signal<typeof import("./SidebarSettings.tsx").SidebarSettings | null>(null);
+let requestedSettings = false;
+function loadSidebarSettings() {
+  if (requestedSettings) return;
+  requestedSettings = true;
+  import("./SidebarSettings.tsx").then(
+    (m) => { sidebarSettings.value = m.SidebarSettings; },
+    (err) => toastImportError("没载进来：{0}", err),
+  );
+}
+
+function SettingsFooter({ children, slim, onNavigate }: { children: ComponentChildren; slim?: boolean; onNavigate?: () => void }) {
   const s = live.value;
   const err = loadError.value;
   const queue = Number(daemonState.value?.queue || 0);
@@ -209,17 +221,29 @@ function WorkbenchConnection() {
     if (queue > 20) tone = "warn";
     title = t("已连接 · {0} 件待分流", queue);
   }
-  return (
+  const warning = tone === "warn" ? t("{0} 待分流", queue) : "";
+  if (usesIntegratedFooter()) {
+    const SidebarSettings = sidebarSettings.value;
+    if (SidebarSettings) {
+      return <SidebarSettings slim={slim} active={route.value.tab === "settings"} shortcut={KEY_HINT.settings}
+        onOpen={() => goTab("settings", onNavigate)} status={s} warning={warning}
+        denied={!s.ok && err?.kind === "auth"} title={title} />;
+    }
+    if (!requestedSettings) queueMicrotask(loadSidebarSettings);
+    if (tone === "ok") return <>{children}</>;
+  }
+  return <>
+    {children}
     <div class="nx-connection" data-tone={tone} title={title} role="status">
       <span class="nx-connection-name">{text}</span>
-      {tone === "warn" && <span>{t("{0} 待分流", queue)}</span>}
+      {warning && <span>{warning}</span>}
     </div>
-  );
+  </>;
 }
 
 function WideSidebar({ floating = false, onClose, onCollapse, scrollTopRef }: { scrollTopRef?: SidebarMattersProps["scrollTopRef"]; floating?: boolean; onClose?: () => void; onCollapse?: () => void }) {
   return (
-    <nav class={floating ? "nx-rail nx-sidebar nx-sidebar-float" : "nx-rail nx-sidebar"} aria-label={t("主导航")} data-overlay={floating ? "true" : undefined}>
+    <nav class={floating ? "nx-rail nx-sidebar nx-sidebar-float" : "nx-rail nx-sidebar"} aria-label={t("主导航")} data-overlay={floating ? "true" : undefined} data-integrated-footer={usesIntegratedFooter() || undefined}>
       <BrandBar onClose={onClose} onCollapse={onCollapse} />
       <div class="nx-nav nx-nav-top-vert">
         {WIDE_NAV_TABS.map((item) => <WideNavRow key={item} tab={item} onNavigate={onClose} />)}
@@ -237,8 +261,7 @@ function WideSidebar({ floating = false, onClose, onCollapse, scrollTopRef }: { 
         <UpdatePill />
         <ActiveEnginePill />
         <div class="nx-sb-btm">
-          <WideNavRow tab="settings" onNavigate={onClose} />
-          <WorkbenchConnection />
+          <SettingsFooter onNavigate={onClose}><WideNavRow tab="settings" onNavigate={onClose} /></SettingsFooter>
         </div>
       </div>
     </nav>
@@ -286,8 +309,7 @@ function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle
       </button>
       <ActiveEnginePill slim />
       <UpdatePill slim />
-      {slimBtn("settings")}
-      <WorkbenchConnection />
+      <SettingsFooter slim>{slimBtn("settings")}</SettingsFooter>
     </nav>
   );
 }
@@ -324,8 +346,8 @@ function MobileMore() {
 
 function Fab() {
   const r = route.value;
-  // 手机文件列表右侧整列都是下载按钮，避免新建浮钮遮住原件操作。
-  if (r.tab === "notes" && r.libraryTab === "files") return null;
+  // 手机上避免新建浮钮遮住文件下载和分享行尾菜单。
+  if (r.tab === "notes" && (r.libraryTab === "files" || r.libraryTab === "shares")) return null;
   if (r.tab === "today" && r.todayView === "board") return null;
   if (r.tab === "work" && r.item) return null;
   return (

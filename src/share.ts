@@ -1,3 +1,4 @@
+import { withRunnerFileLock } from "./runner/durable-journal.ts";
 import { wallClockToUtcMs } from "./wall-clock.ts";
 // Ownward 外部可访问静态 HTML 分享托管：
 // 非项目类产物（调研报告、数据对比、专题分析、复盘简报等）统一落盘到 ~/.ownward/share/（可配置），
@@ -82,6 +83,7 @@ export interface ShareRevisionAdminItem {
 }
 
 export interface ShareEntry {
+  archived?: boolean;
   token: string;
   title: string;
   slug: string;
@@ -107,11 +109,14 @@ export interface ShareEntry {
 }
 
 interface ShareIndexFile {
+  original?: string;
   version: 1;
   items: ShareEntry[];
 }
 
 export interface ShareAdminItem {
+  archived: boolean;
+  stateTag: string;
   id: string;
   token: string;
   title: string;
@@ -198,6 +203,7 @@ export interface BatchDeleteSharesResult {
   deletedIds: string[];
   notFoundIds: string[];
   freedBytes: number;
+  cleanupFailedCount?: number;
 }
 
 export interface UpdateShareInput {
@@ -833,8 +839,10 @@ function readIndex(root: string): ShareIndexFile {
   const file = indexFilePath(root);
   if (!existsSync(file)) return { version: 1, items: [] };
   let raw: unknown;
+  let original: string;
   try {
-    raw = JSON.parse(readFileSync(file, "utf8"));
+    original = readFileSync(file, "utf8");
+    raw = JSON.parse(original);
   } catch (e) {
     throw new Error(`分享索引文件损坏 (${file}): ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -857,6 +865,7 @@ function readIndex(root: string): ShareIndexFile {
     const revisions = normalizeRevisionSnapshots(e.revisions);
     items.push({
       token: e.token,
+      ...(e.archived === true ? { archived: true } : {}),
       title: typeof e.title === "string" && e.title.trim() ? e.title.trim() : e.slug ? String(e.slug) : "未命名分享",
       slug: typeof e.slug === "string" ? e.slug : "report",
       relDir: e.relDir,
@@ -882,15 +891,28 @@ function readIndex(root: string): ShareIndexFile {
       ...(revisions ? { revisions } : {}),
     });
   }
-  return { version: 1, items };
+  return { version: 1, items, original };
 }
+
+export class ShareConflictError extends Error {}
 
 function writeIndex(root: string, data: ShareIndexFile): void {
   ensureDir(root);
   const file = indexFilePath(root);
-  const tmp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, file);
+  // CLI、MCP 和工作台可能同时写入。不在复制正文时占锁，只在替换前核对读取时的完整索引。
+  const content = JSON.stringify({ version: data.version, items: data.items }, null, 2) + "\n";
+  withRunnerFileLock(join(root, ".locks", "index"), (check) => {
+    const latest = existsSync(file) ? readFileSync(file, "utf8") : undefined;
+    if (latest !== data.original) throw new ShareConflictError("分享列表已变更，请刷新后重试");
+    const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, content, { mode: 0o600 });
+      check();
+      renameSync(tmp, file);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  });
 }
 
 export function sanitizeShareSlug(raw: string): string {
@@ -1066,16 +1088,16 @@ function injectDirectoryAssetBase(html: string, baseHref: string): string {
   return out;
 }
 
-function safeRemoveShareRelDir(realRoot: string, relDir: string): void {
+function safeRemoveShareRelDir(realRoot: string, relDir: string): boolean {
   const segs = safeSubPathSegments(relDir);
-  if (!segs || !segs.length) return;
+  if (!segs || !segs.length) return false;
   const dir = join(realRoot, ...segs);
-  if (!isStrictlyWithin(realRoot, dir)) return;
+  if (!isStrictlyWithin(realRoot, dir)) return false;
   if (existsSync(dir)) {
     const lst = lstatSync(dir);
-    if (lst.isSymbolicLink()) return;
+    if (lst.isSymbolicLink()) return false;
     const realDir = realpathSync(dir);
-    if (!isStrictlyWithin(realRoot, realDir)) return;
+    if (!isStrictlyWithin(realRoot, realDir)) return false;
     rmSync(realDir, { recursive: true, force: true });
   }
   // 逐级清理已变空的容器目录与月份目录（严格限制在 realRoot 内且跳过符号链接）
@@ -1093,18 +1115,21 @@ function safeRemoveShareRelDir(realRoot: string, relDir: string): void {
       break;
     }
   }
+  return true;
 }
 
-function removeShareStorage(realRoot: string, entry: Pick<ShareEntry, "relDir" | "revisions">): void {
+function removeShareStorage(realRoot: string, entry: Pick<ShareEntry, "relDir" | "revisions">): boolean {
   const dirs = new Set<string>([entry.relDir]);
   for (const snap of entry.revisions ?? []) {
     if (snap.relDir) dirs.add(snap.relDir);
   }
+  let complete = true;
   for (const relDir of dirs) {
     try {
-      safeRemoveShareRelDir(realRoot, relDir);
-    } catch { /* 单条目录清理失败不阻断其余目录回收 */ }
+      if (!safeRemoveShareRelDir(realRoot, relDir)) complete = false;
+    } catch { complete = false; }
   }
+  return complete;
 }
 
 function stageShareContent(
@@ -1361,6 +1386,7 @@ export function publishShare(
     const evictedRevs = allRevs.slice(MAX_SHARE_REVISIONS);
 
     const updatedEntry: ShareEntry = {
+      ...(cur.archived ? { archived: true } : {}),
       token: cur.token,
       title,
       slug: cur.slug,
@@ -1554,6 +1580,14 @@ export function publishShare(
   };
 }
 
+// 对照确认时所见的版本和权限，归档不更改正文时间、排序或令牌。
+function shareStateTag(e: ShareEntry): string {
+  return createHash("sha256").update(JSON.stringify([
+    e.token, e.createdAt, e.updatedAt, e.revision, e.title, e.visibility, e.passcodeVersion,
+    e.expiresAt, !!e.archived, e.source?.taskId, e.source?.threadId,
+  ])).digest("hex");
+}
+
 function buildAdminItem(
   entry: ShareEntry,
   opts: { root: string; dataRoot?: string; now: number; base: string },
@@ -1588,6 +1622,8 @@ function buildAdminItem(
   const storageBytes = entry.bytes + revisions.reduce((sum, r) => sum + (r.bytes || 0), 0);
   return {
     id: entry.token,
+    archived: !!entry.archived,
+    stateTag: shareStateTag(entry),
     token: entry.token,
     title: entry.title,
     summary: entry.summary || "",
@@ -1684,6 +1720,7 @@ export function listAdminShares(opts: {
   dataRoot?: string;
   q?: string;
   visibility?: string;
+  includeArchived?: boolean;
   includeExpired?: boolean;
   now?: number;
   baseUrl?: string;
@@ -1692,6 +1729,7 @@ export function listAdminShares(opts: {
   const now = opts.now ?? Date.now();
   const base = opts.baseUrl ? opts.baseUrl.replace(/\/+$/, "") : "";
   const all = readIndex(root).items
+    .filter(entry => opts.includeArchived !== false || !entry.archived)
     .map((entry) => buildAdminItem(entry, { root, dataRoot: opts.dataRoot, now, base }))
     .sort((a, b) => {
       const diff = (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
@@ -1909,6 +1947,7 @@ export function rollbackShare(
   const evictedRevs = allRevs.slice(MAX_SHARE_REVISIONS);
 
   const rolledBack: ShareEntry = {
+    ...(cur.archived ? { archived: true } : {}),
     token: cur.token,
     title: cur.title,
     slug: cur.slug,
@@ -1958,20 +1997,7 @@ export function rollbackShare(
 }
 
 export function deleteShare(token: string, opts: { root?: string } = {}): boolean {
-  if (!SHARE_TOKEN_RE.test(token)) return false;
-  const root = shareRoot(opts.root);
-  const index = readIndex(root);
-  const found = index.items.find((x) => x.token === token);
-  if (!found) return false;
-  index.items = index.items.filter((x) => x.token !== token);
-  writeIndex(root, index);
-  try {
-    const realRoot = realpathSync(root);
-    removeShareStorage(realRoot, found);
-  } catch (err) {
-    log(`share delete cleanup failed [${token}]: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  return true;
+  return deleteShares([token], opts).deletedIds.length === 1;
 }
 
 /** 批量删除多条分享（供资料库「清理旧版」显式确认后调用）：单次原子更新索引并连带回收全部历史快照目录。 */
@@ -2002,18 +2028,26 @@ export function deleteShares(tokens: readonly string[], opts: { root?: string } 
   }
   if (!toDelete.length) return { deletedIds: [], notFoundIds, freedBytes: 0 };
 
+  // 旧版客户端不识别归档。其缓存的单删、同源清理不能越过归档边界。
+  if (toDelete.some(x => x.archived)) throw new ShareConflictError("分享已归档，请在已归档列表中核对后删除");
+  return deleteSelectedShares(root, index, toDelete, notFoundIds);
+}
+
+function deleteSelectedShares(root: string, index: ShareIndexFile, toDelete: ShareEntry[], notFoundIds: string[]): BatchDeleteSharesResult {
   const delSet = new Set(toDelete.map((x) => x.token));
   index.items = index.items.filter((x) => !delSet.has(x.token));
   writeIndex(root, index);
 
   let freedBytes = 0;
+  let cleanupFailedCount = 0;
   try {
     const realRoot = realpathSync(root);
     for (const entry of toDelete) {
+      if (!removeShareStorage(realRoot, entry)) { cleanupFailedCount++; continue; }
       freedBytes += entry.bytes + (entry.revisions ?? []).reduce((s, r) => s + (r.bytes || 0), 0);
-      removeShareStorage(realRoot, entry);
     }
   } catch (err) {
+    cleanupFailedCount = toDelete.length;
     log(`share batch delete cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
@@ -2021,35 +2055,48 @@ export function deleteShares(tokens: readonly string[], opts: { root?: string } 
     deletedIds: toDelete.map((x) => x.token),
     notFoundIds,
     freedBytes,
+    ...(cleanupFailedCount ? { cleanupFailedCount } : {}),
   };
 }
 
-/** 清理已过期超过 graceDays（默认 7 天）的分享目录与索引项；expiresAt === null（永久有效）永不清理。 */
-export function pruneExpiredShares(opts: { root?: string; now?: number; graceDays?: number } = {}): number {
-  const root = shareRoot(opts.root);
-  if (!existsSync(indexFilePath(root))) return 0;
-  const now = opts.now ?? Date.now();
-  const graceMs = Math.max(0, opts.graceDays ?? 7) * DAY_MS;
-  const index = readIndex(root);
-  const keep: ShareEntry[] = [];
-  let pruned = 0;
-  const realRoot = realpathSync(root);
-
-  for (const item of index.items) {
-    if (!item.expiresAt) {
-      keep.push(item);
-      continue;
-    }
-    const expMs = Date.parse(item.expiresAt);
-    if (Number.isFinite(expMs) && expMs + graceMs <= now) {
-      pruned++;
-      removeShareStorage(realRoot, item);
-    } else {
-      keep.push(item);
-    }
+/** 工作台显式选中的分享。整批先校验再一次提交，不接受关键词、路径或来源作为写入范围。 */
+export function organizeShares(
+  input: { action?: unknown; items?: unknown } | null,
+  opts: { root?: string } = {},
+): { ok: true; count: number; tags?: Record<string, string>; cleanupFailedCount?: number } | { ok: false; status: 400 | 409; msg: string } {
+  const action = input?.action;
+  const items = input?.items;
+  if ((action !== "archive" && action !== "restore" && action !== "delete")
+    || !Array.isArray(items) || items.length < 1 || items.length > 200) {
+    return { ok: false, status: 400, msg: "请选择 1–200 份分享并指定操作" };
   }
-  if (pruned > 0) writeIndex(root, { version: 1, items: keep });
-  return pruned;
+  const root = shareRoot(opts.root);
+  const index = readIndex(root);
+  const byId = new Map(index.items.map(entry => [entry.token, entry]));
+  const selected = new Set<ShareEntry>();
+  for (const item of items) {
+    if (typeof item?.id !== "string" || !SHARE_TOKEN_RE.test(item.id) || typeof item.stateTag !== "string") {
+      return { ok: false, status: 400, msg: "分享标识或版本无效" };
+    }
+    const entry = byId.get(item.id);
+    if (!entry || shareStateTag(entry) !== item.stateTag
+      || (action !== "delete" && !!entry.archived !== (action === "restore"))) {
+      return { ok: false, status: 409, msg: "所选分享已变更或移除，本次未操作，请重新核对" };
+    }
+    if (selected.has(entry)) return { ok: false, status: 400, msg: "请勿重复选择同一分享" };
+    selected.add(entry);
+  }
+  if (action === "delete") {
+    const { cleanupFailedCount } = deleteSelectedShares(root, index, [...selected], []);
+    return { ok: true, count: selected.size, ...(cleanupFailedCount ? { cleanupFailedCount } : {}) };
+  }
+  for (const entry of selected) {
+    if (action === "archive") entry.archived = true;
+    else delete entry.archived;
+  }
+  writeIndex(root, index);
+  const tags = Object.fromEntries([...selected].map(e => [e.token, shareStateTag(e)]));
+  return { ok: true, count: selected.size, tags };
 }
 
 function encodeSubPath(segs: string[]): string {

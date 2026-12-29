@@ -117,13 +117,18 @@ html[data-wp] .nx-shell { background: transparent; }
 .nx-sb-sub-hd { height: 22px; padding: 0 8px 0 10px; }
 .nx-sb-sec-hd[data-tone="warn"] { color: var(--attention-ink); }
 
-.nx-consult-toggle { margin-left: auto; }
-.nx-consult-ask { flex: none; margin: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.nx-consult-check {
+.nx-sb-pick-toggle { margin-left: auto; }
+.nx-sb-batch {
+  display: flex; flex: none; align-items: center; gap: 4px;
+  height: 26px; margin: 3px 2px 0;
+}
+.nx-sb-batch .nx-btn.sm { flex: 1 0 auto; padding-inline: 4px; }
+.nx-sb-pick-check {
   display: grid; place-items: center; width: 13px; height: 13px; border: 1px solid var(--border-strong);
   border-radius: 3px; font-size: 10px; line-height: 1;
 }
-.nx-sb-matter[aria-pressed="true"] .nx-consult-check { color: var(--accent); border-color: currentColor; }
+.nx-sb-matter[aria-pressed="true"] .nx-sb-pick-check { color: var(--accent); border-color: currentColor; }
+.nx-sb-matter[aria-disabled="true"] .nx-sb-pick-check { opacity: .45; }
 .nx-sb-view-dd { position: relative; flex: none; }
 .nx-sb-view-trigger {
   height: 22px; padding: 0 6px; border: 1px solid transparent; border-radius: var(--radius-control);
@@ -752,6 +757,57 @@ html:not([data-theme="light"]) .nx-sb-matter[data-on="true"] .nx-sb-matter-m[dat
   gap: 2px; text-align: center; text-wrap: balance; font-size: 10.5px; overflow-wrap: anywhere;
 }
 .nx-slim-rail .nx-connection-name { text-align: center; }
+
+/* 桌面壳和本机浏览器只给底部加衬底，不改变上方菜单、会话列表和壁纸。 */
+.nx-sidebar[data-integrated-footer] .nx-sb-bottom,
+.nx-sidebar[data-integrated-footer] .nx-sb-foot {
+  margin: 0 -10px; padding: 0 8px; border: 0; background: var(--surface-1);
+}
+.nx-sidebar[data-integrated-footer] .nx-sb-foot { gap: 0; margin-bottom: -6px; padding-bottom: 6px; }
+.nx-sidebar[data-integrated-footer] .nx-sb-foot::before { content: ""; height: 1px; margin: 0 6px; background: var(--border-default); }
+.nx-sidebar[data-integrated-footer] .nx-sb-arch-entry,
+.nx-sidebar[data-integrated-footer] .nx-sb-engine,
+.nx-sidebar-settings .nx-nav-item {
+  height: 32px; padding: 0 6px; gap: 8px; border-radius: var(--radius-row); font-size: 12.5px;
+}
+.nx-sidebar[data-integrated-footer] .nx-sb-arch-entry svg { width: 16px; height: 16px; }
+.nx-sidebar[data-integrated-footer] .nx-sb-arch-entry .nx-nav-l { gap: 8px; }
+.nx-sidebar[data-integrated-footer] .nx-default-engine { padding: 0; }
+.nx-sidebar[data-integrated-footer] .nx-sb-engine { width: 100%; color: var(--text-secondary); }
+.nx-sidebar[data-integrated-footer] .nx-sb-engine .nx-sb-engine-v { margin-left: auto; color: var(--text-primary); font-size: 12px; }
+.nx-sidebar[data-integrated-footer] .nx-upd-wrap { margin: 4px 0 2px; }
+/* 客户端更新的操作和版本号都要可见，窄栏长文案允许换行。 */
+.nx-sidebar .nx-upd-pill[data-phase] { height: auto; }
+.nx-sidebar .nx-upd-pill[data-phase] .nx-upd-main { height: auto; min-height: 28px; padding-block: 4px; }
+.nx-sidebar .nx-upd-pill[data-phase] .nx-upd-label { line-height: 1.2; white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
+.nx-sidebar[data-integrated-footer] .nx-upd-pill[data-kind="web-reload"] {
+  height: 28px; background: var(--accent-soft); border: 0; border-radius: var(--radius-control);
+}
+.nx-sidebar[data-integrated-footer] .nx-upd-pill[data-kind="web-reload"]:hover { background: var(--surface-hover); }
+.nx-sidebar[data-integrated-footer] .nx-upd-pill[data-kind="web-reload"] .nx-upd-main { padding: 0 4px 0 6px; gap: 6px; font-size: 12px; }
+.nx-upd-refresh { flex: none; margin-left: auto; color: var(--accent); }
+
+/* 齿轮上的连接灯常亮，避免和会话的运行脉冲混淆。 */
+.nx-sidebar-settings {
+  --link-dot: var(--success);
+  display: flex; align-items: center; justify-content: space-between; flex: 1; min-width: 0; gap: 4px;
+}
+.nx-sidebar-settings[data-tone="connecting"] { --link-dot: var(--text-tertiary); }
+.nx-sidebar-settings[data-tone="bad"] { --link-dot: var(--danger); }
+.nx-sidebar-settings[data-tone="warn"] { --link-dot: var(--warning); }
+.nx-sidebar-settings .nx-settings-gear { position: relative; display: inline-flex; flex: none; overflow: visible; }
+.nx-settings-gear::after {
+  content: ""; position: absolute; right: -1px; bottom: -1px;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--link-dot); box-shadow: 0 0 0 1.5px var(--sf-1);
+}
+.nx-connection-description { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.nx-connection-detail {
+  padding-right: 6px; font-size: 11.5px; font-variant-numeric: tabular-nums;
+  text-align: right; overflow-wrap: anywhere; color: var(--danger);
+}
+.nx-sidebar-settings[data-tone="warn"] .nx-connection-detail { color: var(--attention-ink); }
+.nx-slim-rail .nx-sidebar-settings { flex: none; flex-direction: column; width: 100%; gap: 2px; }
+.nx-slim-rail .nx-connection-detail { padding: 0; font-size: 10.5px; text-align: center; text-wrap: balance; }
 /* ============ 桌面圆角主舞台表面 ============ */
 .nx-stage {
   display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;

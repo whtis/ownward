@@ -137,7 +137,7 @@ describe("recent Ownward sessions", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  test("批量归档 /api/sessions/archive 同时支持普通任务与 as:<key> 主助手事卡，且 /api/search 可搜已归档主助手事卡", async () => {
+  test("批量归档 /api/sessions/archive-batch 同时支持普通任务与 as:<key> 主助手事卡，且 /api/search 可搜已归档主助手事卡", async () => {
     const root = mkdtempSync(join(tmpdir(), "ownward-batch-archive-")), data = join(root, "data"), cwd = join(root, "project");
     try {
       mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true }); mkdirSync(join(data, "assistant"), { recursive: true });
@@ -161,16 +161,29 @@ describe("recent Ownward sessions", () => {
           const r = await handleWorkbench(new Request(u), u);
           return await r.json();
         };
-        const archivedRes = await post("/api/sessions/archive", { ids: ["t-batch", "as:u-arch"] });
+        const path = "/api/sessions/archive-batch";
+        const rejected = await Promise.all([
+          { ids: ["t-batch"] }, { ids: ["t-batch"], skipActive: false },
+          { ids: Array(201).fill("t-batch"), skipActive: true },
+          { ids: ["as:u-arch"], restore: true, taskIds: [], roomIds: [] },
+        ].map(body => post(path, body)));
+        const archivedRes = await post(path, { ids: ["t-batch", "as:u-arch"], skipActive: true });
         const searchRes = await get("/api/search?q=" + encodeURIComponent("对比飞书"));
-        const restoredRes = await post("/api/sessions/archive", { ids: ["t-batch", "as:u-arch"], restore: true });
+        const restoredRes = await post(path, { ids: archivedRes.ids, restore: true, threadIds: archivedRes.syncedThreadIds, taskIds: archivedRes.syncedTaskIds, roomIds: archivedRes.syncedRoomIds });
         const searchAfter = await get("/api/search?q=" + encodeURIComponent("对比飞书"));
-        console.log(JSON.stringify({ archivedRes, searchRes, restoredRes, searchAfter }));
+        console.log("__BATCH_ARCHIVE_RES__" + JSON.stringify({ rejected, archivedRes, searchRes, restoredRes, searchAfter }));
       `;
-      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      // skipActive 会读取工作项，隔离本机配置，避免测试刷新真实 PR 列表。
+      const proc = Bun.spawn([process.execPath, "--eval", script], {
+        cwd: import.meta.dir, stdout: "pipe", stderr: "pipe",
+        env: { ...process.env, OWNWARD_DATA_ROOT: data, OWNWARD_CONFIG_ROOT: root, OWNWARD_CONFIG_OVERLAY: "", OWNWARD_V4_OVERLAY: "" },
+      });
       const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
       expect(code, err).toBe(0);
-      const res = JSON.parse(out.trim().split("\n").at(-1)!);
+      const line = out.split("\n").find((l) => l.startsWith("__BATCH_ARCHIVE_RES__"));
+      expect(line, err).toBeDefined();
+      const res = JSON.parse(line!.slice("__BATCH_ARCHIVE_RES__".length));
+      expect(res.rejected.map((r: any) => r.ok)).toEqual([false, false, false, false]);
       expect(res.archivedRes.ok).toBeTrue();
       expect(res.archivedRes.ids.sort()).toEqual(["as:u-arch", "t-batch"]);
       const asHit = res.searchRes.hits.find((h: any) => h.taskId === "as:u-arch");

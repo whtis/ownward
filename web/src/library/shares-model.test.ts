@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   calcCleanupBytes,
   computeShareCounts,
-  defaultCleanupTokenIds,
   defaultCustomExpiryDate,
   filterShares,
   findDuplicateShareGroups,
@@ -23,6 +22,8 @@ import {
 } from "./shares-model.ts";
 
 const mk = (o: Partial<ShareAdminItem>): ShareAdminItem => ({
+  archived: o.archived ?? false,
+  stateTag: o.stateTag ?? "v1",
   id: o.token || "tok12345678901234567890",
   token: o.token || "tok12345678901234567890",
   title: o.title || "测试分享",
@@ -56,6 +57,9 @@ describe("shares-model", () => {
     const b = mk({ token: "bbbbbbbbbbbbbbbbbbbbbb", title: "公开周报", visibility: "link", createdAt: "2026-12-08T10:00:00Z", expired: true });
     const c = mk({ token: "cccccccccccccccccccccc", title: "私密复盘", visibility: "private", createdAt: "2026-12-06T10:00:00Z", summary: "含竞品价格" });
 
+    const archived = mk({ title: "归档的周报", archived: true });
+    expect(filterShares([archived, b], { q: "周报" })).toEqual([b]);
+    expect(filterShares([archived, b], { q: "周报", archived: true })).toEqual([archived]);
     expect(filterShares([a, b, c], {}).map((x) => x.token)).toEqual([b.token, a.token, c.token]);
     expect(filterShares([a, b, c], { hideExpired: true }).map((x) => x.token)).toEqual([a.token, c.token]);
     expect(filterShares([a, b, c], { visibility: "passcode" }).map((x) => x.token)).toEqual([a.token]);
@@ -110,7 +114,7 @@ describe("shares-model", () => {
     expect(formatShareBytes(2 * 1024 * 1024)).toBe("2.0 MB");
   });
 
-  test("groups duplicate shares by taskId/threadId, computes older cleanup defaults and storage bytes, and sorts by updatedAt", () => {
+  test("groups duplicate shares by taskId/threadId, computes older items and storage bytes, and sorts by updatedAt", () => {
     const t1Old = mk({
       token: "t1old00000000000000001",
       title: "原型 v1",
@@ -175,12 +179,12 @@ describe("shares-model", () => {
     // thread 组最新活跃时间更晚，排在前面
     expect(groups[0]!.key).toBe("thread:u-thread-99");
     expect(groups[0]!.latest.token).toBe(th2.token);
-    expect(defaultCleanupTokenIds(groups[0]!)).toEqual([th1.token]);
+    expect(groups[0]!.older.map(x => x.token)).toEqual([th1.token]);
 
     // task 组内 t1Mid 因为 updatedAt=11:30 最新，成为 latest，older 为 [t1New, t1Old]
     expect(groups[1]!.key).toBe("task:20261207-xkhc");
     expect(groups[1]!.latest.token).toBe(t1Mid.token);
-    expect(defaultCleanupTokenIds(groups[1]!)).toEqual([t1New.token, t1Old.token]);
+    expect(groups[1]!.older.map(x => x.token)).toEqual([t1New.token, t1Old.token]);
     expect(groups[1]!.olderBytes).toBe(3500);
     expect(groups[1]!.totalBytes).toBe(7000);
     expect(calcCleanupBytes(groups[1]!.items, new Set([t1Old.token]))).toBe(1000);

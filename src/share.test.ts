@@ -20,7 +20,7 @@ import {
   normalizeShareVisibility,
   parseShareExpiresAt,
   parseShareRoutePath,
-  pruneExpiredShares,
+  organizeShares,
   publishShare,
   registerShareTools,
   resetPasscodeRateLimitsForTests,
@@ -242,7 +242,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     }
   });
 
-  test("handles legacy auth/corrupted visibility fail-closed as private, permanent expiresAt:null exempt from pruning, and safe deletion", () => {
+  test("handles legacy auth/corrupted visibility fail-closed as private, permanent expiresAt:null and retention after expiry, and safe deletion", () => {
     const shareDir = freshDir("ownward-share-priv-");
     const dataRoot = freshDir("ownward-share-priv-data-");
     const now = Date.parse("2026-12-04T12:00:00Z");
@@ -278,7 +278,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       reason: "visibility-mismatch",
     });
 
-    // 永久分享（expiresAt: null）永不被 pruneExpiredShares 清理
+    // 永久分享（expiresAt: null）不设到期时间
     const pubPerm = publishShare(
       { title: "永久架构文档", html: "<p>forever</p>", visibility: "link", expiresDays: 0 },
       { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
@@ -302,10 +302,10 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     writeFileSync(indexPath, JSON.stringify(rawIdx));
     expect(resolveShareRequest("CorruptedVisToken12345678", undefined, { root: shareDir, dataRoot, routeMode: "link", ownerAuthed: false, now }).kind).toBe("private-denied");
 
-    // 100 天后执行清理：临时过期项被清理，永久分享完好保留
-    const pruned = pruneExpiredShares({ root: shareDir, now: now + 100 * 86_400_000, graceDays: 7 });
-    expect(pruned).toBe(1);
-    expect(existsSync(pubPriv.localPath)).toBe(false);
+    // 过期仅拦截访问，100 天后仍能在管理列表找到发布内容。
+    const ended = listAdminShares({ root: shareDir, dataRoot, now: now + 100 * 86_400_000, includeExpired: true });
+    expect(ended.shares.find(x => x.token === pubPriv.entry.token)?.expired).toBe(true);
+    expect(existsSync(pubPriv.localPath)).toBe(true);
     expect(existsSync(pubPerm.localPath)).toBe(true);
 
     // 切换 link -> passcode 自动生成 6 位码；切回 private 立即失效；删除安全清理目录
@@ -945,7 +945,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(existsSync(join(shareDir, legacyV2.entry.relDir))).toBe(false);
   });
 
-  test("enforces 3-snapshot ring eviction with real disk cleanup, reversible atomic rollback, and full snapshot cleanup on delete/prune", () => {
+  test("enforces 3-snapshot ring eviction with real disk cleanup, reversible atomic rollback, and full snapshot cleanup on delete", () => {
     const shareDir = freshDir("ownward-share-ring-");
     const dataRoot = freshDir("ownward-share-ring-data-");
     const now = Date.parse("2026-12-08T10:00:00Z");
@@ -1017,7 +1017,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       expect(existsSync(revDirs[rev]!)).toBe(false);
     }
 
-    // 批量删除与过期清理同样连带删除历史快照目录
+    // 仅显式删除清理历史，过期只停止访问
     const dupA = publishShare({ title: "旧副本 A", html: "<h1>A1</h1>", visibility: "link", expiresDays: 0 }, { root: shareDir, dataRoot, now });
     const dupA2 = publishShare({ shareId: dupA.entry.token, html: "<h1>A2</h1>" }, { root: shareDir, dataRoot, now: now + 1000 });
     const dupB = publishShare({ title: "最新副本 B", html: "<h1>B1</h1>", visibility: "link", expiresDays: 0 }, { root: shareDir, dataRoot, now: now + 2000 });
@@ -1032,11 +1032,56 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(existsSync(join(shareDir, dupA2.entry.relDir))).toBe(false);
     expect(existsSync(join(shareDir, dupB.entry.relDir))).toBe(true);
 
-    const pruned = pruneExpiredShares({ root: shareDir, now: now + 30 * 86_400_000, graceDays: 7 });
-    expect(pruned).toBe(1);
-    expect(existsSync(join(shareDir, expShare.entry.relDir))).toBe(false);
-    expect(existsSync(join(shareDir, expShare2.entry.relDir))).toBe(false);
+    const later = now + 30 * 86_400_000;
+    expect(resolveShareRequest(expShare.entry.token, undefined, { root: shareDir, now: later, routeMode: "link" }).kind).toBe("expired");
+    expect(existsSync(expShare.localPath)).toBe(true);
+    expect(existsSync(expShare2.localPath)).toBe(true);
     expect(existsSync(join(shareDir, dupB.entry.relDir))).toBe(true);
+  });
+
+  test("归档与恢复跨刷新保留，换版和回滚不出归档，批删先校验整批再回收", () => {
+    const root = freshDir("ownward-organize-");
+    const opts = { root, dataRoot: freshDir("ownward-organize-data-"), now: Date.now(), includeExpired: true };
+    const a = publishShare({ title: "甲", html: "<p>A</p>", visibility: "link", expiresDays: 1 }, opts);
+    const b = publishShare({ title: "乙", html: "<p>B</p>", visibility: "passcode" }, opts);
+    const list = () => listAdminShares(opts).shares;
+    const at = (id: string) => list().find(x => x.id === id)!;
+    const before = list();
+    const ids = before.map(x => x.id);
+    const act = (action: string, items: unknown[]) => organizeShares({ action, items }, opts);
+    expect(act("archive", [])).toMatchObject({ status: 400 });
+    expect(act("archive", Array(201).fill(before[0]))).toMatchObject({ status: 400 });
+    expect(act("delete", [before[0], before[0]])).toMatchObject({ status: 400 });
+    expect(act("delete", [{ id: "../index.json", stateTag: "no" }])).toMatchObject({ status: 400 });
+    expect(act("archive", before)).toMatchObject({ ok: true, count: 2 });
+    expect(list().map(x => x.id)).toEqual(ids);
+    for (const { stateTag, archived, ...original } of before) {
+      expect(at(original.id)).toMatchObject({ ...original, archived: true });
+      expect(at(original.id).stateTag).not.toBe(stateTag);
+    }
+    expect(resolveShareRequest(a.entry.token, undefined, { ...opts, routeMode: "link" }).kind).toBe("file");
+    expect(act("delete", before)).toMatchObject({ status: 409 });
+    expect(listAdminShares({ ...opts, includeArchived: false }).shares).toHaveLength(0);
+    expect(() => deleteShares(ids, opts)).toThrow(/已归档/);
+    expect(() => deleteShare(a.entry.token, opts)).toThrow(/已归档/);
+    const stale = list();
+    const v2 = publishShare({ shareId: a.entry.token, html: "<p>A2</p>" }, opts);
+    expect(at(a.entry.token).archived).toBe(true);
+    expect(act("delete", stale)).toMatchObject({ status: 409 });
+    expect(list()).toHaveLength(2);
+    expect(rollbackShare(a.entry.token, 1, opts).ok).toBe(true);
+    expect(at(a.entry.token).archived).toBe(true);
+    const archived = list();
+    expect(updateShare(b.entry.token, { visibility: "private" }, opts).ok).toBe(true);
+    expect(act("delete", archived)).toMatchObject({ status: 409 });
+    expect(list().every(x => x.archived)).toBe(true);
+    expect(act("restore", list())).toMatchObject({ ok: true, count: 2 });
+    expect(list().some(x => x.archived)).toBe(false);
+    expect(act("delete", [at(a.entry.token)])).toEqual({ ok: true, count: 1 });
+    expect(existsSync(a.localPath)).toBe(false);
+    expect(existsSync(v2.localPath)).toBe(false);
+    expect(existsSync(b.localPath)).toBe(true);
+    expect(list().map(x => x.id)).toEqual([b.entry.token]);
   });
 
   test("enforces ownership checks on publish_share in-place update and supports scope=current in list_shares", async () => {
@@ -1242,6 +1287,14 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       const getAfterRb = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: cookieS, "if-none-match": etagV2 } });
       const bodyAfterRb = await getAfterRb.text();
 
+      const organize = (headers) => fetch(base + "/api/shares/organize", {
+        method: "POST", headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ action: "archive", items: [{ id: single.entry.token, stateTag: rbJson.share.stateTag }] }),
+      });
+      const organizeStatuses = [];
+      for (const headers of [{}, { ...remoteAuthHdr, origin: "null" }, remoteAuthHdr, remoteAuthHdr]) {
+        organizeStatuses.push((await organize(headers)).status);
+      }
       // 5. POST /api/shares/batch-delete 清理旧副本，保留最新一份
       const batchDel = await fetch(base + "/api/shares/batch-delete", {
         method: "POST",
@@ -1276,6 +1329,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
         rbPasscodeVersion: rbJson.share?.passcodeVersion,
         afterRbStatus: getAfterRb.status,
         afterRbHasV1: bodyAfterRb.includes("Single V1"),
+        organizeStatuses,
         batchDelStatus: batchDel.status,
         batchDeletedCount: batchJson.deletedIds?.length,
         dup1AfterStatus: dup1After.status,
@@ -1323,6 +1377,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(out.afterRbStatus).toBe(200);
     expect(out.afterRbHasV1).toBe(true);
 
+    expect(out.organizeStatuses).toEqual([403, 403, 200, 409]);
     expect(out.batchDelStatus).toBe(200);
     expect(out.batchDeletedCount).toBe(2);
     expect(out.dup1AfterStatus).toBe(404);
@@ -1341,7 +1396,7 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
       expect(() => listAdminShares({ root: shareDir, dataRoot })).toThrow(/分享索引文件/);
       expect(() => deleteShare("ValidToken123456789012", { root: shareDir })).toThrow(/分享索引文件/);
       expect(() => deleteShares(["ValidToken123456789012"], { root: shareDir })).toThrow(/分享索引文件/);
-      expect(() => pruneExpiredShares({ root: shareDir })).toThrow(/分享索引文件/);
+      expect(() => organizeShares({ action: "archive", items: [{}] }, { root: shareDir })).toThrow(/分享索引文件/);
 
       const up = updateShare("ValidToken123456789012", { title: "改名" }, { root: shareDir, dataRoot });
       expect(up).toMatchObject({ ok: false, status: 500 });

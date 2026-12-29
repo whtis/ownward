@@ -1665,6 +1665,8 @@ data class ShareRevisionItem(
 
 @Serializable
 data class ShareAdminItem(
+    val stateTag: String = "",
+    val archived: Boolean = false,
     val id: String = "",
     val token: String = "",
     val title: String = "",
@@ -1727,6 +1729,15 @@ data class ShareRollbackResponse(
     val share: ShareAdminItem? = null,
     val rolledBackTo: Int? = null,
     val revision: Int? = null,
+)
+
+@Serializable
+data class ShareOrganizeResult(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val count: Int = 0,
+    val tags: Map<String, String> = emptyMap(),
+    val cleanupFailedCount: Int = 0,
 )
 
 @Serializable

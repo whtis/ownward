@@ -214,6 +214,15 @@ class OwnwardClient(
             if (restore) put("restore", true)
         })
 
+    suspend fun archiveSelected(ids: List<String>, undo: SessionArchiveResult? = null): SessionArchiveResult =
+        try {
+            post("/api/sessions/archive-batch", selectedArchiveBody(ids, undo))
+        } catch (e: ApiException) {
+            // 旧服务静默忽略 skipActive 和撤销范围，不得回退到单项归档接口。
+            if (e.code == 404) throw IOException(tr("请升级工作台后再批量归档或撤销", "Update the server to archive or undo in bulk"), e)
+            throw e
+        }
+
     suspend fun searchSessions(
         query: String,
         limit: Int = 30,
@@ -466,7 +475,10 @@ class OwnwardClient(
 
     // ---- 资料库 · HTML 分享管理（/api/shares） ----
     suspend fun shares(includeExpired: Boolean = true): SharesListResponse =
-        get(if (includeExpired) "/api/shares?includeExpired=1" else "/api/shares")
+        get(if (includeExpired) "/api/shares?includeExpired=1&includeArchived=1" else "/api/shares?includeArchived=1")
+
+    suspend fun organizeShares(action: String, items: List<ShareAdminItem>): ShareOrganizeResult =
+        post("/api/shares/organize", shareOrganizeBody(action, items))
 
     suspend fun updateShare(id: String, body: JsonObject): ShareUpdateResponse =
         patch("/api/shares/" + pathSeg(id), body)
@@ -871,3 +883,34 @@ class OwnwardClient(
 }
 
 fun larkSendBody(chatId: String, text: String): JsonObject = buildJsonObject { put("chat_id", chatId); put("text", text) }
+
+internal fun selectedArchiveBody(ids: List<String>, undo: SessionArchiveResult? = null): JsonObject {
+    require(ids.size in 1..200 && ids.none { it.isBlank() })
+    return buildJsonObject {
+        put("ids", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+        if (undo == null) put("skipActive", true)
+        else {
+            put("restore", true)
+            put("threadIds", buildJsonArray { undo.syncedThreadIds.forEach { add(JsonPrimitive(it)) } })
+            put("taskIds", buildJsonArray { undo.syncedTaskIds.forEach { add(JsonPrimitive(it)) } })
+            put("roomIds", buildJsonArray { undo.syncedRoomIds.forEach { add(JsonPrimitive(it)) } })
+        }
+    }
+}
+
+internal fun shareOrganizeBody(action: String, items: List<ShareAdminItem>): JsonObject {
+    require(action in setOf("archive", "restore", "delete") && items.size in 1..200)
+    require(items.map { it.token }.distinct().size == items.size)
+    return buildJsonObject {
+        put("action", action)
+        put("items", buildJsonArray {
+            items.forEach { item ->
+                require(item.token.isNotBlank() && item.stateTag.isNotBlank())
+                add(buildJsonObject {
+                    put("id", item.token)
+                    put("stateTag", item.stateTag)
+                })
+            }
+        })
+    }
+}

@@ -445,8 +445,6 @@ async function main() {
     setInterval(() => { import("./calendar.ts").then((m) => m.sweepMeetingReminders()).catch((e) => log(`meeting reminders: ${e}`)); }, 60_000);
     setInterval(() => { import("./git-hygiene.ts").then((m) => m.sweepGitHygieneSchedule()).catch((e) => log(`git-hygiene: ${e}`)); }, 60_000);
     setInterval(() => { import("./memory.ts").then((m) => m.sweepDailyMemoryExtract()).catch((e) => log(`daily memory extract: ${e}`)); }, 60_000);
-    setTimeout(() => { import("./share.ts").then((m) => { const n = m.pruneExpiredShares(); if (n) log(`share prune: 清理 ${n} 个过期分享目录`); }).catch((e) => log(`share prune: ${e}`)); }, 90_000);
-    setInterval(() => { import("./share.ts").then((m) => { const n = m.pruneExpiredShares(); if (n) log(`share prune: 清理 ${n} 个过期分享目录`); }).catch((e) => log(`share prune: ${e}`)); }, 86_400_000);
     setTimeout(() => {
       runHeartbeat().catch((e) => log(`heartbeat: ${e}`));
       setInterval(() => { runHeartbeat().catch((e) => log(`heartbeat: ${e}`)); }, hbMs);

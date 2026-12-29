@@ -88,7 +88,7 @@ export function mutationId(): string {
 export const SSE_EVENTS = ["state", "feed", "tasks", "inbox", "work", "decision", "onboarding"] as const;
 export type SseEvent = (typeof SSE_EVENTS)[number];
 
-export type LiveStatus = { ok: boolean; retries: number; retryInMs: number };
+export type LiveStatus = { ok: boolean; retries: number; retryInMs: number; retryAt?: number };
 
 export type EventHandlers = {
   [K in SseEvent]?: (data: unknown) => void;
@@ -126,7 +126,8 @@ export function connectEvents(handlers: EventHandlers, url = "/api/events"): () 
       if (closed) return;
       retries++;
       const wait = sseRetryDelayMs(retries);
-      handlers.status?.({ ok: false, retries, retryInMs: wait });
+      // 侧栏切换宽窄或重新挂载时仍从同一重试时刻倒计时。
+      handlers.status?.({ ok: false, retries, retryInMs: wait, retryAt: Date.now() + wait });
       timer = setTimeout(open, wait);
     };
   };

@@ -2,6 +2,12 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.14.0] — 2026-12-29
+
+- **Manage multiple conversations** on desktop, mobile Web, iOS and Android. Archive eligible sessions, mark selected ordinary results as read, or compare selected summaries in a draft you review before sending. Pending requests stay open.
+- **Organize Library shares** from each row or in batches. Archive and restore shares, select a filtered list, and confirm permanent deletions. Expired links remain blocked while their content stays available to the owner.
+- **Work more comfortably on touch screens.** Quote or share selected text from chat messages. The Web selection toolbar follows the last selected line, and desktop connection status now sits beside Settings.
+
 ## [4.13.0] — 2026-12-27
 
 - **Mobile session fork & three-platform composer engine quota** — Added session forking on iOS and Android (reusing `POST /api/dev/fork` with shared-directory confirmation, preserved drafts, and explicit unavailability reasons), and moved live engine subscription quota badges into the composer across Web, iOS, and Android with per-session / per-role engine resolution, expired-window filtering, and Codex account matching.

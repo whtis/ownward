@@ -317,8 +317,8 @@ struct MainShell: View {
             assistant(focus ?? "", route: route, path: path)
         case .justSentAssistant(let id):
             assistant(id, route: route, path: path, justSent: true)
-        case .draft(let target):
-            DraftView(client: client, target: target,
+        case .draft(let target, let text):
+            DraftView(client: client, target: target, text: text,
                       openAssistant: { tab = .assistant; assistantPath = [] }) { focus in
                 guard path.wrappedValue.last == route else { return }
                 if case .id(let id) = focus, let next = itemRoute(id, view: .chat) {

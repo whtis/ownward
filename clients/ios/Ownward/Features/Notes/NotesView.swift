@@ -71,6 +71,11 @@ struct NotesView: View {
     @State private var loaded = false
 
     @State private var shares: [ShareAdminItem] = []
+    @State private var shareSelection: ShareSelection?
+    @State private var showingArchived = false
+    @State private var deleting: [ShareAdminItem]?
+    @State private var organizing = false
+    @State private var sharesRequest = 0
     @State private var shareVisFilter: ShareVisibilityFilter = .all
     @State private var hideExpiredShares = false
     @State private var sharesError: String?
@@ -82,15 +87,19 @@ struct NotesView: View {
 
     private var q: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var visibleShares: [ShareAdminItem] {
+        filterShares(shares, query: q, visibility: shareVisFilter, hideExpired: hideExpiredShares, archived: showingArchived)
+    }
+
     var body: some View {
         let byPath = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0) })
         let pinnedFiles = pinned.compactMap { byPath[$0] }
         let recentFiles = recentPaths.filter { !pinned.contains($0) }.compactMap { byPath[$0] }.prefix(8)
         let nameFiltered = noteNameMatches(files, query: q)
-        let filteredShares = filterShares(shares, query: q, visibility: shareVisFilter, hideExpired: hideExpiredShares)
+        let filteredShares = visibleShares
         let shareQueryHits = q.isEmpty ? 0 : filterShares(shares, query: q, visibility: .all, hideExpired: false).count
         let noteQueryHits = q.isEmpty ? 0 : max(nameFiltered.count, searchHits.count)
-        let dupGroups = findDuplicateShareGroups(shares)
+        let dupGroups = findDuplicateShareGroups(filteredShares)
 
         List {
             Section {
@@ -117,6 +126,9 @@ struct NotesView: View {
                         Button {
                             Haptics.selection()
                             userPickedTab = true
+                            showingArchived = false
+                            shareVisFilter = .all
+                            hideExpiredShares = false
                             tab = .shares
                         } label: {
                             HStack {
@@ -299,6 +311,26 @@ struct NotesView: View {
                 : tr("搜索分享标题、来源或笔记", "Search shares, source or notes")
         )
         .toast($toast)
+        .onChange(of: tab) { shareSelection = nil }
+        .onChange(of: q) { shareSelection = nil }
+        .onChange(of: shareVisFilter) { shareSelection = nil }
+        .onChange(of: hideExpiredShares) { shareSelection = nil }
+        .safeAreaInset(edge: .bottom) {
+            if tab == .shares, let selection = shareSelection {
+                shareActions(selection.chosen(in: filteredShares), visible: filteredShares)
+            }
+        }
+        .confirmationDialog(
+            tr("永久删除 \(String(deleting?.count ?? 0)) 份分享？", "Permanently delete \(String(deleting?.count ?? 0)) shares?"),
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible, presenting: deleting
+        ) { items in
+            Button(tr("删除", "Delete"), role: .destructive) { Task { await organize(.delete, items) } }
+            Button(tr("取消", "Cancel"), role: .cancel) {}
+        } message: { items in
+            Text(items.prefix(3).map(\.title).joined(separator: "\n") + "\n" +
+                 tr("原链接和历史版本都将失效，无法恢复。", "Links and prior versions will stop working. This cannot be undone."))
+        }
         .task(id: tab) {
             if tab == .files { await transfers.refresh(client) }
         }
@@ -313,15 +345,19 @@ struct NotesView: View {
                     openRoute(route)
                 },
                 onUpdated: { updated in
+                    sharesRequest += 1
                     if let idx = shares.firstIndex(where: { $0.id == updated.id }) {
                         shares[idx] = updated
                     }
                     selectedShare = updated
                 },
-                onDeleted: { deletedId in
+                onDeleted: { deletedId, cleanupFailed in
+                    sharesRequest += 1
                     shares.removeAll { $0.id == deletedId }
                     selectedShare = nil
-                    toast = tr("已删除分享", "Share deleted")
+                    toast = cleanupFailed
+                        ? tr("链接已删除，部分文件清理失败", "Links deleted. Some files could not be removed.")
+                        : tr("已删除分享", "Share deleted")
                 }
             )
         }
@@ -370,6 +406,20 @@ struct NotesView: View {
         }
 
         Section {
+            HStack {
+                Button(showingArchived ? tr("返回当前分享", "Back to current") : tr("已归档", "Archived")) {
+                    showingArchived.toggle()
+                    shareSelection = nil
+                }
+                Spacer()
+                if organizing { ProgressView() }
+                Button(shareSelection == nil ? tr("多选", "Select") : tr("取消", "Cancel")) {
+                    shareSelection = shareSelection == nil ? ShareSelection() : nil
+                }.disabled(shareSelection == nil && filteredShares.isEmpty)
+            }
+            .buttonStyle(.borderless)
+            .frame(minHeight: 44)
+            .disabled(organizing || cleaningDuplicates)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(ShareVisibilityFilter.allCases, id: \.self) { f in
@@ -402,7 +452,7 @@ struct NotesView: View {
             .listRowBackground(Color.clear)
         }
 
-        if !dupGroups.isEmpty {
+        if !showingArchived && shareSelection == nil && !dupGroups.isEmpty {
             Section(tr("同源重复分享 (\(String(dupGroups.count)) 组)", "Duplicate source groups (\(String(dupGroups.count)))")) {
                 ForEach(dupGroups) { g in
                     HStack(spacing: 10) {
@@ -420,7 +470,7 @@ struct NotesView: View {
                         .font(.owLabelS.weight(.semibold))
                         .foregroundStyle(OW.warn)
                         .buttonStyle(.bordered)
-                        .disabled(cleaningDuplicates)
+                        .disabled(cleaningDuplicates || organizing || g.older.count > ShareSelection.limit)
                     }
                 }
             }
@@ -429,14 +479,28 @@ struct NotesView: View {
         if filteredShares.isEmpty {
             if sharesLoaded && sharesError == nil {
                 Text(q.isEmpty
-                     ? tr("还没有发布 HTML 分享", "No HTML shares published yet")
+                     ? (showingArchived ? tr("暂无已归档的分享", "No archived shares") : tr("暂无符合条件的分享", "No matching shares"))
                      : tr("没有找到匹配「\(q)」的分享", "No shares match “\(q)”"))
                     .caption().listRowBackground(Color.clear)
             }
         } else {
             Section(tr("分享列表 (\(String(filteredShares.count)))", "Shares (\(String(filteredShares.count)))")) {
                 ForEach(filteredShares) { item in
-                    shareRow(item)
+                    HStack(spacing: 8) {
+                        shareRow(item)
+                            .disabled(shareSelection?.full == true && shareSelection?.contains(item) == false)
+                        if shareSelection == nil {
+                            Menu {
+                                Button(item.archived ? tr("恢复", "Restore") : tr("归档", "Archive"),
+                                       systemImage: item.archived ? "tray.and.arrow.up" : "archivebox") {
+                                    Task { await organize(item.archived ? .restore : .archive, [item]) }
+                                }
+                                Button(tr("删除", "Delete"), systemImage: "trash", role: .destructive) { deleting = [item] }
+                            } label: {
+                                Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+                            }.accessibilityLabel(tr("分享操作", "Share actions"))
+                        }
+                    }.disabled(organizing || cleaningDuplicates)
                 }
             }
         }
@@ -455,62 +519,147 @@ struct NotesView: View {
         }()
         return Button {
             Haptics.tap()
-            presentOW { selectedShare = item }
+            if shareSelection != nil { shareSelection?.toggle(item) }
+            else { presentOW { selectedShare = item } }
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title.isEmpty ? item.slug : item.title)
-                        .font(.owBodyM.weight(.medium))
-                        .foregroundStyle(item.expired ? OW.textDim : OW.text)
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
-                    Text(shareVisibilityShortLabel(item.visibility))
-                        .font(.owLabelS.weight(.semibold))
-                        .foregroundStyle(item.visibility == "link" ? OW.warn : (item.visibility == "passcode" ? OW.accent : OW.textDim))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(OW.surface2, in: Capsule())
+            HStack {
+                if let shareSelection {
+                    Image(systemName: shareSelection.contains(item) ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(shareSelection.contains(item) ? OW.accent : OW.textDim)
+                        .accessibilityHidden(true)
                 }
-                if !item.summary.isEmpty {
-                    Text(item.summary).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
-                }
-                HStack(spacing: 6) {
-                    Text("v\(String(rev))").font(.owLabelS.monospacedDigit()).foregroundStyle(OW.textDim)
-                    Text("·").foregroundStyle(OW.textDim)
-                    Text(val.text).font(.owLabelS).foregroundStyle(valColor)
-                    if !src.isEmpty {
-                        Text("·").foregroundStyle(OW.textDim)
-                        Text(src).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
-                    }
-                    Spacer()
-                    Text(formatShareBytes(shareStorageBytes(item)))
-                        .font(.owLabelS.monospacedDigit()).foregroundStyle(OW.textDim)
-                }
+                shareSummary(item, rev: rev, val: val, src: src, valColor: valColor)
             }
-            .padding(.vertical, 3)
+            .frame(minHeight: 56)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(shareSelection?.contains(item) == true ? .isSelected : [])
         .contextMenu {
-            let hasCode = item.visibility == "passcode" && !(item.passcode ?? "").isEmpty
-            Button(
-                hasCode ? tr("复制直达链接", "Copy direct link") : tr("复制链接", "Copy link"),
-                systemImage: "doc.on.doc"
-            ) {
-                UIPasteboard.general.string = shareDirectUrl(item)
-                Haptics.success()
-                toast = hasCode ? tr("已复制带码直达链接", "Direct link copied") : tr("已复制链接", "Link copied")
+            if shareSelection == nil { shareCopyMenu(item) }
+        }
+    }
+
+    private func shareSummary(_ item: ShareAdminItem, rev: Int, val: ShareValidityInfo, src: String, valColor: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(item.title.isEmpty ? item.slug : item.title)
+                    .font(.owBodyM.weight(.medium))
+                    .foregroundStyle(item.expired ? OW.textDim : OW.text)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Text(shareVisibilityShortLabel(item.visibility))
+                    .font(.owLabelS.weight(.semibold))
+                    .foregroundStyle(item.visibility == "link" ? OW.warn : (item.visibility == "passcode" ? OW.accent : OW.textDim))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(OW.surface2, in: Capsule())
             }
-            Button(tr("复制分享信息", "Copy bundle"), systemImage: "square.and.arrow.up") {
-                UIPasteboard.general.string = formatShareCopyBundle(item)
-                Haptics.success()
-                toast = tr("已复制分享信息", "Share info copied")
+            if !item.summary.isEmpty {
+                Text(item.summary).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
             }
-            if hasCode {
-                Button(tr("仅复制纯链", "Copy plain link"), systemImage: "link") {
-                    UIPasteboard.general.string = sharePlainUrl(item)
-                    Haptics.success()
-                    toast = tr("已复制纯链接", "Plain link copied")
+            HStack(spacing: 6) {
+                Text("v\(String(rev))").font(.owLabelS.monospacedDigit()).foregroundStyle(OW.textDim)
+                Text("·").foregroundStyle(OW.textDim)
+                Text(val.text).font(.owLabelS).foregroundStyle(valColor)
+                if !src.isEmpty {
+                    Text("·").foregroundStyle(OW.textDim)
+                    Text(src).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                 }
+                Spacer()
+                Text(formatShareBytes(shareStorageBytes(item)))
+                    .font(.owLabelS.monospacedDigit()).foregroundStyle(OW.textDim)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder private func shareCopyMenu(_ item: ShareAdminItem) -> some View {
+        let hasCode = item.visibility == "passcode" && !(item.passcode ?? "").isEmpty
+        Button(
+            hasCode ? tr("复制直达链接", "Copy direct link") : tr("复制链接", "Copy link"),
+            systemImage: "doc.on.doc"
+        ) {
+            UIPasteboard.general.string = shareDirectUrl(item)
+            Haptics.success()
+            toast = hasCode ? tr("已复制带码直达链接", "Direct link copied") : tr("已复制链接", "Link copied")
+        }
+        Button(tr("复制分享信息", "Copy bundle"), systemImage: "square.and.arrow.up") {
+            UIPasteboard.general.string = formatShareCopyBundle(item)
+            Haptics.success()
+            toast = tr("已复制分享信息", "Share info copied")
+        }
+        if hasCode {
+            Button(tr("仅复制纯链", "Copy plain link"), systemImage: "link") {
+                UIPasteboard.general.string = sharePlainUrl(item)
+                Haptics.success()
+                toast = tr("已复制纯链接", "Plain link copied")
+            }
+        }
+    }
+
+    private func shareActions(_ chosen: [ShareAdminItem], visible: [ShareAdminItem]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 16) {
+                Button(chosen.count == visible.count ? tr("取消全选", "Clear all") : tr("全选", "Select all")) {
+                    shareSelection?.toggleAll(visible)
+                }.disabled(visible.isEmpty || visible.count > ShareSelection.limit)
+                Text(tr("已选 \(String(chosen.count))", "\(String(chosen.count)) selected")).foregroundStyle(OW.textDim)
+                Button(showingArchived ? tr("恢复", "Restore") : tr("归档", "Archive")) {
+                    Task { await organize(showingArchived ? .restore : .archive, chosen) }
+                }.disabled(chosen.isEmpty)
+                Button(tr("删除", "Delete"), role: .destructive) {
+                    deleting = chosen
+                }.disabled(chosen.isEmpty)
+                if visible.count > ShareSelection.limit {
+                    Text(tr("每次最多选择 200 份", "Select up to 200 shares")).font(.owLabelS)
+                }
+            }
+            .font(.owBodyM)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+        }.disabled(organizing).background(.bar)
+    }
+
+    private func organize(_ operation: ShareOperation, _ items: [ShareAdminItem]) async {
+        guard !organizing, !cleaningDuplicates else { return }
+        guard tab == .shares, ShareSelection.stillListed(items, in: visibleShares) else {
+            shareSelection = nil
+            toast = tr("列表已变化，请重新核对", "The list changed. Review your selection.")
+            return
+        }
+        organizing = true
+        defer { organizing = false }
+        do {
+            let result = try await client.organizeShares(operation, items: items)
+            sharesRequest += 1
+            let tokens = Set(items.map(\.token))
+            if operation == .delete {
+                shares.removeAll { tokens.contains($0.token) }
+            } else {
+                for index in shares.indices where tokens.contains(shares[index].token) {
+                    shares[index].archived = operation == .archive
+                    shares[index].stateTag = result.tags?[shares[index].token] ?? ""
+                }
+            }
+            shareSelection = nil
+            sharesError = nil
+            let n = String(result.count)
+            switch operation {
+            case .archive: toast = tr("已归档 \(n) 份分享，访问权限不变", "Archived \(n). Access stays unchanged.")
+            case .restore: toast = tr("已恢复 \(n) 份分享", "Restored \(n) shares")
+            case .delete:
+                toast = (result.cleanupFailedCount ?? 0) > 0
+                    ? tr("链接已删除，部分文件清理失败", "Links deleted. Some files could not be removed.")
+                    : tr("已删除 \(n) 份分享", "Deleted \(n) shares")
+            }
+            Haptics.success()
+        } catch {
+            Haptics.error()
+            toast = error.userMessage
+            if (error as? ApiError)?.code != 400 {
+                shareSelection = nil
+                await loadShares()
             }
         }
     }
@@ -592,21 +741,34 @@ struct NotesView: View {
     }
 
     private func loadShares() async {
+        sharesRequest += 1
+        let request = sharesRequest
         do {
             let res = try await client.shares(includeExpired: true)
+            guard request == sharesRequest else { return }
             if res.ok {
                 shares = res.shares
+                shareSelection = nil
                 sharesError = nil
             } else {
                 sharesError = tr("分享列表加载失败", "Failed to load shares")
             }
         } catch {
+            guard request == sharesRequest else { return }
             sharesError = error.userMessage
         }
         sharesLoaded = true
     }
 
     private func cleanDuplicateGroup(_ group: ShareDuplicateGroup) async {
+        guard tab == .shares, ShareSelection.stillListed(group.items, in: visibleShares) else {
+            toast = tr("列表已变化，请重新核对", "The list changed. Review your selection.")
+            return
+        }
+        if group.older.allSatisfy({ !$0.stateTag.isEmpty }) {
+            await organize(.delete, group.older)
+            return
+        }
         let ids = group.older.map(\.id)
         guard !ids.isEmpty, !cleaningDuplicates else { return }
         cleaningDuplicates = true
@@ -635,7 +797,7 @@ private struct ShareDetailSheet: View {
     let share: ShareAdminItem
     let openRoute: (Route) -> Void
     let onUpdated: (ShareAdminItem) -> Void
-    let onDeleted: (String) -> Void
+    let onDeleted: (String, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
@@ -654,7 +816,7 @@ private struct ShareDetailSheet: View {
         share: ShareAdminItem,
         openRoute: @escaping (Route) -> Void,
         onUpdated: @escaping (ShareAdminItem) -> Void,
-        onDeleted: @escaping (String) -> Void
+        onDeleted: @escaping (String, Bool) -> Void
     ) {
         self.client = client
         self.share = share
@@ -999,10 +1161,16 @@ private struct ShareDetailSheet: View {
         busy = true
         defer { busy = false }
         do {
+            if !item.stateTag.isEmpty {
+                let result = try await client.organizeShares(.delete, items: [item])
+                Haptics.success()
+                onDeleted(item.id, (result.cleanupFailedCount ?? 0) > 0)
+                return
+            }
             let res = try await client.deleteShare(id: item.id)
             if res.ok {
                 Haptics.success()
-                onDeleted(item.id)
+                onDeleted(item.id, false)
             } else {
                 Haptics.error()
                 toast = res.msg.isEmpty ? tr("删除失败", "Delete failed") : res.msg

@@ -1,5 +1,5 @@
 // 轻量引擎菜单与侧栏低调短标 DOM 冒烟测试：
-// 验证侧栏短标无冗长前缀、浮层无「取消/应用」按钮、模型不重复双列展示、点击即时生效。
+// 验证侧栏引擎整行可点，值仅显示短名、浮层无「取消/应用」按钮、模型不重复双列展示、点击即时生效。
 import { beforeEach, expect, test } from "bun:test";
 import { useDomHarness } from "../test/dom-harness.ts";
 
@@ -52,12 +52,13 @@ beforeEach(async () => {
   daemonState.value = { activeEngine: { provider: "agy", model: "gemini-4-carbon", effort: "high" } } as any;
 });
 
-test("侧栏短标仅展示低调短名，点开轻量菜单无「取消/应用」按钮，单列显示易读模型名并即时生效", async () => {
+test("侧栏整行可点且引擎值只显示短名，点开轻量菜单无「取消/应用」按钮，单列显示易读模型名并即时生效", async () => {
   const { ActiveEnginePill } = await import("./ActiveEnginePill.tsx");
   const root = await mount(h(ActiveEnginePill, {}));
 
   const trigger = root.querySelector(".nx-sb-engine") as HTMLElement;
-  expect(trigger.textContent).toBe("AGY▾");
+  expect(trigger.querySelector(".nx-nav-label")?.textContent).toBe("派发默认引擎");
+  expect(trigger.querySelector(".nx-sb-engine-v")?.textContent).toBe("AGY");
 
   await click(trigger);
   const carbonRow = await until(() =>
@@ -91,7 +92,7 @@ test("侧栏只编辑派发默认引擎，折叠与切换不重复展示额度�
   live.value = { ok: true, retries: 0, retryInMs: 0 };
   const root = await mount(h(App, {}));
   const engine = () => root.querySelector(".nx-default-engine")?.textContent || "";
-  const connection = () => root.querySelector(".nx-connection")?.textContent || "";
+  const detail = () => root.querySelector(".nx-connection-detail")?.textContent;
   const choose = async (name: string) => {
     const tab = await until(() => [...document.querySelectorAll(".nx-etp-seg-btn")].find((el) => el.textContent === name));
     await click(tab);
@@ -101,14 +102,17 @@ test("侧栏只编辑派发默认引擎，折叠与切换不重复展示额度�
   await until(() => root.querySelector(".nx-sb-engine"));
   expect(engine()).toContain("派发默认引擎");
   expect(engine()).toContain("AGY");
-  expect(connection()).toContain("已连接");
+  const gear = await until(() => root.querySelector<HTMLElement>(".nx-settings-gear"));
+  expect(gear.title).toContain("已连接");
+  expect(detail()).toBeUndefined();
+  expect(root.querySelector(".nx-connection")).toBeNull();
   await click(".nx-sb-engine");
   await choose("Codex");
   await choose("Claude");
   await click('[data-act="collapse-rail"]');
   expect(root.querySelector(".nx-slim-rail .nx-default-engine")?.textContent).toBe("Claude▾");
   await act(() => { live.value = { ok: false, retries: 1, retryInMs: 3000 }; });
-  expect(connection()).toContain("重连");
+  expect(detail()).toBe("断线 · 3 秒后重连");
   await click(".nx-rail-engine");
   await choose("Codex");
   await choose("自动");
