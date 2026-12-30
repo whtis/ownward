@@ -106,7 +106,7 @@ enum PetSize: String, CaseIterable {
     }
 }
 
-// MARK: - Codex Pets 风格 pet.json 协议（预留 Sprite Sheet 扩展）
+// MARK: - 阿柴素材与动作清单
 
 struct PetManifest: Codable {
     struct Canvas: Codable {
@@ -123,6 +123,8 @@ struct PetManifest: Codable {
     struct SpriteRow: Codable {
         let row: Int
         let frames: Int
+        /// 从 0 开始的播放顺序，可复用同一帧回弹或停留。省略时按列顺序播放。
+        let sequence: [Int]?
         let fps: Double?
     }
 

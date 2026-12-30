@@ -109,8 +109,11 @@ export async function workItemDetail(id: string) {
   const notices = noticeService().list({ taskId: task.id }).slice(-20);
   const { collaborationView } = await import("../collaboration-view.ts"), { readLedger } = await import("../agent-mcp.ts"), { assistantState } = await import("../assistant.ts");
   const snap = await W.workItemsSnapshot();
-  const collaboration = collaborationView(task.id, allTasks, readLedger(), snap.items);
-  const assistantThread = W.assistantThreadOrigin(task.id, assistantState() as any, allTasks, snap.items);
+  const ledger = readLedger();
+  const collaboration = collaborationView(task.id, allTasks, ledger, snap.items);
+  // 从创建记录定向取话题，避免发起轮滚出最近 200 条之后丢前文。
+  const start = ledger.find(r => r.kind === "start" && r.taskId === task.id && (!task.mainRequestId || r.id === task.mainRequestId));
+  const assistantThread = W.assistantThreadOrigin(task.id, assistantState(undefined, undefined, start?.userMsgId || start?.threadId), allTasks, snap.items);
   return { status: 200, body: { ok: true as const, item, card: extra.card, ask: extra.ask, report: extra.report, thread: extra.thread, notices, collaboration, ...(assistantThread ? { assistantThread } : {}) } };
 }
 

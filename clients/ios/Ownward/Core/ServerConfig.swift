@@ -7,14 +7,14 @@ import Observation
 import Security
 
 protocol TokenStoring: AnyObject, Sendable {
-    func read(_ account: String) -> String?
-    func write(_ account: String, _ value: String)
+    func read(_ account: String) throws -> String?
+    @discardableResult func write(_ account: String, _ value: String) -> Bool
 }
 
 enum Keychain {
     private static let service = "ai.ownward.app"
 
-    static func read(_ account: String) -> String? {
+    static func read(_ account: String) throws -> String? {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -23,29 +23,37 @@ enum Keychain {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = out as? Data,
+              let token = String(data: data, encoding: .utf8) else { throw ServerProfileError.keychainFailure }
+        return token
     }
 
-    static func write(_ account: String, _ value: String) {
+    static func write(_ account: String, _ value: String) -> Bool {
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(base as CFDictionary)
-        guard !value.isEmpty else { return }
+        if value.isEmpty {
+            let status = SecItemDelete(base as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        // 原地更新，写失败时保留先前成功配对的令牌。
+        let data = Data(value.utf8)
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
         var add = base
-        add[kSecValueData as String] = Data(value.utf8)
+        add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 }
 
 final class KeychainTokenStore: TokenStoring, Sendable {
-    func read(_ account: String) -> String? { Keychain.read(account) }
-    func write(_ account: String, _ value: String) { Keychain.write(account, value) }
+    func read(_ account: String) throws -> String? { try Keychain.read(account) }
+    func write(_ account: String, _ value: String) -> Bool { Keychain.write(account, value) }
 }
 
 struct ServerProfile: Codable, Hashable, Identifiable, Sendable {
@@ -73,6 +81,8 @@ enum ServerProfileError: LocalizedError, Equatable, Sendable {
     case invalidURL
     case duplicateURL(String)
     case notFound
+    case requiresPairing
+    case keychainFailure
 
     var errorDescription: String? {
         switch self {
@@ -82,6 +92,10 @@ enum ServerProfileError: LocalizedError, Equatable, Sendable {
             return tr("列表中已存在相同地址的设备（\(existingName)）", "A device with this address already exists (\(existingName))")
         case .notFound:
             return tr("找不到对应的设备配置", "Device profile not found")
+        case .requiresPairing:
+            return tr("地址已更改，请输入新主机的令牌，或明确选择无令牌连接。", "The address changed. Enter the new host’s token or choose to connect without a token.")
+        case .keychainFailure:
+            return tr("无法保存令牌，请解锁设备后重试。", "Could not save the token. Unlock this device and try again.")
         }
     }
 }
@@ -95,20 +109,29 @@ enum ServerProfileLogic {
               var comps = URLComponents(string: trimmed),
               let scheme = comps.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
-              let host = comps.host?.lowercased(), !host.isEmpty else {
+              let host = comps.host?.lowercased(), !host.isEmpty,
+              comps.user == nil, comps.password == nil, comps.query == nil, comps.fragment == nil,
+              (1...65535).contains(comps.port ?? 443) else {
             return nil
         }
         comps.scheme = scheme
         comps.host = host
-        let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        comps.path = cleanPath.isEmpty ? "" : "/\(cleanPath)"
+        if comps.port == (scheme == "https" ? 443 : 80) { comps.port = nil }
         return comps.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     static func sameURL(_ lhs: String, _ rhs: String) -> Bool {
-        let a = normalizeURL(lhs) ?? lhs.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let b = normalizeURL(rhs) ?? rhs.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return a.caseInsensitiveCompare(b) == .orderedSame
+        guard let a = normalizeURL(lhs), let b = normalizeURL(rhs) else { return false }
+        // 反代的路径也可能区分后端，不能折叠大小写或把转义的斜线当成路径分隔符。
+        return a == b
+    }
+
+    /// 仅显式选择无令牌时传空串。探测和保存使用同一规则，不向新地址传入旧钥匙串内容。
+    static func editedToken(from old: String, to new: String, replacement: String?) throws -> String? {
+        if replacement == "" { return "" }
+        if let value = replacement?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty { return value }
+        guard sameURL(old, new) else { throw ServerProfileError.requiresPairing }
+        return nil
     }
 
     static func relativeConnectedTime(_ ts: TimeInterval, now: TimeInterval = Date().timeIntervalSince1970) -> String {
@@ -179,7 +202,7 @@ final class AppSettings {
     }
 
     func token(for profileId: String) -> String {
-        tokenStore.read(Self.tokenAccount(for: profileId))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        (try? tokenStore.read(Self.tokenAccount(for: profileId)))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     func hasSavedToken(for profileId: String) -> Bool {
@@ -208,15 +231,15 @@ final class AppSettings {
 
         let saved: ServerProfile
         if let idx = profiles.firstIndex(where: { ServerProfileLogic.sameURL($0.baseURL, normalized) }) {
+            if !trimmedToken.isEmpty, !tokenStore.write(Self.tokenAccount(for: profiles[idx].id), trimmedToken) {
+                throw ServerProfileError.keychainFailure
+            }
             profiles[idx].baseURL = normalized
             if !trimmedName.isEmpty {
                 profiles[idx].name = trimmedName
             }
             if activate {
                 profiles[idx].lastConnectedAt = now
-            }
-            if !trimmedToken.isEmpty {
-                tokenStore.write(Self.tokenAccount(for: profiles[idx].id), trimmedToken)
             }
             saved = profiles[idx]
         } else {
@@ -226,8 +249,10 @@ final class AppSettings {
                 baseURL: normalized,
                 lastConnectedAt: activate ? now : nil
             )
+            if !trimmedToken.isEmpty, !tokenStore.write(Self.tokenAccount(for: profile.id), trimmedToken) {
+                throw ServerProfileError.keychainFailure
+            }
             profiles.insert(profile, at: 0)
-            tokenStore.write(Self.tokenAccount(for: profile.id), trimmedToken)
             saved = profile
         }
 
@@ -240,7 +265,7 @@ final class AppSettings {
         return saved
     }
 
-    /// 编辑已保存设备（token 传 nil 表示沿用原钥匙串令牌，传空串表示显式清除）
+    /// 同一地址编辑时 nil 表示沿用原令牌。换地址必须重新配对，并使用独立的钥匙串账号。
     @discardableResult
     func updateDevice(
         id: String,
@@ -260,21 +285,26 @@ final class AppSettings {
             throw ServerProfileError.duplicateURL(conflict.displayName)
         }
 
-        profiles[idx].baseURL = normalized
-        profiles[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if activate {
-            profiles[idx].lastConnectedAt = now
+        let old = profiles[idx]
+        let replacement = try ServerProfileLogic.editedToken(from: old.baseURL, to: normalized, replacement: token)
+        let changed = !ServerProfileLogic.sameURL(old.baseURL, normalized)
+        let updated = ServerProfile(
+            id: changed ? UUID().uuidString : old.id,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            baseURL: normalized,
+            lastConnectedAt: activate ? now : (changed ? nil : old.lastConnectedAt)
+        )
+        if let replacement, !tokenStore.write(Self.tokenAccount(for: updated.id), replacement) {
+            throw ServerProfileError.keychainFailure
         }
-        if let token {
-            tokenStore.write(Self.tokenAccount(for: id), token.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        let updated = profiles[idx]
+        profiles[idx] = updated
         persistProfiles()
-        if activate {
-            activeProfileId = id
-            defaults.set(id, forKey: Self.activeProfileIdKey)
+        if activate || activeProfileId == id {
+            activeProfileId = updated.id
+            defaults.set(updated.id, forKey: Self.activeProfileIdKey)
         }
         syncConfig()
+        if changed { tokenStore.write(Self.tokenAccount(for: id), "") }
         return updated
     }
 
@@ -336,6 +366,11 @@ final class AppSettings {
         return client
     }
 
+    /// 连接对象随档案、令牌或地址变化而替换，即使切出又切回也不能消费旧连接的迟到回包。
+    func canUseDraftPage(_ source: OwnwardClient) -> Bool {
+        activeProfile?.lastConnectedAt != nil && client === source && !source.isClosed && DraftModelPage.endpoint(source) != nil
+    }
+
     // MARK: - 持久化加载与老配置迁移
 
     private func loadAndMigrate() {
@@ -356,7 +391,7 @@ final class AppSettings {
                 return false
             }
             for p in ordered {
-                let key = (ServerProfileLogic.normalizeURL(p.baseURL) ?? p.baseURL).lowercased()
+                let key = ServerProfileLogic.normalizeURL(p.baseURL) ?? p.baseURL
                 if seen.insert(key).inserted {
                     deduped.append(p)
                 }
@@ -374,18 +409,22 @@ final class AppSettings {
                 if !legacyURL.isEmpty {
                     let cleanURL = ServerProfileLogic.normalizeURL(legacyURL)
                         ?? legacyURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    let legacyToken = tokenStore.read(Self.legacyTokenAccount)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    // 未解锁或写入失败时保留完整旧档案，下次启动重试。
+                    let legacyToken: String
+                    do {
+                        legacyToken = try tokenStore.read(Self.legacyTokenAccount)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    } catch { return }
                     let migrated = ServerProfile(
                         id: UUID().uuidString,
                         name: "",
                         baseURL: cleanURL,
                         lastConnectedAt: Date().timeIntervalSince1970
                     )
+                    if !legacyToken.isEmpty, !tokenStore.write(Self.tokenAccount(for: migrated.id), legacyToken) {
+                        return
+                    }
                     profiles = [migrated]
                     activeProfileId = migrated.id
-                    if !legacyToken.isEmpty {
-                        tokenStore.write(Self.tokenAccount(for: migrated.id), legacyToken)
-                    }
                     persistProfiles()
                     defaults.set(migrated.id, forKey: Self.activeProfileIdKey)
                     defaults.removeObject(forKey: Self.legacyURLKey)

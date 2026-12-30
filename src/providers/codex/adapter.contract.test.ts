@@ -7,6 +7,7 @@ import { RunnerClient } from "../../runner/client.ts";
 import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
+import { codexEffortFlag } from "./effort.ts";
 import { CodexRunnerProvider } from "./adapter.ts";
 import { buildCodexArgs, CODEX_EFFORTS, CODEX_MODEL_EFFORTS, CODEX_PROVIDER_CAPABILITIES, DEFAULT_CODEX_MODEL, parseCodexOptions, parseCodexStartInput } from "./protocol.ts";
 import { codexAgentToolArgs } from "../../agent-tools.ts";
@@ -112,7 +113,7 @@ describe("Codex session fork", () => {
 
 describe("Codex Runner Provider contract", () => {
   test("read-history 从真实 Codex rollout fixture 恢复", async () => { const home = mkdtempSync(join(tmpdir(), "ownward-codex-home-")); roots.push(home); const dir = join(home, ".codex/sessions/2026/08/17"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "rollout-fixture.jsonl"), [JSON.stringify({ type: "session_meta", payload: { id: NATIVE } }), JSON.stringify({ timestamp: "2026-08-01T00:00:00Z", type: "event_msg", payload: { type: "user_message", message: "question" } }), JSON.stringify({ timestamp: "2026-08-01T00:00:01Z", type: "event_msg", payload: { type: "agent_message", message: "answer" } }), ""].join("\n")); const provider = new CodexRunnerProvider(cmd, { ...process.env, HOME: home }); providers.push(provider); expect(await provider.readHistory({ nativeRef: NATIVE })).toEqual([{ role: "user", text: "question", ts: "2026-08-01T00:00:00Z" }, { role: "assistant", text: "answer", ts: "2026-08-01T00:00:01Z" }]); });
-  test("capability 对齐真实 CLI，不伪造 approval；resume 的 ref/正文都在 option terminator 后", () => { expect([...CODEX_PROVIDER_CAPABILITIES]).toEqual(["stream", "resume", "interrupt", "images", "tools", "add-dir", "set-access", "set-options", "new-session", "model", "effort", "fork"]); const args = buildCodexArgs(["codex"], { ...opts, effort: "high", extraDirs: ["/tmp"] }, "hi", [], NATIVE), resume = args.indexOf("resume"); for (const flag of ["--model", "--config", "--sandbox", "--add-dir", "--json", "--color", "--skip-git-repo-check"]) expect(args.indexOf(flag)).toBeLessThan(resume); expect(args.slice(resume)).toEqual(["resume", "--", NATIVE, "hi"]); expect(args.slice(0, resume)).toEqual(expect.arrayContaining(["--config", 'model_reasoning_effort="high"'])); });
+  test("capability 对齐真实 CLI，不伪造 approval；resume 的 ref/正文都在 option terminator 后", () => { expect([...CODEX_PROVIDER_CAPABILITIES]).toEqual(["stream", "resume", "interrupt", "images", "tools", "add-dir", "set-access", "set-options", "new-session", "model", "effort", "fork"]); const args = buildCodexArgs(["codex"], { ...opts, effort: "high", extraDirs: ["/tmp"] }, "hi", [], NATIVE), resume = args.indexOf("resume"); for (const flag of ["--model", "--effort", "--sandbox", "--add-dir", "--json", "--color", "--skip-git-repo-check"]) expect(args.slice(0, resume)).toContain(flag); expect(args.slice(resume)).toEqual(["resume", "--", NATIVE, "hi"]); expect(args.slice(0, resume)).toEqual(expect.arrayContaining(["--effort", "high"])); });
   test("指令预算取实际会话 home：新建和续聊补 128 KiB，尊重用户已有的更大值", async () => {
     const userHome = mkdtempSync(join(tmpdir(), "ownward-budget-"));
     roots.push(userHome);
@@ -254,7 +255,7 @@ describe("Codex Runner Provider contract", () => {
         expect(events.at(-1).type).toBe("completed");
         const result = JSON.stringify(payloads(data, events));
         expect(result).toContain("--model|gpt-test-live");
-        expect(result).toContain('model_reasoning_effort=\\"xhigh\\"');
+        expect(result).toContain('--effort|xhigh');
         for (const invalid of [{ effort: "max" }, { model: "gpt-absent" }]) {
           const rejected = await submit("reject-" + (invalid.model ?? invalid.effort), "start-run", { ...start, options: { ...options, ...invalid } });
           expect(rejected.some(e => e.type === "started")).toBeFalse();
@@ -279,8 +280,21 @@ describe("Codex Runner Provider contract", () => {
     for (const bad of ["", "minimal", "HIGH", "high --sandbox danger-full-access"]) expect(() => parseCodexOptions({ ...opts, effort: bad })).toThrow("effort 非法");
     expect(() => parseCodexOptions({ ...opts, temperature: 1 })).toThrow("options 含未知字段");
   });
-  test("initial 与 resume argv 都显式传递 model 和 model_reasoning_effort",()=>{for(const nativeRef of[undefined,NATIVE]){const args=buildCodexArgs(["codex"],{...opts,model:DEFAULT_CODEX_MODEL,effort:"max"},"prompt",[],nativeRef);expect(args).toEqual(expect.arrayContaining(["--model",DEFAULT_CODEX_MODEL,"--config",'model_reasoning_effort="max"']));if(nativeRef)expect(args.slice(args.indexOf("resume"))).toEqual(["resume","--",NATIVE,"prompt"]);else expect(args.at(-1)).toBe("prompt");}});
-  test("start stream/nativeRef/message/usage/terminal 全规范化且正文只进 blob", async () => { const { data, server, client } = await fixture(); try { await client.request("submit", body("start", "hello")); const e = await terminal(client, "start"); expect(e.map((x) => x.type)).toEqual(["dispatching", "started", "session-updated", "delta", "message-completed", "message-completed", "message-completed", "message-completed", "usage", "completed"]); expect(e.find((x) => x.type === "session-updated")?.nativeRef).toBe(NATIVE); expect(JSON.stringify(e)).not.toContain("reply:hello"); const values = payloads(data, e); expect(JSON.stringify(values)).toContain("reply:hello"); expect(JSON.stringify(values)).toContain('model_reasoning_effort=\\"high\\"'); expect(values.find((x) => x.inputTokens !== undefined)).toMatchObject({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 3, reasoningOutputTokens: 1, contextTokens: 10 }); } finally { client.close(); server.stop(); } });
+  test("initial 与 resume 都用父选项 --effort，未指定时沿用 CLI 默认，旧版只传配置", () => {
+    for (const ref of [undefined, NATIVE]) {
+      const options = { ...opts, model: DEFAULT_CODEX_MODEL, effort: "max" as const };
+      const args = buildCodexArgs(["codex"], options, "prompt", [], ref);
+      expect(args.slice(0, 6)).toEqual(["codex", "exec", "--model", DEFAULT_CODEX_MODEL, "--effort", "max"]);
+      expect(args.join(" ")).not.toContain("model_reasoning_effort");
+      expect(args.slice(args.indexOf(ref ? "resume" : "--"))).toEqual(ref ? ["resume", "--", ref, "prompt"] : ["--", "prompt"]);
+      const legacy = buildCodexArgs(["codex"], options, "prompt", [], ref, [], false, "--config");
+      expect(legacy.slice(4, 6)).toEqual(["--config", 'model_reasoning_effort="max"']);
+      expect(legacy).not.toContain("--effort");
+      const defaults = buildCodexArgs(["codex"], { ...opts, effort: undefined }, "prompt", [], ref);
+      expect(defaults.join(" ")).not.toMatch(/--effort|model_reasoning_effort/);
+    }
+  });
+  test("start stream/nativeRef/message/usage/terminal 全规范化且正文只进 blob", async () => { const { data, server, client } = await fixture(); try { await client.request("submit", body("start", "hello")); const e = await terminal(client, "start"); expect(e.map((x) => x.type)).toEqual(["dispatching", "started", "session-updated", "delta", "message-completed", "message-completed", "message-completed", "message-completed", "usage", "completed"]); expect(e.find((x) => x.type === "session-updated")?.nativeRef).toBe(NATIVE); expect(JSON.stringify(e)).not.toContain("reply:hello"); const values = payloads(data, e); expect(JSON.stringify(values)).toContain("reply:hello"); expect(JSON.stringify(values)).toContain('--effort|high'); expect(values.find((x) => x.inputTokens !== undefined)).toMatchObject({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 3, reasoningOutputTokens: 1, contextTokens: 10 }); } finally { client.close(); server.stop(); } });
   // add-dir 断言必须取 tmpdir() 本身、且按 JSON 转义：p 是 JSON.stringify 的结果，
   // 硬写 /tmp 只在 tmpdir()=/tmp 的 Linux 上成立（macOS 是 /var/folders/…/T），
   // 而 Windows 路径的反斜杠在 JSON 里是 \\，直接内插同样对不上
@@ -296,7 +310,7 @@ describe("Codex Runner Provider contract", () => {
     await client.request("submit", body("base", "one", "shared")); await terminal(client, "base");
     await client.request("submit", { commandId: "opts", kind: "set-options", runId: "r-opts", sessionId: "shared", providerId: "codex", input: JSON.stringify({ model: "gpt-5.6-luna", effort: "max" }) }); expect((await terminal(client, "opts")).at(-1)).toMatchObject({ type: "completed" });
     await client.request("submit", { commandId: "after", kind: "send-input", runId: "r-after", sessionId: "shared", providerId: "codex", input: JSON.stringify({ text: "two", images: [] }) }); const p = JSON.stringify(payloads(data, await terminal(client, "after")));
-    expect(p).toContain(`resume|--|${NATIVE}|two`); expect(p).toContain("--model|gpt-5.6-luna"); expect(p).toContain('model_reasoning_effort=\\"max\\"');
+    expect(p).toContain(`resume|--|${NATIVE}|two`); expect(p).toContain("--model|gpt-5.6-luna"); expect(p).toContain('--effort|max');
     // Kernel 带新 options 的恢复快照续聊，身份比对必须通过
     await client.request("submit", { commandId: "recover", kind: "send-input", runId: "r-recover", sessionId: "shared", providerId: "codex", input: JSON.stringify({ text: "three", images: [], cwd: tmpdir(), options: { ...opts, model: "gpt-5.6-luna", effort: "max" }, nativeRef: NATIVE }) }); expect((await terminal(client, "recover")).at(-1)).toMatchObject({ type: "completed" });
     await client.request("submit", { commandId: "bad", kind: "set-options", runId: "r-bad", sessionId: "shared", providerId: "codex", input: JSON.stringify({ effort: "ultra" }) }); const bad = await terminal(client, "bad"); expect(bad.at(-1)).toMatchObject({ type: "failed", reason: "provider_input_invalid" }); expect(bad.some((e) => e.type === "started")).toBe(false);
@@ -372,6 +386,30 @@ describe("Codex Runner Provider contract", () => {
     } finally { client.close(); server.stop(); }
   });
   test("interrupt、EOF/坏 JSON/巨型半行及断线重连", async () => { const { data, server, client } = await fixture({ maxStdoutBufferBytes: 1024 }); try { await client.request("submit", body("long", "LONG", "long-session")); await untilEvent(client, "long", "started"); await client.request("interrupt", { commandId: "stop", runId: "run-long", sessionId: "long-session", providerId: "codex" }); expect((await terminal(client, "stop")).at(-1)?.type).toBe("completed"); expect((await terminal(client, "long")).at(-1)?.type).toBe("interrupted"); for (const [id, text, reason] of [["eof", "EOF", "provider_exit"], ["bad", "BAD_LINES", "provider_protocol_error"], ["giant", "GIANT_HALF", "provider_protocol_error"]]) { await client.request("submit", body(id, text)); client.close(); const again = new RunnerClient(data); expect((await terminal(again, id)).at(-1)?.reason).toBe(reason); } } finally { client.close(); server.stop(); } });
+  (process.platform === "win32" ? test.skip : test)("帮助脚本退出后子进程仍持有管道，超时回退且下次重新探测", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "ownward-codex-wrapper-")); roots.push(cwd);
+    const wrapper = ["sh", "-c", 'if [ ! -e retry ]; then touch retry; sleep 4 & fi; echo "  --effort <LEVEL>"'];
+    const first = codexEffortFlag(wrapper, process.env, cwd);
+    expect(codexEffortFlag(wrapper, process.env, cwd)).toBe(first);
+    expect(await first).toBe("--config");
+    expect(await codexEffortFlag(wrapper, process.env, cwd)).toBe("--effort");
+  });
+  test("等待首次 exec --help 时中断，不再发送正文或启动实际回合", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "ownward-codex-help-")); roots.push(cwd);
+    const gate = join(cwd, "help");
+    const { client, server } = await fixture({}, false, { FAKE_CODEX_HELP_GATE: gate });
+    try {
+      const request = body("probe", "must not run");
+      request.input = JSON.stringify({ ...JSON.parse(request.input), cwd });
+      await client.request("submit", request);
+      for (const end = Date.now() + 5000; Date.now() < end && !existsSync(gate);) await Bun.sleep(5);
+      expect(existsSync(gate)).toBeTrue();
+      await client.request("interrupt", { commandId: "stop-probe", runId: request.runId, sessionId: request.sessionId, providerId: "codex" });
+      expect((await terminal(client, "stop-probe")).at(-1).type).toBe("completed");
+      writeFileSync(gate + ".release", "");
+      expect((await terminal(client, "probe")).map(e => e.type)).toEqual(["dispatching", "started", "interrupted"]);
+    } finally { client.close(); server.stop(); }
+  });
   test("codex 还没吐第一行就被打断：收成 interrupted（先补 started），不是 unknown-outcome", async () => { const { p, server, client } = await fixture(); try { await client.request("submit", body("silent", "SILENT_LONG", "silent-session")); for (const end = Date.now() + 6_000; Date.now() < end && !(p as any).sessions.get("silent-session")?.turn?.proc;) await Bun.sleep(5); expect((p as any).sessions.get("silent-session")?.turn?.proc).toBeTruthy(); await client.request("interrupt", { commandId: "silent-stop", runId: "run-silent", sessionId: "silent-session", providerId: "codex" }); expect((await terminal(client, "silent-stop")).at(-1)?.type).toBe("completed"); const e = await terminal(client, "silent"); expect(e.at(-1)).toMatchObject({ type: "interrupted", reason: "user_interrupt" }); expect(e.filter((x) => x.type === "started")).toHaveLength(1); } finally { client.close(); server.stop(); } });
   test("shutdown child 由 Runner 留唯一 unknown outcome", async () => { const { data, server, client } = await fixture(); await client.request("submit", body("shutdown", "LONG", "shutdown-session")); await Bun.sleep(30); await server.shutdown(20); const e = new RunnerEventJournal(data).readStrict().filter((x) => x.commandId === "shutdown"); expect(e.filter((x) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(x.type))).toHaveLength(1); expect(e.at(-1)?.type).toBe("unknown-outcome"); client.close(); });
   test("fake CLI 非 test 双门拒绝", async () => { const p = Bun.spawn(cmd, { env: { ...process.env, NODE_ENV: "production" }, stderr: "pipe", stdout: "ignore" }); expect(await p.exited).not.toBe(0); expect(await new Response(p.stderr).text()).toContain("test 双门"); });
@@ -380,7 +418,20 @@ describe("Codex Runner Provider contract", () => {
   test("正文 option 注入被 -- 隔离，空正文拒绝", async () => { const { data, server, client } = await fixture(); try { const dangerous = "--dangerously-bypass-approvals-and-sandbox", b = body("literal", dangerous); await client.request("submit", b); const values = JSON.stringify(payloads(data, await terminal(client, "literal"))); expect(values).toContain(`reply:${dangerous}`); expect(values).toContain("access:workspace"); const empty = body("empty", ""); await client.request("submit", empty); expect((await terminal(client, "empty")).at(-1)?.reason).toBe("provider_input_invalid"); } finally { client.close(); server.stop(); } });
   // 移植自 oss-sync 6fd5596：没装 CLI 时明确标成 skipped，仍保留桩 Provider 的契约覆盖。
   const realCodex = Bun.which("codex");
-  (realCodex ? test : test.skip)("本机 Codex 真实 clap 离线解析生成的 resume 父 options", async () => { const generated = buildCodexArgs([realCodex!], { ...opts, model: undefined, extraDirs: ["/tmp"] }, "probe", [], NATIVE), resume = generated.indexOf("resume"), argv = [realCodex!, ...generated.slice(1, resume), "resume", "--help"]; const p = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe", env: { ...process.env, CODEX_HOME: "/tmp/ownward-codex-offline-help" } }); expect(await p.exited).toBe(0); });
+  (realCodex ? test : test.skip)("本机 Codex 真实 clap 离线解析 initial 与 resume 父 options", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ownward-codex-offline-")); roots.push(home);
+    const env = { ...process.env, CODEX_HOME: home };
+    const flag = await codexEffortFlag([realCodex!], env, home);
+    for (const ref of [undefined, NATIVE]) {
+      const generated = buildCodexArgs([realCodex!], { ...opts, model: undefined, extraDirs: ["/tmp"] }, "probe", [], ref, [], false, flag);
+      const argv = [...generated.slice(0, generated.indexOf("--")), "--help"];
+      const p = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", env });
+      const [help, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+      expect(code).toBe(0);
+      expect(stderr).not.toContain("deprecated");
+      if (!ref) expect(flag).toBe(help.includes("--effort <LEVEL>") ? "--effort" : "--config");
+    }
+  });
   (realCodex ? test : test.skip)("本机 Codex 严格校验 noShell + Ownward MCP 预批配置键", async () => {
     const codexHome = mkdtempSync(join(tmpdir(), "ownward-codex-strict-"));
     roots.push(codexHome);
@@ -461,14 +512,27 @@ describe("Codex Runner Provider contract", () => {
   test("crash 遗留的图片物化副本进入 runner audit temporary", () => { const data = mkdtempSync(join(tmpdir(), "ownward-codex-audit-")); roots.push(data); const dir = join(data, "runner", "tmp", "codex-crashed"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "0.png"), "secret"); expect(auditRunnerBlobs(data).temporary).toEqual(expect.arrayContaining(["tmp/codex-crashed", "tmp/codex-crashed/0.png"])); });
   test("已有 Session 的 resume/recovery 三元组任一漂移都 fail closed", async () => { const { server, client } = await fixture(); try { await client.request("submit", body("identity", "one", "identity-session")); await terminal(client, "identity"); for (const [id, kind, input] of [["bad-ref", "resume-run", { text: "x", images: [], cwd: tmpdir(), options: opts, nativeRef: OTHER_NATIVE }], ["bad-options", "send-input", { text: "x", images: [], cwd: tmpdir(), options: { ...opts, access: "full-access" }, nativeRef: NATIVE }], ["flag-ref", "resume-run", { text: "x", images: [], cwd: tmpdir(), options: opts, nativeRef: "--last" }]] as const) { await client.request("submit", { commandId: id, kind, runId: `r-${id}`, sessionId: "identity-session", providerId: "codex", input: JSON.stringify(input) }); expect((await terminal(client, id)).at(-1)?.reason).toBe("provider_input_invalid"); } await client.request("submit", { commandId: "still-valid", kind: "send-input", runId: "r-still-valid", sessionId: "identity-session", providerId: "codex", input: JSON.stringify({ text: "still here", images: [] }) }); expect((await terminal(client, "still-valid")).at(-1)?.type).toBe("completed"); } finally { client.close(); server.stop(); } });
   test("Runner ping 暴露结构化 Provider metrics", async () => { const { server, client } = await fixture(); try { await client.request("submit", body("metrics", "one")); await terminal(client, "metrics"); const pong = await client.request("ping", {}); expect((pong.body.providerMetrics as any).codex).toMatchObject({ invalidLines: 0, activeSessions: 0 }); } finally { client.close(); server.stop(); } });
-  // 2026-12-06 20261206-ijqt 实撞：Codex 中途命令被安全规则拒单后往 stderr 打 Rust tracing，最终 turn.completed 不应发成 stderr 报错
-  test("Codex turn.completed 吞掉纯 tools::router 拒单 stderr 噪声，其余普通 stderr 降级为 provider_warning；真正失败时完整保留 stderr", async () => {
+  test("Codex tools::router 拒单时间戳 .429671Z 不触发限流，独立限流和真正失败照实回报", async () => {
     const { data, server, client } = await fixture();
     try {
       await client.request("submit", body("tool-rej-ok", "TOOL_REJECTED_STDERR_COMPLETED"));
       const ok = await terminal(client, "tool-rej-ok");
-      expect(ok.at(-1)?.type).toBe("completed");
+      expect(ok.slice(-3).map(e => e.type)).toEqual(["message-completed", "usage", "completed"]);
       expect(ok.filter((e) => e.type === "provider-notice")).toHaveLength(0);
+
+      await client.request("submit", body("tool-rej-long", "TOOL_REJECTED_STDERR_LONG"));
+      const long = await terminal(client, "tool-rej-long");
+      expect(long.at(-1)?.type).toBe("completed");
+      expect(payloads(data, long.filter(e => e.type === "provider-notice"))).toEqual([
+        { category: "provider_warning", source: "stderr", message: "elapsed=429 ms" },
+      ]);
+
+      await client.request("submit", body("tool-rej-limit", "TOOL_REJECTED_STDERR_LIMIT"));
+      const limit = await terminal(client, "tool-rej-limit");
+      expect(limit.slice(-4).map(e => e.type)).toEqual(["message-completed", "usage", "provider-notice", "completed"]);
+      expect(payloads(data, limit.filter(e => e.type === "provider-notice"))).toEqual([
+        expect.objectContaining({ category: "rate_limited", message: "HTTP 429 Too Many Requests\n" }),
+      ]);
 
       await client.request("submit", body("misc-stderr-ok", "MISC_STDERR_COMPLETED"));
       const misc = await terminal(client, "misc-stderr-ok");
@@ -482,6 +546,22 @@ describe("Codex Runner Provider contract", () => {
       const failNotices = payloads(data, fail.filter((e) => e.type === "provider-notice"));
       expect(failNotices).toContainEqual(expect.objectContaining({ category: "stderr", source: "stderr" }));
       expect(JSON.stringify(failNotices)).toContain("codex_core::tools::router");
+    } finally { client.close(); server.stop(); }
+  });
+  test("目录刷新超时原文留在 journal，时间戳 429 不触发限流，真实认证及失败照常报告", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      for (const kind of ["OK", "AUTH", "FAILED"]) {
+        const id = "refresh-" + kind;
+        await client.request("submit", body(id, "MODEL_REFRESH_" + kind));
+        const events = await terminal(client, id);
+        const notices = payloads(data, events.filter(e => e.type === "provider-notice"));
+        expect(events.at(-1).type).toBe(kind === "FAILED" ? "failed" : "completed");
+        expect(notices[0].category).toBe(kind === "OK" ? "provider_warning" : kind === "AUTH" ? "auth_expired" : "stderr");
+        expect(notices[0].tail ?? notices[0].message).toContain("codex_models_manager::manager: failed to refresh available models: request timed out");
+        if (kind === "AUTH") expect(notices[0].message.trim()).toBe("Credentials have expired");
+        if (kind === "FAILED") expect(notices[1]).toMatchObject({ category: "api_error", error: { message: "real failure" } });
+      }
     } finally { client.close(); server.stop(); }
   });
   test("turn.failed 与 stderr 零间隔并发到达时仍先排空 stderr 诊断再发 terminal", async () => {

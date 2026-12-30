@@ -86,6 +86,18 @@ impl WindowsPaths {
         }
         self.program_dir.join("runtime.zip")
     }
+
+    pub fn update_receipt_file(&self) -> PathBuf {
+        self.updates_cache_dir.join("last-apply.json")
+    }
+
+    pub fn swap_lock_file(&self) -> PathBuf {
+        self.updates_cache_dir.join("applying.lock")
+    }
+
+    pub fn swap_relaunch_marker_file(&self) -> PathBuf {
+        self.updates_cache_dir.join("relaunch-requested")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,10 +139,14 @@ pub fn should_upgrade_runtime(bundled_build: u64, current: Option<&CurrentReleas
     }
 }
 
-/// 解析 `health.ts --quiesce-control-only` 输出的 `activeRuns` 数量，用于安全排空升级
+/// 解析 `health.ts --quiesce` 输出的 `activeRuns` 数量（兼容数组 `string[]` 与数值 `u64`），用于安全排空升级
 pub fn parse_quiesce_active_runs(stdout: &str) -> Option<u64> {
     let val: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
-    val.get("activeRuns").and_then(|v| v.as_u64())
+    let runs = val.get("activeRuns")?;
+    if let Some(arr) = runs.as_array() {
+        return Some(arr.len() as u64);
+    }
+    runs.as_u64()
 }
 
 /// 指数退避与 60s 连续崩溃熔断器（防止配置损坏时无限拉起占满 CPU）
@@ -259,6 +275,7 @@ pub struct LocalServiceSupervisor {
     daemon_child: Option<Child>,
     daemon_backoff: RestartBackoff,
     runner_backoff: RestartBackoff,
+    suspended: bool,
     pub last_error: Option<String>,
 }
 
@@ -270,6 +287,7 @@ impl LocalServiceSupervisor {
             daemon_child: None,
             daemon_backoff: RestartBackoff::new(Duration::from_secs(60), 5),
             runner_backoff: RestartBackoff::new(Duration::from_secs(60), 5),
+            suspended: false,
             last_error: None,
         }
     }
@@ -436,7 +454,19 @@ impl LocalServiceSupervisor {
             .map_err(|e| format!("启动 {entry_rel} 失败: {e}"))
     }
 
+    /// 确认本机 API 来自本次实际启动且仍存活的 daemon。
+    pub fn live_daemon_pid(&mut self) -> Option<u32> {
+        let child = self.daemon_child.as_mut()?;
+        if child.try_wait().ok()?.is_some() {
+            return None;
+        }
+        Some(child.id())
+    }
+
     pub fn ensure_started(&mut self, version: &str, build: u64) -> Result<u16, String> {
+        if self.suspended {
+            return Err("服务守护器正在退出或更新".to_string());
+        }
         let (release_dir, build_id) = self.ensure_release_unpacked(version, build)?;
         let port = read_configured_port(&self.paths.state_root);
 
@@ -500,6 +530,24 @@ impl LocalServiceSupervisor {
         Ok(true)
     }
 
+    pub fn suspend_for_swap(&mut self, drain_timeout: Duration) {
+        self.suspended = true;
+        self.stop_all(drain_timeout);
+    }
+
+    pub fn resume_after_swap(&mut self) {
+        self.suspended = false;
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    pub fn shutdown_permanently(&mut self, drain_timeout: Duration) {
+        self.suspended = true;
+        self.stop_all(drain_timeout);
+    }
+
     pub fn stop_all(&mut self, drain_timeout: Duration) {
         if let Some(ptr) = CurrentReleasePointer::load(&self.paths.current_pointer_file) {
             let dir = PathBuf::from(ptr.release_dir);
@@ -513,6 +561,8 @@ impl LocalServiceSupervisor {
         if let Some(mut runner) = self.runner_child.take() {
             terminate_child_tree(&mut runner);
         }
+        // 清理安装目录内残留的未追踪 bun.exe，防止旧实例句柄锁死安装目录或抢占 4517 端口
+        crate::updater::terminate_processes_in_dir(&self.paths.program_dir, &["bun.exe"]);
     }
 }
 
@@ -636,6 +686,14 @@ mod tests {
     #[test]
     fn parses_quiesce_active_runs_and_upgrade_condition() {
         assert_eq!(
+            parse_quiesce_active_runs(r#"{"ok":true,"draining":true,"activeRuns":["run-1","run-2"]}"#),
+            Some(2)
+        );
+        assert_eq!(
+            parse_quiesce_active_runs(r#"{"ok":true,"draining":true,"activeRuns":[]}"#),
+            Some(0)
+        );
+        assert_eq!(
             parse_quiesce_active_runs(r#"{"ok":true,"quiescing":true,"activeRuns":2}"#),
             Some(2)
         );
@@ -644,5 +702,29 @@ mod tests {
             Some(0)
         );
         assert!(should_upgrade_runtime(202612201, None));
+    }
+
+    #[test]
+    fn suspend_and_resume_guard_blocks_and_recovers_supervisor() {
+        let tmp = std::env::temp_dir().join(format!("ownward-win-sup-stop-{}", std::process::id()));
+        let paths = WindowsPaths {
+            program_dir: tmp.join("Programs").join("Ownward"),
+            state_root: tmp.join("State"),
+            data_root: tmp.join("State").join("data"),
+            releases_dir: tmp.join("State").join("releases"),
+            current_pointer_file: tmp.join("State").join("current.json"),
+            connection_file: tmp.join("State").join("desktop-connection.json"),
+            updater_prefs_file: tmp.join("State").join("desktop-updater.json"),
+            updates_cache_dir: tmp.join("State").join("cache").join("updates"),
+            home_dir: tmp.clone(),
+        };
+        let mut sup = LocalServiceSupervisor::new(paths);
+        assert!(!sup.is_suspended());
+        sup.suspend_for_swap(Duration::from_millis(50));
+        assert!(sup.is_suspended());
+        let err = sup.ensure_started("4.12.0", 202612261).unwrap_err();
+        assert!(err.contains("退出或更新"));
+        sup.resume_after_swap();
+        assert!(!sup.is_suspended());
     }
 }

@@ -130,8 +130,8 @@ fun SettingsScreen(
                 val probe = OwnwardClient(profile.baseUrl, registry.tokenFor(profile.id))
                 try {
                     val st = probe.state()
-                    onDeviceSwitched()
                     app.settings.activateDevice(profile.id, fallbackHostName = st.hostName)
+                    onDeviceSwitched()
                 } catch (e: Exception) {
                     val err = e.message ?: tr("连接失败", "Connection failed")
                     msg = tr("无法切换到「${profile.displayName}」：$err", "Could not switch to \"${profile.displayName}\": $err")
@@ -368,10 +368,15 @@ fun SettingsScreen(
                     onClick = {
                         pendingDelete = null
                         scope.launch {
-                            app.settings.deleteDevice(target.id)
-                            if (!deletingActive) {
-                                msg = tr("已删除设备", "Device deleted")
-                                msgError = false
+                            try {
+                                app.settings.deleteDevice(target.id)
+                                if (!deletingActive) {
+                                    msg = tr("已删除设备", "Device deleted")
+                                    msgError = false
+                                }
+                            } catch (e: Exception) {
+                                msg = e.message ?: tr("删除失败", "Could not delete device")
+                                msgError = true
                             }
                         }
                     },
@@ -488,6 +493,7 @@ private fun DeviceEditorDialog(
     var url by remember(state) { mutableStateOf(editing?.baseUrl.orEmpty()) }
     var token by remember(state) { mutableStateOf("") }
     var clearSavedToken by remember(state) { mutableStateOf(false) }
+    val addressChanged = editing != null && !ServerProfilesLogic.sameUrl(editing.baseUrl, url)
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -527,7 +533,8 @@ private fun DeviceEditorDialog(
                     placeholder = {
                         Text(
                             if (hasSavedToken && !clearSavedToken) {
-                                tr("留空沿用已保存令牌", "Leave blank to keep saved token")
+                                if (addressChanged) tr("新地址请重新输入令牌", "Enter a token for the new address")
+                                else tr("留空沿用已保存令牌", "Leave blank to keep saved token")
                             } else {
                                 tr("本地/免鉴权部署可留空", "Optional for local or no-auth")
                             },
@@ -571,9 +578,14 @@ private fun DeviceEditorDialog(
                         if (urlUnchanged && trimmedToken.isEmpty() && !clearSavedToken) {
                             saving = true
                             scope.launch {
-                                app.settings.renameDevice(editing.id, trimmedName)
-                                saving = false
-                                onSave(tr("已更新设备名称", "Device name updated"), false)
+                                try {
+                                    app.settings.renameDevice(editing.id, trimmedName)
+                                    onSave(tr("已更新设备名称", "Device name updated"), false)
+                                } catch (e: Exception) {
+                                    error = e.message ?: tr("保存失败", "Could not save changes")
+                                } finally {
+                                    saving = false
+                                }
                             }
                             return@TextButton
                         }
@@ -582,21 +594,21 @@ private fun DeviceEditorDialog(
                             error = ServerProfileException.DuplicateUrl(conflict.displayName).message
                             return@TextButton
                         }
+                        val tokenUpdate = if (clearSavedToken) "" else trimmedToken.ifEmpty { null }
+                        val effectiveToken = try {
+                            ServerProfilesLogic.editToken(registry, editing.id, normalized, tokenUpdate)
+                        } catch (e: ServerProfileException) {
+                            error = e.message
+                            return@TextButton
+                        }
                         saving = true
                         error = null
                         scope.launch {
-                            val effectiveToken = if (clearSavedToken) "" else trimmedToken.ifEmpty { registry.tokenFor(editing.id) }
                             val probe = OwnwardClient(normalized, effectiveToken)
                             try {
                                 val st = probe.state()
                                 val resolvedName = trimmedName.ifEmpty { st.hostName.orEmpty() }
-                                val tokenUpdate: String? = when {
-                                    clearSavedToken -> ""
-                                    trimmedToken.isEmpty() -> null
-                                    else -> trimmedToken
-                                }
                                 val isEditingActive = registry.activeProfileId == editing.id
-                                if (isEditingActive) onSave(tr("设备已更新", "Device updated"), true)
                                 app.settings.updateDevice(
                                     id = editing.id,
                                     baseUrl = normalized,
@@ -604,7 +616,7 @@ private fun DeviceEditorDialog(
                                     name = resolvedName,
                                     activate = isEditingActive,
                                 )
-                                if (!isEditingActive) onSave(tr("设备已更新", "Device updated"), false)
+                                onSave(tr("设备已更新", "Device updated"), isEditingActive)
                             } catch (e: Exception) {
                                 error = tr("连接失败：${e.message}", "Connection failed: ${e.message}")
                             } finally {
@@ -622,13 +634,13 @@ private fun DeviceEditorDialog(
                             try {
                                 val st = probe.state()
                                 val resolvedName = trimmedName.ifEmpty { st.hostName.orEmpty() }
-                                onSave(tr("已连接设备", "Device connected"), true)
                                 app.settings.addOrUpdateDevice(
                                     baseUrl = normalized,
                                     token = trimmedToken,
                                     name = resolvedName,
                                     activate = true,
                                 )
+                                onSave(tr("已连接设备", "Device connected"), true)
                             } catch (e: Exception) {
                                 error = tr("连接失败：${e.message}", "Connection failed: ${e.message}")
                             } finally {

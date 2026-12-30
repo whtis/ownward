@@ -169,7 +169,13 @@ func asThreadState(_ g: AssistantThread, _ st: AssistantState, task: TaskLookup 
     let memberIds = g.turns.isEmpty ? Set([g.key]) : Set(g.turns.map(\.key))
     let controls = visibleTurnControls(st, turnIds: memberIds)
     if controls.contains(where: { $0.active?.waiting == true }) { return ThreadState(key: .ask, label: tr("本轮等待你决定", "Waiting for your decision")) }
-    if controls.contains(where: { $0.active != nil }) { return ThreadState(key: .run, label: tr("本轮正在处理", "Processing this turn")) }
+    if controls.contains(where: { $0.active != nil }) {
+        let count = controls.reduce(0) { $0 + $1.queued.count }
+        let label = count > 0
+            ? tr("本轮正在处理 · \(count) 条排队中", "Processing this turn · \(count) queued")
+            : tr("本轮正在处理", "Processing this turn")
+        return ThreadState(key: .run, label: label)
+    }
     if controls.contains(where: { $0.stalled != nil }) { return ThreadState(key: .bad, label: tr("有一轮卡在等待结果", "Turn stalled waiting for result")) }
     if controls.contains(where: { !$0.queued.isEmpty }) { return ThreadState(key: .run, label: tr("消息排队中", "Message queued")) }
     if memberIds.contains(where: { st.busy.contains($0) }) {
@@ -705,6 +711,21 @@ func stepRowVerb(_ step: AssistantTurnStep) -> String {
     }
 }
 
+func queuedTurnLabel(_ ts: String?, nowMs: Double) -> String {
+    guard let queuedMs = isoMs(ts), nowMs - queuedMs >= 1_000 else { return tr("消息排队中", "Message queued") }
+    let elapsed = elapsedText(nowMs - queuedMs)
+    return tr("已排队 \(elapsed)", "Queued for \(elapsed)")
+}
+
+extension AssistantActiveTurn {
+    var progressText: String? {
+        for value in [partial, lastProgress] {
+            if let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
+        }
+        return nil
+    }
+}
+
 struct ActiveTurnHeadline: Equatable, Sendable {
     let title: String
     let detail: String?
@@ -713,12 +734,21 @@ struct ActiveTurnHeadline: Equatable, Sendable {
 func activeTurnHeadline(_ active: AssistantActiveTurn, stopping: Bool = false) -> ActiveTurnHeadline {
     if stopping { return ActiveTurnHeadline(title: tr("正在停止本轮…", "Stopping this turn…"), detail: nil) }
     if active.waiting { return ActiveTurnHeadline(title: tr("本轮等待你决定", "Waiting for your decision"), detail: nil) }
-    if active.phase == "tool", let ct = active.currentTool, !ct.tool.isEmpty {
-        let d = ct.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ActiveTurnHeadline(title: toolHeadlineLabel(ct.tool), detail: d?.isEmpty == false ? d : nil)
+    let count = active.runningTools.count
+    if count > 1 {
+        var seen = Set<String>()
+        let names = active.runningTools.map(\.tool).filter { seen.insert($0).inserted }
+        return ActiveTurnHeadline(
+            title: tr("正在并行调用 \(count) 个工具", "Calling \(count) tools in parallel"),
+            detail: names.joined(separator: " · ")
+        )
+    }
+    let current = active.phase == "tool" ? active.currentTool : nil
+    if let tool = active.runningTools.first?.tool ?? current?.tool, !tool.isEmpty {
+        let detail = current?.tool == tool ? current?.detail?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        return ActiveTurnHeadline(title: toolHeadlineLabel(tool), detail: detail?.isEmpty == false ? detail : nil)
     }
     if active.phase == "responding" { return ActiveTurnHeadline(title: tr("正在生成回复…", "Writing reply…"), detail: nil) }
-    if active.phase == "thinking" { return ActiveTurnHeadline(title: tr("正在深度思考…", "Thinking deeply…"), detail: nil) }
     return ActiveTurnHeadline(title: tr("本轮正在处理", "Processing this turn"), detail: nil)
 }
 
@@ -741,7 +771,8 @@ func activeTurnMeta(_ active: AssistantActiveTurn, nowMs: Double = Date().timeIn
         }
     }
     let count = active.stepCount ?? 0
-    let steps: String = count > 0
+    // Codex 在工具完成后才计数，不能将上一步的序号标到在途调用上。
+    let steps: String = count > 0 && active.runningTools.isEmpty
         ? (active.phase == "tool" ? tr("第 \(String(count)) 步", "Step \(String(count))") : tr("已完成 \(String(count)) 步", "\(String(count)) steps"))
         : ""
     let errCount = active.errorCount ?? 0
@@ -749,15 +780,17 @@ func activeTurnMeta(_ active: AssistantActiveTurn, nowMs: Double = Date().timeIn
 
     var heartbeat = ""
     var heartbeatQuiet = false
-    if !active.waiting, let lastMs = isoMs(active.lastEventAt) {
+    if !active.waiting, let start = active.runningTools.compactMap({ isoMs($0.startedAt) }).min() {
+        let txt = elapsedText(nowMs - start)
+        heartbeat = active.runningTools.count > 1
+            ? tr("最长已运行 \(txt)", "Longest running for \(txt)")
+            : tr("工具已运行 \(txt)", "Tool running for \(txt)")
+    } else if !active.waiting, active.runningTools.isEmpty, let lastMs = isoMs(active.lastEventAt) {
         let gapMs = max(0, nowMs - lastMs)
-        if active.phase == "thinking" && gapMs >= 15_000 {
-            let txt = elapsedText(gapMs)
-            heartbeat = tr("等待模型返回已 \(txt)", "Waiting on model \(txt)")
-        } else if gapMs >= 60_000 {
+        if gapMs >= 15_000 {
             let txt = elapsedText(gapMs)
             heartbeat = tr("已 \(txt) 无新事件", "No events for \(txt)")
-            heartbeatQuiet = true
+            heartbeatQuiet = gapMs >= 60_000
         } else if gapMs >= 5_000 {
             let txt = elapsedText(gapMs)
             heartbeat = tr("\(txt)前有进展", "Progress \(txt) ago")

@@ -1,12 +1,6 @@
 {
   "identifier": "desktop-bridge",
-  "description": "Grant only the single Ownward desktop bridge command to local and user-configured remote Ownward workbench origins.",
-  "windows": ["*"],
-  "remote": {
-    "urls": ["http://*", "http://*:*", "https://*", "https://*:*"]
-  },
-  "permissions": [
-    "core:default",
-    "allow-desktop-post"
-  ]
+  "description": "Only the bundled connection manager may manage saved credentials. The active workbench is scoped at runtime.",
+  "windows": ["connection-settings"],
+  "permissions": ["allow-desktop-post"]
 }

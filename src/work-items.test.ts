@@ -7,7 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import {
   askText, assistantGroups, assistantGroupState, assistantIndex, assistantThreadOrigin, buildAssistantOriginContext, classifyTaskAssistantOrigin, clearManualUnread, computeDeskActiveCount, countUnreadConvoTurns, countUnreadRoomEvents, createThrottle, loadSeenStore, markSeen, markSeenAll, markUnread, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
-  selectWorkRows, workAssistantAnchors, type ConvoMsg, type WorkSourceRow,
+  selectWorkRows, workAssistantAnchors, type ConvoMsg, type WorkAssistantMsg, type WorkSourceRow,
 } from "./work-items.ts";
 
 const NOW = Date.parse("2026-11-03T12:00:00Z");
@@ -524,6 +524,8 @@ describe("看板投影成本", () => {
       const c = await workInputsSignature(root, NOW);
       expect(c).not.toBe(a);
       expect(await workInputsSignature(root, NOW + 31_000)).not.toBe(c);
+      writeFileSync(join(root, "session-input-queue.json"), "{}");
+      expect(await workInputsSignature(root, NOW)).not.toBe(c);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
   test("publish 单飞：并发十次只算一份 + 期间有变化补算一次；tick 签名没变不重算", async () => {
@@ -998,4 +1000,36 @@ describe("家族归并（withFamilies）", () => {
     });
     expect(origin?.siblings.map((s) => s.taskId)).toEqual(["t-ui3e", "t-jfws", "t-adaw", "t-6jt4"]);
   });
+});
+
+test("单项执行衔接发起前文，排除后续排队、撤回、操作卡、其他话题与重复的原话", () => {
+  const ts = new Date(NOW).toISOString();
+  const messages: WorkAssistantMsg[] = [
+    { id: "a", role: "user", text: "要不要改", ts },
+    { id: "b", role: "assistant", replyTo: "a", text: "先看现状", ts },
+    { id: "x", role: "user", text: "无关", ts },
+    { id: "d", role: "user", threadId: "a", delivery: "withdrawn", text: "已撤回", ts },
+    { id: "e", role: "assistant", replyTo: "a", text: "操作", ts, askUser: { id: "ask" } },
+    { id: "f", role: "user", threadId: "a", text: "改吧", ts },
+    { id: "g", role: "user", threadId: "a", text: "后续排队", ts },
+    { id: "h", role: "assistant", replyTo: "f", text: "已派发", dispatch: { mode: "new", taskId: "t" }, ts },
+  ];
+  const history = (task: string) => assistantThreadOrigin("t", { messages }, [{ id: "t", task }], [])?.history;
+  expect(history("落实方案")?.map(m => m.text)).toEqual(["要不要改", "先看现状", "改吧"]);
+  expect(history("改吧")?.map(m => m.text)).toEqual(["要不要改", "先看现状"]);
+  expect(Object.keys(history("落实方案")![0]!).sort()).toEqual(["role", "text", "ts"]);
+  messages[7]!.dispatch!.mode = "follow";
+  expect(history("落实方案")).toBeUndefined();
+  messages[7]!.dispatch!.mode = "new";
+  messages.push({ ...messages[7]!, id: "h2", dispatch: { mode: "new", taskId: "t2" } });
+  expect(history("落实方案")).toBeUndefined();
+});
+
+test("工作列表按话题给出真实排队条数，运行与排队同时出现时不漏掉排队", () => {
+  const ts = new Date(NOW).toISOString();
+  const messages = ["a", "b", "c", "x"].map(id => ({ id, role: "user", text: id, ts, ...(["b", "c"].includes(id) ? { threadId: "a" } : {}) }));
+  const st = { messages, busy: ["a", "b", "c", "x"], control: { active: { messageId: "a" }, queued: ["b", "c", "x"].map(messageId => ({ messageId })) } };
+  const cards = projectWorkItems([], st, null, { since: 0, seen: {} }, NOW);
+  expect(cards.find(c => c.id === "as:a")).toMatchObject({ column: "running", queuedCount: 2 });
+  expect(cards.find(c => c.id === "as:x")).toMatchObject({ column: "running", queuedCount: 1 });
 });

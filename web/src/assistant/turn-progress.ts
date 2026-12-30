@@ -60,18 +60,29 @@ export function compactTokenText(tokens?: number): string {
 export function activeTurnHeadline(active: AssistantActiveTurn, stopping: boolean, tr: Tr = zh): { title: string; detail?: string } {
   if (stopping) return { title: tr("正在停止本轮…") };
   if (active.waiting) return { title: tr("本轮等待你决定") };
-  if (active.phase === "tool" && active.currentTool?.tool) {
-    const tool = active.currentTool.tool;
+  const running = active.runningTools ?? [];
+  if (running.length > 1) {
+    const detail = [...new Set(running.map(({ tool }) => tool))].join(" · ");
+    return { title: tr("正在并行调用 {0} 个工具", running.length), detail };
+  }
+  const current = active.phase === "tool" ? active.currentTool : undefined;
+  const tool = running[0]?.tool || current?.tool;
+  if (tool) {
     const known = TOOL_HEADLINES[tool];
-    const title = known
+    const title = typeof known === "string"
       ? tr(known)
       : tool.startsWith("shift_") ? tr("正在处理定时任务")
       : tr("正在调用 {0}", tool);
-    return { title, ...(active.currentTool.detail ? { detail: active.currentTool.detail } : {}) };
+    return { title, ...(current?.tool === tool && current.detail ? { detail: current.detail } : {}) };
   }
   if (active.phase === "responding") return { title: tr("正在生成回复…") };
-  if (active.phase === "thinking") return { title: tr("正在深度思考…") };
+  // 工具完成时也会进入 thinking，仅凭这一帧无法确定模型仍在推理。
   return { title: tr("本轮正在处理") };
+}
+
+export function queuedTurnLabel(ts: string | undefined, now: number, tr: Tr = zh): string {
+  const waitMs = now - Date.parse(ts || "");
+  return waitMs >= 1_000 ? tr("已排队 {0}", elapsedText(waitMs, tr)) : tr("消息排队中");
 }
 
 export function stepRowVerb(step: Pick<AssistantTurnStep, "tool">, tr: Tr = zh): string {
@@ -96,7 +107,7 @@ export function activeTurnMeta(active: AssistantActiveTurn, now: number, tr: Tr 
   const elapsed = Number.isFinite(startedMs) && elapsedMs >= 1_000 ? tr("已用 {0}", elapsedText(elapsedMs, tr)) : "";
 
   const count = active.stepCount ?? 0;
-  const steps = count > 0
+  const steps = count > 0 && !active.runningTools?.length
     ? (active.phase === "tool" ? tr("第 {0} 步", count) : tr("已完成 {0} 步", count))
     : "";
 
@@ -105,15 +116,18 @@ export function activeTurnMeta(active: AssistantActiveTurn, now: number, tr: Tr 
 
   let heartbeat = "";
   let heartbeatQuiet = false;
-  if (!active.waiting && active.lastEventAt) {
+  if (!active.waiting && active.runningTools?.length) {
+    const starts = active.runningTools.map(({ startedAt }) => Date.parse(startedAt)).filter(Number.isFinite);
+    if (starts.length) {
+      heartbeat = tr(active.runningTools.length > 1 ? "最长已运行 {0}" : "工具已运行 {0}", elapsedText(now - Math.min(...starts), tr));
+    }
+  } else if (!active.waiting && active.lastEventAt) {
     const lastMs = Date.parse(active.lastEventAt);
     if (Number.isFinite(lastMs)) {
       const gapMs = Math.max(0, now - lastMs);
-      if (active.phase === "thinking" && gapMs >= 15_000) {
-        heartbeat = tr("等待模型返回已 {0}", elapsedText(gapMs, tr));
-      } else if (gapMs >= 60_000) {
+      if (gapMs >= 15_000) {
         heartbeat = tr("已 {0} 无新事件", elapsedText(gapMs, tr));
-        heartbeatQuiet = true;
+        heartbeatQuiet = gapMs >= 60_000;
       } else if (gapMs >= 5_000) {
         heartbeat = tr("{0}前有进展", elapsedText(gapMs, tr));
       } else {

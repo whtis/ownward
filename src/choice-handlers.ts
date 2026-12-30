@@ -39,6 +39,13 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
   const missing = (id: string) => fail(`任务 ${id} 已经不在了`, 404);
   return [
     {
+      name: "lark-work",
+      match: (a) => a.source === "lark-work" && a.id.startsWith("lark-work:"),
+      async handle(a, option, ctx) {
+        return (await import("./lark-work.ts")).chooseWork(a, option, ctx);
+      },
+    },
+    {
       name: "breaker",
       match: (a) => a.source === "system" && (a.id === LEGACY_BREAKER_ACTION || breakerActionIncidentId(a.id) !== undefined),
       ownsNotice: () => true,

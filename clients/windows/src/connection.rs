@@ -1,4 +1,8 @@
 use crate::updater::UpdaterSnapshot;
+use cookie::{Cookie, SameSite};
+use std::time::Duration;
+use std::io::Read;
+use url::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -121,75 +125,186 @@ pub fn is_private_or_tailscale_host(host: &str) -> bool {
     false
 }
 
-/// 规范化并校验远程 Ownward 主机地址：拒绝本机回环伪装远程，公网地址强制要求 `https://`
+// 只接受主机根地址，使用与 WebView 导航相同的 URL 解析器规范化端口、IDN 和 IP。
 pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err("请输入远程 Ownward 主机地址".to_string());
+    let raw = raw.trim().trim_end_matches('/');
+    let invalid = "请输入完整的远程主机根地址，不含用户信息、路径或参数";
+    let authority = raw.split_once("://").ok_or(invalid)?.1;
+    if authority.contains(['/', '\\', '@', '?', '#', '%'])
+        || authority.ends_with(':')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid.into());
     }
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| "地址需以 https:// 或 http:// 开头".to_string())?;
-    let scheme_lc = scheme.to_ascii_lowercase();
-    if scheme_lc != "https" && scheme_lc != "http" {
-        return Err("仅支持 https:// 或局域网 http:// 地址".to_string());
+    let url = Url::parse(raw).map_err(|_| invalid)?;
+    let host = url.host_str().ok_or(invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.port() == Some(0)
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c))
+    {
+        return Err(invalid.into());
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("主机地址格式不合法".to_string());
-    }
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .map(|s| format!("{s}]"))
-            .unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or("").to_string()
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4()
+                    .is_some_and(|v| v.is_loopback() || v.is_unspecified())
+        }
+        _ => {
+            let host = host.trim_end_matches('.');
+            host == "localhost" || host.ends_with(".localhost")
+        }
     };
-    if host.is_empty() {
-        return Err("主机名不能为空".to_string());
+    if loopback {
+        return Err("本机回环地址请直接切换到「本机模式」".into());
     }
-    if is_loopback_host(&host) {
-        return Err("本机回环地址请直接切换到「本机模式」".to_string());
+    if url.scheme() == "http" && !is_private_or_tailscale_host(host) {
+        return Err(
+            "公网远程主机必须使用 https://（仅局域网 IP、Tailscale 与 .local 允许 http://）".into(),
+        );
     }
-    if scheme_lc == "http" && !is_private_or_tailscale_host(&host) {
-        return Err("公网远程主机必须使用 https://（仅局域网 IP、Tailscale 与 .local 允许 http://）".to_string());
-    }
-    Ok(format!("{scheme_lc}://{authority}"))
+    Ok(url.origin().ascii_serialization())
 }
 
 pub fn same_origin(url_a: &str, url_b: &str) -> bool {
-    fn parse(u: &str) -> Option<(String, String, u16)> {
-        let (scheme, rest) = u.trim().split_once("://")?;
-        let s = scheme.to_ascii_lowercase();
-        let auth = rest.split('/').next()?;
-        let (host, port) = if let Some( stripped ) = auth.strip_prefix('[') {
-            let (h, after) = stripped.split_once(']')?;
-            let p = after
-                .strip_prefix(':')
-                .and_then(|x| x.parse::<u16>().ok())
-                .unwrap_or(if s == "https" { 443 } else { 80 });
-            (format!("[{}]", h.to_ascii_lowercase()), p)
-        } else if let Some((h, p_str)) = auth.rsplit_once(':') {
-            (
-                h.to_ascii_lowercase(),
-                p_str
-                    .parse::<u16>()
-                    .unwrap_or(if s == "https" { 443 } else { 80 }),
-            )
-        } else {
-            (
-                auth.to_ascii_lowercase(),
-                if s == "https" { 443 } else { 80 },
-            )
-        };
-        Some((s, host, port))
-    }
-    let (Some((sa, ha, pa)), Some((sb, hb, pb))) = (parse(url_a), parse(url_b)) else {
+    let (Ok(a), Ok(b)) = (Url::parse(url_a), Url::parse(url_b)) else {
         return false;
     };
-    sa == sb && pa == pb && (ha == hb || (is_loopback_host(&ha) && is_loopback_host(&hb)))
+    [&a, &b].iter().all(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+    }) && a.origin() == b.origin()
+}
+
+pub fn random_key() -> Result<String, String> {
+    let mut bytes = [0u8; 24];
+    getrandom::getrandom(&mut bytes).map_err(|_| "无法初始化安全会话")?;
+    Ok(bytes.iter().map(|v| format!("{v:02x}")).collect())
+}
+
+// 保存新凭据时换用新的档案 ID。配置写入失败仍保留旧档案及旧凭据。
+// 跨源编辑必须在发送验证请求之前显式提供新令牌，不能隐式去读原 ID。
+pub struct ProfileEdit {
+    pub profile: ServerProfile,
+    pub token: Option<String>,
+    prior_id: Option<String>,
+}
+
+impl ProfileEdit {
+    pub fn prepare(
+        cfg: &PersistedConnectionConfig,
+        tokens: &dyn TokenStore,
+        edit_id: Option<String>,
+        raw_url: &str,
+        name: String,
+        token: &str,
+        connect: bool,
+    ) -> Result<Self, String> {
+        let url = normalize_remote_url(raw_url)?;
+        let prior = edit_id
+            .as_ref()
+            .map(|id| {
+                cfg.profiles
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .ok_or("未找到该远程设备配置")
+            })
+            .transpose()?;
+        let changed = prior.is_some_and(|p| !same_origin(&p.url, &url));
+        let token = token.trim();
+        if changed && token.is_empty() {
+            return Err("主机地址已改变，请输入新主机的令牌。免鉴权主机请另建档案。".into());
+        }
+        let rotate = changed || !token.is_empty();
+        if rotate
+            && !connect
+            && prior.is_some()
+            && cfg.mode == ConnectionMode::Remote
+            && cfg.active_profile_id == edit_id
+        {
+            return Err("更改当前连接的主机或令牌后，请选择「验证并连接」".into());
+        }
+        let (id, effective, last_connected_at) = match prior {
+            Some(p) if !rotate => (p.id.clone(), tokens.load_token(&p.id), p.last_connected_at),
+            _ => (
+                format!("srv-{}", random_key()?),
+                (!token.is_empty()).then(|| token.to_string()),
+                None,
+            ),
+        };
+        Ok(Self {
+            profile: ServerProfile {
+                id,
+                name,
+                url,
+                last_connected_at,
+            },
+            token: effective,
+            prior_id: edit_id,
+        })
+    }
+
+    pub fn next_config(
+        &self,
+        cfg: &PersistedConnectionConfig,
+        connected_at: Option<u64>,
+    ) -> Result<PersistedConnectionConfig, String> {
+        let mut next = cfg.clone();
+        let mut profile = self.profile.clone();
+        let id = profile.id.clone();
+        if let Some(now) = connected_at {
+            profile.last_connected_at = Some(now);
+            next.mode = ConnectionMode::Remote;
+            next.active_profile_id = Some(id.clone());
+        }
+        if let Some(old) = self.prior_id.as_deref() {
+            *next
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == old)
+                .ok_or("未找到该远程设备配置")? = profile;
+            if next.active_profile_id.as_deref() == Some(old) {
+                next.active_profile_id = Some(id.clone());
+            }
+        } else {
+            next.profiles.push(profile);
+        }
+        Ok(next)
+    }
+
+    pub fn commit(
+        self,
+        cfg: &mut PersistedConnectionConfig,
+        tokens: &dyn TokenStore,
+        file: &PathBuf,
+        connected_at: Option<u64>,
+    ) -> Result<(), String> {
+        let next = self.next_config(cfg, connected_at)?;
+        let id = self.profile.id;
+        let rotated = self.prior_id.as_ref() != Some(&id);
+        if rotated {
+            if let Some(token) = self.token {
+                tokens.save_token(&id, &token)?;
+            }
+        }
+        if let Err(err) = save_connection_config(file, &next) {
+            if rotated {
+                tokens.delete_token(&id);
+            }
+            return Err(err);
+        }
+        *cfg = next;
+        if let Some(old) = self.prior_id.filter(|old| old != &id) {
+            tokens.delete_token(&old);
+        }
+        Ok(())
+    }
 }
 
 pub trait TokenStore: Send + Sync {
@@ -398,69 +513,231 @@ pub fn build_bridge_state_json(
     })
 }
 
-/// 提取 URL 中的纯主机名（剥离协议、端口与 IPv6 方括号，供 WebView2 Cookie Domain 使用）
-pub fn extract_url_host(raw_url: &str) -> Option<String> {
-    let (_, rest) = raw_url.trim().split_once("://")?;
-    let authority = rest.split('/').next()?.trim();
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(stripped) = authority.strip_prefix('[') {
-        let (ipv6, _) = stripped.split_once(']')?;
-        if ipv6.is_empty() {
-            None
-        } else {
-            Some(ipv6.to_ascii_lowercase())
-        }
-    } else {
-        let host = authority.split(':').next().unwrap_or("").trim();
-        if host.is_empty() {
-            None
-        } else {
-            Some(host.to_ascii_lowercase())
-        }
-    }
+pub type SessionCookies = Vec<Cookie<'static>>;
+
+// 不跟随重定向，包括同站重定向。只接受当前服务端明确确认的会话。
+pub fn verify_remote_handshake(
+    origin: &str,
+    token: Option<&str>,
+) -> Result<SessionCookies, String> {
+    let origin = normalize_remote_url(origin)?;
+    request_session(&origin, token)
 }
 
-/// 将远程 `POST /api/auth/session` 返回的 `Set-Cookie` 响应头解析为带显式 `Domain` 与 `Path` 的 WebView2 Cookie
-/// （WebView2 `ICoreWebView2CookieManager::CreateCookie` 要求 `domain` 非空，否则抛 `E_INVALIDARG`）
-#[cfg(feature = "desktop-shell")]
-pub fn parse_set_cookies_for_origin(
-    set_cookie_headers: &[String],
-    origin_url: &str,
-) -> Vec<tauri::webview::Cookie<'static>> {
-    let Some(host) = extract_url_host(origin_url) else {
-        return Vec::new();
+fn request_session(origin: &str, token: Option<&str>) -> Result<SessionCookies, String> {
+    let mut req = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .post(&format!("{origin}/api/auth/session"))
+        .set("Content-Type", "application/json")
+        .set(
+            "User-Agent",
+            &format!("OwnwardDesktop/{} (Windows)", crate::app_version()),
+        )
+        .timeout(Duration::from_secs(10));
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    let resp = match req.send_string("{}") {
+        Ok(r) if r.status() == 200 && r.content_type().eq_ignore_ascii_case("application/json") => {
+            r
+        }
+        Ok(_) => return Err("握手响应无效，不接受重定向或非 JSON 响应".into()),
+        Err(ureq::Error::Status(401, _)) => {
+            return Err("访问令牌无效或未授权，请核对远程主机令牌".into())
+        }
+        Err(ureq::Error::Status(429, _)) => return Err("远程主机已触发限流保护，请稍后再试".into()),
+        Err(ureq::Error::Status(404, _)) => {
+            return Err("远端 Ownward 缺少会话接口，请先升级主机".into())
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("远程服务器返回异常状态码（HTTP {code}）"))
+        }
+        Err(_) => return Err("无法连接远程服务器，请检查网络、地址及证书".into()),
     };
-    let is_https = origin_url.trim().to_ascii_lowercase().starts_with("https://");
-    let mut out = Vec::new();
-    for raw in set_cookie_headers {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+    let headers: Vec<String> = resp
+        .all("Set-Cookie")
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(65536)
+        .read_to_end(&mut body)
+        .map_err(|_| "无法读取握手响应")?;
+    if body.len() >= 65536 {
+        return Err("握手响应过长".into());
+    }
+    let reply: serde_json::Value = serde_json::from_slice(&body).map_err(|_| "握手响应无效")?;
+    if reply["ok"] != true || reply["authenticated"] != true {
+        return Err("远程主机未确认认证成功，请核对访问令牌".into());
+    }
+    let required = reply["authRequired"]
+        .as_bool()
+        .ok_or("远程主机未声明鉴权状态")?;
+    if !required {
+        return Ok(Vec::new());
+    }
+    let token = token
+        .filter(|t| !t.is_empty())
+        .ok_or("远程主机需要访问令牌")?;
+    session_cookies(&headers, origin, token)
+}
+
+// 只把 Ownward 两枚 Cookie 注入当前源专用 WebView2 容器，不接受跨域、脚本可见或降级的 Cookie。
+fn session_cookies(
+    headers: &[String],
+    origin: &str,
+    token: &str,
+) -> Result<SessionCookies, String> {
+    let url = Url::parse(origin).map_err(|_| "主机地址无效")?;
+    let host = url.host().ok_or("缺少主机名")?.to_string();
+    let host = host.trim_matches(['[', ']']);
+    let secure = url.scheme() == "https";
+    let mut out: SessionCookies = Vec::new();
+    for header in headers {
+        let Ok(mut c) = Cookie::parse(header.clone()) else {
+            continue;
+        };
+        if !matches!(c.name(), "ownward_token" | "ownward_ui_session") {
             continue;
         }
-        if let Ok(parsed) = tauri::webview::Cookie::parse(trimmed.to_string()) {
-            let mut owned = parsed.into_owned();
-            if owned.domain().map(|d| d.trim().is_empty()).unwrap_or(true) {
-                owned.set_domain(host.clone());
-            }
-            if owned.path().map(|p| p.trim().is_empty()).unwrap_or(true) {
-                owned.set_path("/".to_string());
-            }
-            if !is_https && owned.secure() == Some(true) {
-                owned.set_secure(false);
-            }
-            out.push(owned);
+        if c.domain().is_some()
+            || c.path() != Some("/")
+            || c.http_only() != Some(true)
+            || c.same_site() != Some(SameSite::Strict)
+            || c.value().is_empty()
+            || (c.secure() == Some(true) && !secure)
+            || (c.name() == "ownward_token" && c.value() != token)
+            || out.iter().any(|prior| prior.name() == c.name())
+        {
+            return Err("远程主机会话 Cookie 无效".into());
         }
+        c.set_domain(host.to_string());
+        c.set_secure(secure);
+        out.push(c);
     }
-    out
+    if out.len() != 2 {
+        return Err("远程主机未完整签发会话".into());
+    }
+    Ok(out)
 }
 
-/// 生成注入到 WebView2 `documentStart` 的 `window.__ownwardDesktop` 脚本（对齐 `clients/macos/Ownward.swift` + `web/src/desktop-bridge.ts`）
-pub fn build_desktop_init_script(initial_state: &serde_json::Value) -> String {
+pub const PANEL_LABEL: &str = "connection-settings";
+#[cfg(windows)]
+const PANEL_ORIGIN: &str = "http://tauri.localhost";
+#[cfg(not(windows))]
+const PANEL_ORIGIN: &str = "tauri://localhost";
+
+pub fn is_panel_url(url: &Url) -> bool {
+    url.as_str().split(['?', '#']).next() == Some(&format!("{PANEL_ORIGIN}/connection.html"))
+}
+
+/// 窗口、分区、授权一起切换。标签可被页面读取，不用作密钥。
+#[derive(Clone)]
+pub struct Workbench {
+    pub label: String,
+    pub key: String,
+    pub origin: String,
+    pub profile_id: Option<String>,
+}
+
+impl Workbench {
+    pub fn new(cfg: &PersistedConnectionConfig, port: u16) -> Result<Self, String> {
+        let (origin, profile_id) = match cfg.mode {
+            ConnectionMode::Local => (format!("http://127.0.0.1:{port}"), None),
+            ConnectionMode::Remote => {
+                let profile = cfg
+                    .profiles
+                    .iter()
+                    .find(|p| Some(&p.id) == cfg.active_profile_id.as_ref())
+                    .ok_or("未找到当前远程设备配置")?;
+                (
+                    normalize_remote_url(&profile.url)?,
+                    Some(profile.id.clone()),
+                )
+            }
+        };
+        Ok(Self {
+            label: format!("main-{}", random_key()?),
+            key: random_key()?,
+            origin,
+            profile_id,
+        })
+    }
+
+    pub fn data_partition(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // Cookie 不区分端口，必须在首次导航前隔离整个 WebView2 数据目录。
+        let id = self.profile_id.as_deref().unwrap_or("");
+        format!("{:x}", Sha256::digest(format!("{}\0{id}", self.origin)))
+    }
+
+    pub fn matches(&self, cfg: &PersistedConnectionConfig, port: u16) -> bool {
+        match &self.profile_id {
+            Some(id) => {
+                cfg.mode == ConnectionMode::Remote
+                    && cfg.active_profile_id.as_ref() == Some(id)
+                    && cfg
+                        .profiles
+                        .iter()
+                        .any(|p| &p.id == id && same_origin(&p.url, &self.origin))
+            }
+            None => {
+                cfg.mode == ConnectionMode::Local
+                    && self.origin == format!("http://127.0.0.1:{port}")
+            }
+        }
+    }
+
+    pub fn allows(&self, label: &str, key: &str, url: &Url) -> bool {
+        self.label == label
+            && self.key == key
+            && matches!(url.path(), "/" | "/index.html")
+            && same_origin(url.as_str(), &self.origin)
+    }
+}
+
+pub fn action_allowed(panel: bool, action: &str) -> bool {
+    match action {
+        "getState" | "switchToLocal" | "switchToProfile" | "setLocalNotifications" => true,
+        "saveRemoteProfile"
+        | "deleteRemoteProfile"
+        | "clearProfileToken"
+        | "closeConnectionSettings" => panel,
+        "authExpired"
+        | "openConnectionSettings"
+        | "checkUpdate"
+        | "downloadUpdate"
+        | "installUpdate"
+        | "restartAndInstall"
+        | "dismissUpdate"
+        | "setPreferences" => !panel,
+        _ => false,
+    }
+}
+
+/// WebView2 也会在子框架执行初始化代码。仅为顶层入口创建私有调用闭包，
+/// Rust 处理命令时另行验证调用密钥、窗口、实时 URL、当前连接与操作。
+pub fn build_desktop_init_script(
+    initial_state: &serde_json::Value,
+    key: &str,
+    panel: bool,
+) -> String {
     let state_json = serde_json::to_string(initial_state).unwrap_or_else(|_| "{}".to_string());
+    let guard = if panel {
+        format!("location.protocol + '//' + location.host + location.pathname === '{PANEL_ORIGIN}/connection.html'")
+    } else {
+        format!(
+            "location.origin === {} && ['/', '/index.html'].includes(location.pathname)",
+            initial_state["serverOrigin"]
+        )
+    };
+    let key = serde_json::json!(key);
     format!(
         r#"(() => {{
+  if (window !== window.top || !({guard})) return;
+  const bridgeKey = {key};
   const state = {state_json};
   const invokeAsync = (action, payload) => {{
     const msg = (payload && typeof payload === "object") ? payload : {{}};
@@ -468,7 +745,7 @@ pub fn build_desktop_init_script(initial_state: &serde_json::Value) -> String {
     if (!internals || typeof internals.invoke !== "function") {{
       return Promise.reject(new Error("Ownward desktop IPC unavailable"));
     }}
-    return internals.invoke("desktop_post", {{ action: String(action || ""), payload: msg }});
+    return internals.invoke("desktop_post", {{ action: String(action || ""), payload: msg, bridgeKey }});
   }};
   const invokeNative = (action, payload) => {{
     invokeAsync(action, payload).catch((err) => {{
@@ -537,7 +814,7 @@ mod tests {
             normalize_remote_url("https://mac-studio.tailnet.ts.net/").unwrap(),
             "https://mac-studio.tailnet.ts.net"
         );
-        assert!(same_origin("http://127.0.0.1:4517/a", "http://localhost:4517/b"));
+        assert!(!same_origin("http://127.0.0.1:4517/a", "http://localhost:4517/b"));
         assert!(!same_origin("http://127.0.0.1:4517", "http://127.0.0.1:4519"));
     }
 
@@ -562,83 +839,364 @@ mod tests {
         assert_eq!(state["platform"], "windows");
         assert_eq!(state["isRemote"], true);
         assert_eq!(state["profiles"][0]["hasToken"], true);
-        let script = build_desktop_init_script(&state);
+        let script = build_desktop_init_script(&state, "test-key", false);
         assert!(script.contains("window.__ownwardDesktop"));
         assert!(script.contains("\"desktop_post\""));
         assert!(script.contains("invoke: invokeAsync"));
         assert!(!script.contains("secret-tok"));
     }
+    fn profile_config() -> PersistedConnectionConfig {
+        PersistedConnectionConfig {
+            mode: ConnectionMode::Remote,
+            active_profile_id: Some("old".into()),
+            profiles: vec![ServerProfile {
+                id: "old".into(),
+                name: "A".into(),
+                url: "https://device.example".into(),
+                last_connected_at: Some(18),
+            }],
+            ..Default::default()
+        }
+    }
 
     #[test]
-    fn extracts_host_and_parses_webview2_cookies() {
-        assert_eq!(
-            extract_url_host("http://127.0.0.1:4517/"),
-            Some("127.0.0.1".to_string())
-        );
-        assert_eq!(
-            extract_url_host("https://Mac.Tailnet.TS.net:8443/work"),
-            Some("mac.tailnet.ts.net".to_string())
-        );
-        assert_eq!(
-            extract_url_host("http://[::1]:4517"),
-            Some("::1".to_string())
-        );
-
-        #[cfg(feature = "desktop-shell")]
-        {
-            let headers = vec![
-                "ownward_token=abc123XYZ; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=31536000".to_string(),
-                "ownward_ui_session=sess999; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=43200".to_string(),
-            ];
-            let cookies = parse_set_cookies_for_origin(&headers, "https://mac.tailnet.ts.net");
-            assert_eq!(cookies.len(), 2);
-            assert_eq!(cookies[0].name(), "ownward_token");
-            assert_eq!(cookies[0].value(), "abc123XYZ");
-            assert_eq!(cookies[0].domain(), Some("mac.tailnet.ts.net"));
-            assert_eq!(cookies[0].path(), Some("/"));
-            assert_eq!(cookies[0].http_only(), Some(true));
-            assert_eq!(cookies[0].secure(), Some(true));
-
-            // 局域网纯 HTTP 下自动剥离误带的 Secure 标记以确保 Cookie 可发送
-            let lan_cookies = parse_set_cookies_for_origin(&headers, "http://192.168.1.20:4517");
-            assert_eq!(lan_cookies[0].domain(), Some("192.168.1.20"));
-            assert_eq!(lan_cookies[0].secure(), Some(false));
+    fn rejects_ambiguous_remote_addresses() {
+        for bad in [
+            "https://x:y@device.example",
+            "https://device.example/a",
+            "https://device.example?x",
+            "https://device.example#admin",
+            "https://device.example:0",
+            "https://*.example",
+            "https://tauri.localhost",
+            "http://localhost.",
+            "https://127.1",
+            "https://[::ffff:127.0.0.1]",
+            "https://0.0.0.0",
+            "https://device.example\\@elsewhere",
+        ] {
+            assert!(normalize_remote_url(bad).is_err(), "{bad}");
         }
+        assert_eq!(
+            normalize_remote_url("HTTPS://Device.Example:443/").unwrap(),
+            "https://device.example"
+        );
+        assert!(same_origin(
+            "https://device.example:443/z",
+            "https://DEVICE.example"
+        ));
+        assert!(!same_origin(
+            "https://device.example:444/z",
+            "https://device.example"
+        ));
+    }
+
+    #[test]
+    fn editing_origin_never_reuses_saved_token_or_active_partition() {
+        let cfg = profile_config();
+        let tokens = MemoryTokenStore::default();
+        tokens.save_token("old", "token-a").unwrap();
+        let edit = |url: &str, token: &str, connect| {
+            ProfileEdit::prepare(
+                &cfg,
+                &tokens,
+                Some("old".into()),
+                url,
+                "name".into(),
+                token,
+                connect,
+            )
+        };
+        let same = edit("https://DEVICE.example:443/", "", true).unwrap();
+        assert_eq!(same.token.as_deref(), Some("token-a"));
+        assert_eq!(same.profile.id, "old");
+        for new in ["https://other.example", "https://device.example:8443"] {
+            for connect in [true, false] {
+                assert!(edit(new, "", connect).is_err());
+            }
+            assert!(edit(new, "token-b", false).is_err());
+            let draft = edit(new, "token-b", true).unwrap();
+            assert_ne!(draft.profile.id, "old");
+            assert_eq!(draft.token.as_deref(), Some("token-b"));
+            assert_eq!(tokens.load_token("old").as_deref(), Some("token-a"));
+            assert_eq!(tokens.load_token(&draft.profile.id), None);
+        }
+        assert!(ProfileEdit::prepare(
+            &cfg,
+            &tokens,
+            Some("unknown".into()),
+            "https://device.example",
+            "".into(),
+            "",
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn credential_rotation_commits_only_after_config_write() {
+        let root =
+            std::env::temp_dir().join(format!("ownward-connection-{}", random_key().unwrap()));
+        let mut cfg = profile_config();
+        let tokens = MemoryTokenStore::default();
+        tokens.save_token("old", "token-a").unwrap();
+        let edit = |cfg: &PersistedConnectionConfig| {
+            ProfileEdit::prepare(
+                cfg,
+                &tokens,
+                Some("old".into()),
+                "https://device.example:9443",
+                "B".into(),
+                "token-b",
+                true,
+            )
+            .unwrap()
+        };
+        let file = root.join("config.json");
+        save_connection_config(&file, &cfg).unwrap();
+        let failed = edit(&cfg);
+        let aborted_id = failed.profile.id.clone();
+        assert!(failed
+            .commit(&mut cfg, &tokens, &file.join("no-parent.json"), Some(20))
+            .is_err());
+        assert_eq!(tokens.load_token(&aborted_id), None);
+        assert_eq!(tokens.load_token("old").as_deref(), Some("token-a"));
+        assert_eq!(load_connection_config(&file).profiles, cfg.profiles);
+        assert_eq!(cfg.active_profile_id.as_deref(), Some("old"));
+        let next = edit(&cfg);
+        let id = next.profile.id.clone();
+        next.commit(&mut cfg, &tokens, &file, Some(20)).unwrap();
+        assert_eq!(tokens.load_token("old"), None);
+        assert_eq!(tokens.load_token(&id).as_deref(), Some("token-b"));
+        assert_eq!(cfg.active_profile_id, Some(id));
+        assert_eq!(cfg.profiles[0].url, "https://device.example:9443");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("token-b"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_only_and_first_pairing_do_not_create_verified_workbench() {
+        let mut cfg = PersistedConnectionConfig::default();
+        let tokens = MemoryTokenStore::default();
+        let new = ProfileEdit::prepare(
+            &cfg,
+            &tokens,
+            None,
+            "https://pair.example",
+            "".into(),
+            "new",
+            false,
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("ownward-pair-{}", random_key().unwrap()));
+        let file = root.join("config.json");
+        new.commit(&mut cfg, &tokens, &file, None).unwrap();
+        assert_eq!(cfg.mode, ConnectionMode::Local);
+        assert_eq!(cfg.active_profile_id, None);
+        let id = cfg.profiles[0].id.clone();
+        assert_eq!(tokens.load_token(&id).as_deref(), Some("new"));
+        assert_eq!(cfg.profiles[0].last_connected_at, None);
+        let edit = ProfileEdit::prepare(
+            &cfg,
+            &tokens,
+            Some(id.clone()),
+            "https://pair.example:8443",
+            "".into(),
+            "next",
+            false,
+        )
+        .unwrap();
+        edit.commit(&mut cfg, &tokens, &file, None).unwrap();
+        assert_eq!(tokens.load_token(&id), None);
+        assert_eq!(
+            tokens.load_token(&cfg.profiles[0].id).as_deref(),
+            Some("next")
+        );
+        assert_eq!(cfg.mode, ConnectionMode::Local);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const AUTHS: &str = r#"{"ok":true,"authenticated":true,"authRequired":true}"#;
+    const SESSION: &str = "ownward_ui_session=session; Path=/; HttpOnly; SameSite=Strict";
+    const TOKEN: &str = "ownward_token=test-token; Path=/; HttpOnly; SameSite=Strict";
+
+    fn fake_session(status: u16, headers: &str, body: &str) -> Result<SessionCookies, String> {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let reply=format!("HTTP/1.1 {status} Response\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\n{headers}Content-Length: {}\r\n\r\n{body}",body.len());
+        let worker = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n{}") {
+                let mut buf = [0; 1024];
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&buf[..n]);
+            }
+            let data = String::from_utf8(data).unwrap();
+            assert!(data.starts_with("POST /api/auth/session HTTP/1.1\r\n"));
+            assert!(data.contains("Authorization: Bearer test-token\r\n"));
+            conn.write_all(reply.as_bytes()).unwrap();
+        });
+        let res = request_session(&origin, Some("test-token"));
+        worker.join().unwrap();
+        res
+    }
+
+    #[test]
+    fn session_requires_explicit_success_and_both_cookies_for_authenticated_hosts() {
+        let headers = format!("Set-Cookie: {SESSION}\r\nSet-Cookie: {TOKEN}\r\n");
+        for body in [
+            "<html>ok</html>",
+            "{}",
+            r#"{"authenticated":true}"#,
+            r#"{"ok":true,"authenticated":true}"#,
+            r#"{"ok":true,"authRequired":false,"authenticated":false}"#,
+            r#"{"ok":false,"authRequired":false,"authenticated":true}"#,
+        ] {
+            assert!(fake_session(200, &headers, body).is_err());
+        }
+        assert!(fake_session(401, &headers, AUTHS).is_err());
+        assert!(fake_session(200, "", AUTHS).is_err());
+        assert_eq!(fake_session(200, &headers, AUTHS).unwrap().len(), 2);
+        let open = r#"{"ok":true,"authenticated":true,"authRequired":false}"#;
+        assert!(fake_session(200, &headers, open).unwrap().is_empty());
+    }
+
+    #[test]
+    fn redirects_do_not_send_credentials_to_another_port() {
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let header = format!(
+            "Location: http://{}/redirect\r\n",
+            sink.local_addr().unwrap()
+        );
+        for status in [302, 303, 307, 308] {
+            let err = fake_session(status, &header, AUTHS).unwrap_err();
+            assert!(err.contains("重定向"));
+            assert_eq!(
+                sink.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn webview_cookies_are_host_bound_http_only_and_scheme_appropriate() {
+        let hdr = vec![TOKEN.into(), SESSION.into()];
+        let first = session_cookies(&hdr, "https://Mac.tailnet.ts.net:8443", "test-token").unwrap();
+        assert_eq!(first[0].name(), "ownward_token");
+        assert_eq!(first[0].domain(), Some("mac.tailnet.ts.net"));
+        assert_eq!(first[0].secure(), Some(true));
+        assert_eq!(first[0].http_only(), Some(true));
+        assert_eq!(first[0].same_site(), Some(SameSite::Strict));
+        assert_eq!(first[0].path(), Some("/"));
+        let lan = "http://192.168.1.9:4517";
+        assert_eq!(
+            session_cookies(&hdr, lan, "test-token").unwrap()[0].secure(),
+            Some(false)
+        );
+        for bad in [
+            format!("{TOKEN}; Domain=other.example"),
+            format!("{TOKEN}; Secure"),
+            TOKEN.replace("test-token", "other"),
+            TOKEN.replace("HttpOnly; ", ""),
+            TOKEN.replace("Strict", "Lax"),
+            TOKEN.replace("Path=/", "Path=/x"),
+        ] {
+            assert!(session_cookies(&[bad, SESSION.into()], lan, "test-token").is_err());
+        }
+        assert!(session_cookies(
+            &[TOKEN.into(), TOKEN.into(), SESSION.into()],
+            lan,
+            "test-token"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn grants_are_scoped_by_profile_origin_window_key_and_route() {
+        let mut cfg = profile_config();
+        let current = Workbench::new(&cfg, 4517).unwrap();
+        let here = Url::parse("https://device.example/?tab=settings").unwrap();
+        assert!(current.allows(&current.label, &current.key, &here));
+        assert!(!current.allows("other-window", &current.key, &here));
+        assert!(!current.allows(&current.label, "", &here));
+        for url in [
+            "https://device.example/api/providers/draft-model-page",
+            "https://other.example/",
+            "https://device.example:8443/",
+            "http://tauri.localhost/connection.html",
+        ] {
+            assert!(!current.allows(&current.label, &current.key, &Url::parse(url).unwrap()));
+        }
+        cfg.profiles[0].url = "https://device.example:8443".into();
+        assert!(!current.matches(&cfg, 4517));
+        let other = Workbench::new(&cfg, 4517).unwrap();
+        assert_ne!(current.data_partition(), other.data_partition());
+        let local = PersistedConnectionConfig::default();
+        assert!(!current.matches(&local, 4517));
+        let ret = Workbench::new(&local, 4517).unwrap();
+        assert!(ret.matches(&local, 4517));
+        assert!(!ret.matches(&local, 4519));
+        assert_ne!(ret.data_partition(), current.data_partition());
+        cfg.active_profile_id = Some("missing".into());
+        assert!(Workbench::new(&cfg, 4517).is_err());
+    }
+
+    #[test]
+    fn static_permissions_are_panel_only_and_actions_are_separate() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert!(manifest.get("remote").is_none());
+        assert_eq!(manifest["windows"], serde_json::json!([PANEL_LABEL]));
+        assert_eq!(
+            manifest["permissions"],
+            serde_json::json!(["allow-desktop-post"])
+        );
+        assert!(is_panel_url(
+            &Url::parse(&format!("{PANEL_ORIGIN}/connection.html?mode=add")).unwrap()
+        ));
+        assert!(!is_panel_url(
+            &Url::parse("https://other.example/connection.html").unwrap()
+        ));
+        for action in [
+            "clearProfileToken",
+            "saveRemoteProfile",
+            "deleteRemoteProfile",
+        ] {
+            assert!(action_allowed(true, action));
+            assert!(!action_allowed(false, action));
+        }
+        assert!(!action_allowed(true, "restartAndInstall"));
+        assert!(!action_allowed(false, "execute"));
+        let script = build_desktop_init_script(
+            &serde_json::json!({"serverOrigin":"https://device.example"}),
+            "fake-key",
+            false,
+        );
+        assert!(
+            script.find("window !== window.top").unwrap() < script.find("const bridgeKey").unwrap()
+        );
+        assert!(script.contains("location.origin === \"https://device.example\""));
+        assert!(script.contains("payload: msg, bridgeKey"));
     }
 
     #[cfg(feature = "desktop-shell")]
     #[test]
-    fn capability_remote_urls_match_explicit_ports_and_paths() {
-        let raw = include_str!("../capabilities/default.json");
-        let parsed: serde_json::Value = serde_json::from_str(raw).expect("valid default.json");
-        let urls = parsed["remote"]["urls"]
-            .as_array()
-            .expect("remote.urls array");
-        let contexts: Vec<tauri::utils::acl::ExecutionContext> = urls
-            .iter()
-            .map(|u| tauri::utils::acl::ExecutionContext::Remote {
-                url: u.as_str().unwrap().parse().expect("valid UrlPattern"),
-            })
-            .collect();
-
-        let should_allow = [
-            "http://127.0.0.1:4517/",
-            "http://127.0.0.1:4517/?tab=settings&item=about",
-            "http://localhost:4519/work",
-            "http://192.168.1.20:4517/api/state",
-            "https://mac.tailnet.ts.net/",
-            "https://mac.tailnet.ts.net/?tab=work&item=assistant",
-            "https://ownward.example.com:8443/library?tab=files",
-        ];
-        for candidate in should_allow {
-            let candidate_url: tauri::Url = candidate.parse().unwrap();
-            assert!(
-                contexts.iter().any(|ctx| match ctx {
-                    tauri::utils::acl::ExecutionContext::Remote { url } => url.test(&candidate_url),
-                    _ => false,
-                }),
-                "capability remote.urls MUST allow {candidate}"
-            );
+    fn runtime_permission_matches_only_registered_origin_and_port() {
+        for host in [
+            "https://device.example",
+            "https://device.example:8443",
+            "http://127.0.0.1:4517",
+        ] {
+            let pattern = host.parse::<tauri::utils::acl::RemoteUrlPattern>().unwrap();
+            assert!(pattern.test(&Url::parse(&format!("{host}/?tab=work")).unwrap()));
+            assert!(!pattern.test(&Url::parse("https://other.example/").unwrap()));
+            assert!(!pattern.test(&Url::parse("https://device.example:9443/").unwrap()));
         }
     }
 }

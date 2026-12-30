@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AgentState
+import ai.ownward.app.data.HostInfoKind
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.CancellationException
@@ -120,6 +121,8 @@ fun EngineTupleSheet(
         )
     }
     var catalogLoaded by remember { mutableStateOf(false) }
+    var hasDraftModelPage by remember(client) { mutableStateOf(false) }
+    var hasModelCapabilitiesPage by remember(client) { mutableStateOf(false) }
     var catalogModels by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var catalogEfforts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var catalogHandoffModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -139,7 +142,7 @@ fun EngineTupleSheet(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(client) {
         runCatching { client.providerCatalogRaw() }.getOrNull()?.let { root ->
             val enMap = mutableMapOf<String, Boolean>()
             (root["enabled"] as? JsonObject)?.forEach { (k, v) ->
@@ -231,6 +234,11 @@ fun EngineTupleSheet(
             codexEffortsByModel = cdxMap
             modelEffortsByProvider = meMap
             catalogLoaded = true
+            hasDraftModelPage = root["draftModelPage"] == JsonPrimitive("v1") && enMap["codex"] != false && slugs.isNotEmpty()
+            hasModelCapabilitiesPage = (root["sharedInfoPages"] as? JsonObject)?.get("modelCapabilities") == JsonPrimitive("v1")
+            if ((hasDraftModelPage || hasModelCapabilitiesPage) && client.allowsDraftModelPage) {
+                HostWebViewRuntime.prewarmAsync(scope)
+            }
         }
     }
 
@@ -350,6 +358,16 @@ fun EngineTupleSheet(
         }
     }
 
+    fun selectModel(next: String) {
+        confirmUnknown = false
+        errorMsg = null
+        model = next
+        val allowed = effortsFor(provider, next)
+        if (effort.isEmpty() || effort !in allowed) {
+            effort = knownDefaultEffortFor(provider, next)
+        }
+    }
+
     fun applySelection() {
         if (saving) return
         saving = true
@@ -433,22 +451,28 @@ fun EngineTupleSheet(
                 // 2. Model
                 val models = modelsFor(provider)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(tr("2. 模型 (Model)", "2. Model"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("2. 模型 (Model)", "2. Model"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        if (hasModelCapabilitiesPage && client.allowsDraftModelPage) {
+                            HostInfoDialogButton(
+                                client = client,
+                                kind = HostInfoKind.MODEL_CAPABILITIES,
+                                provider = provider,
+                                buttonLabel = tr("能力详情", "Capabilities"),
+                                dialogTitle = tr("模型能力详情", "Model capabilities"),
+                            )
+                        }
+                    }
+                    if (isDraft && provider == "codex" && hasDraftModelPage && client.allowsDraftModelPage) {
+                        DraftModelComparison(client, catalogModels["codex"].orEmpty(), ::selectModel)
+                    }
                     Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface1, modifier = Modifier.fillMaxWidth()) {
                         Column {
                             val allModels = models.map { it to displayNameFor(provider, it) }
                             allModels.forEach { (v, lbl) ->
                                 val selected = model == v
                                 Row(
-                                    Modifier.fillMaxWidth().clickable {
-                                        confirmUnknown = false
-                                        errorMsg = null
-                                        model = v
-                                        val allowed = effortsFor(provider, v)
-                                        if (effort.isEmpty() || effort !in allowed) {
-                                            effort = knownDefaultEffortFor(provider, v)
-                                        }
-                                    }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    Modifier.fillMaxWidth().clickable { selectModel(v) }.padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(

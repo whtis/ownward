@@ -62,9 +62,11 @@ internal fun focusedThread(st: AssistantState?, key: String): AsThread? =
 
 /** 同一份 control 可能包含别的线程排队的消息，按每个 messageId 分别裁剪，不能整组带过来。 */
 internal fun chatControls(st: AssistantState?, thread: AsThread?): List<AssistantTurnControl> {
-    val ids = (if (thread != null) listOf(thread) else asThreads(st)).flatMap { it.turns }.map { it.key }.toSet()
+    val controls = visibleTurnControls(st)
+    if (controls.isEmpty()) return emptyList()
+    val ids = thread?.turnIds ?: asThreads(st).flatMap { it.turnIds }.toSet()
     fun include(id: String?) = (id in ids) == (thread != null)
-    return visibleTurnControls(st).mapNotNull { control ->
+    return controls.mapNotNull { control ->
         control.copy(
             active = control.active?.takeIf { include(it.messageId) },
             stalled = control.stalled?.takeIf { include(it.messageId) },

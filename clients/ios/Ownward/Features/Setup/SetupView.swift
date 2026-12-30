@@ -92,6 +92,7 @@ struct SetupView: View {
                         secure: true
                     )
                 }
+                .disabled(testing || switchingId != nil)
                 .padding(.top, 24)
 
                 Text(tr("daemon 机器上 data/secrets/api-token.txt 的内容", "Contents of data/secrets/api-token.txt on the daemon host"))
@@ -154,9 +155,12 @@ struct SetupView: View {
         }
         defer { client.close() }
         do {
-            let state = try await client.state()
-            Haptics.success()
+            let state = try await client.probeState()
+            guard settings.profile(id: profile.id) == profile, settings.token(for: profile.id) == tok else {
+                throw ServerProfileError.notFound
+            }
             try settings.activateDevice(id: profile.id, fallbackHostName: state.hostName)
+            Haptics.success()
         } catch {
             self.error = error.userMessage
             Haptics.error()
@@ -166,21 +170,26 @@ struct SetupView: View {
     private func connect() async {
         testing = true; error = nil
         defer { testing = false }
-        guard let normalized = ServerProfileLogic.normalizeURL(url),
-              let client = OwnwardClient(baseURL: normalized, token: token) else {
+        guard let normalized = ServerProfileLogic.normalizeURL(url) else {
+            error = ServerProfileError.invalidURL.localizedDescription; Haptics.error(); return
+        }
+        let existing = settings.profiles.first(where: { ServerProfileLogic.sameURL($0.baseURL, normalized) })
+        let entered = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = entered.isEmpty ? (existing.map { settings.token(for: $0.id) } ?? "") : entered
+        guard let client = OwnwardClient(baseURL: normalized, token: effective) else {
             error = ServerProfileError.invalidURL.localizedDescription; Haptics.error(); return
         }
         defer { client.close() }
         do {
-            let state = try await client.state()
-            Haptics.success()
+            let state = try await client.probeState()
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             try settings.addOrUpdateDevice(
                 baseURL: normalized,
-                token: token,
+                token: entered,
                 name: trimmedName.isEmpty ? (state.hostName ?? "") : trimmedName,
                 activate: true
             )
+            Haptics.success()
         } catch {
             self.error = error.userMessage
             Haptics.error()

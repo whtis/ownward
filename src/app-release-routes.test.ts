@@ -712,6 +712,21 @@ else:
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
+
+  test("clients/windows/installer.iss 打包 BUILD-INFO.json 且停服脚本无嵌套双引号与盲调 --quit 风险", () => {
+    const iss = readFileSync(join(REPO_ROOT, "clients", "windows", "installer.iss"), "utf8");
+    expect(iss).toContain('Source: "{#StageDir}\\BUILD-INFO.json"; DestDir: "{app}"');
+    const stopBlock = iss.match(/procedure StopExistingOwnwardInAppDir\(\);[\s\S]*?\nend;/);
+    expect(stopBlock).not.toBeNull();
+    const body = stopBlock![0];
+    // 不得再直接调用旧版 Ownward.exe --quit（v4.10.0-v4.12.0 未运行时会拉起主窗口卡死安装器）
+    expect(body).not.toContain("'--quit'");
+    // PowerShell -Command "..." 内的 PsCmd 片段不得含未转义的双引号（否则 -Filter "Name=..." 会截断命令导致静默失败）
+    const psAssign = body.match(/PsCmd :=\s*([\s\S]*?);\s*\n\s*Exec\(/);
+    expect(psAssign).not.toBeNull();
+    expect(psAssign![1]).not.toContain('"');
+    expect(psAssign![1]).toContain("ExecutablePath.StartsWith($app");
+  });
 });
 
 describe("GitHub Actions 外部 CI 工作流契约", () => {

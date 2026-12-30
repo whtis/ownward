@@ -156,6 +156,7 @@ export interface CustomViewSpec {
   kind: CustomViewKind;
   origin: CustomViewOrigin;
   pluginId?: string;
+  localOnly?: boolean;
   enabled: boolean;
   pinned: boolean;
   iframeUrl?: string;
@@ -877,8 +878,8 @@ export function listCustomViews(
     if (byId.has(pv.id)) continue;
     const ov = store.overrides[pv.id];
     const merged: CustomViewSpec = {
-      ...(ov?.spec ? { ...ov.spec, id: pv.id, origin: "plugin" as const, pluginId: pv.pluginId } : pv),
-      enabled: typeof ov?.enabled === "boolean" ? ov.enabled : pv.enabled,
+      ...(!pv.localOnly && ov?.spec ? { ...ov.spec, id: pv.id, origin: "plugin" as const, pluginId: pv.pluginId } : pv),
+      enabled: !pv.localOnly && typeof ov?.enabled === "boolean" ? ov.enabled : pv.enabled,
       pinned: typeof ov?.pinned === "boolean" ? ov.pinned : pv.pinned,
     };
     byId.set(pv.id, merged);
@@ -912,6 +913,7 @@ export function upsertCustomView(
   const seed = SEED_VIEWS.find((s) => s.id === id);
   const pluginView = pluginContributed.find((p) => p.id === id);
 
+  if (pluginView?.localOnly) throw new Error("本机面板由插件提供，不能覆盖定义");
   if (seed || pluginView) {
     const prevOv = store.overrides[id] || {};
     const baseOrigin: CustomViewOrigin = seed ? "seed" : "plugin";
@@ -969,6 +971,7 @@ export function setCustomViewEnabled(
   const cleanId = id.trim().toLowerCase();
   const current = listCustomViews(pluginContributed, dataRoot).views.find((v) => v.id === cleanId);
   if (!current) throw new Error(`未找到自定义视图: ${cleanId}`);
+  if (current.localOnly) throw new Error("请从已安装列表启停本机插件");
   const store = readStoredViews(dataRoot);
   store.overrides[cleanId] = { ...(store.overrides[cleanId] || {}), enabled };
   const userIdx = store.userViews.findIndex((u) => u.id === cleanId);

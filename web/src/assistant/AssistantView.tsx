@@ -382,7 +382,7 @@ function ThreadView({
             ? <div class="nx-head-sub" title={rawPrompt}>{t("原话：")}{rawPrompt}</div>
             : followUpPrompt && <div class="nx-head-sub" title={followUpPrompt}>{t("追问：")}{followUpPrompt}</div>}
           <div class="nx-head-chips">
-            <span class="nx-as-st" data-state={s.key}>{t(s.label)}</span>
+            <span class="nx-as-st" data-state={s.key}>{t(s.label, "queuedCount" in s ? s.queuedCount ?? 0 : 0)}</span>
             {turns.length > 1 && <span class="nx-chip mono">{t("{0} 轮", turns.length)}</span>}
             {roles.length > 1
               ? roles.map((rInfo) => (
@@ -429,13 +429,6 @@ function ThreadView({
       <ReplyScope scope={parentId} enabled={!decisions.length} focus={onQuote}>
       <div class="nx-chat nx-main" ref={focusScrollRef} onScroll={follow.onScroll} data-follow="">
         <div class="nx-chat-col nx-main-col nx-as-focus-col">
-          {(hasTurn || asking.length > 0) && (
-            <div class="nx-as-notices">
-              {controls.map(c => <TurnControls key={c.active?.commandId || c.stalled?.commandId || c.queued[0]?.queueId} state={st} control={c}
-                hasDecision={decisions.some(d => d.sessionId === c.active?.sessionId || d.taskId === c.active?.sessionId)} />)}
-              {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
-            </div>
-          )}
           <div class="nx-as-block nx-as-focus-block" data-key={g.key} data-state={s.key} data-focus="true">
             {turns.map((turn, idx) => {
               const hasLaterReply = turns.slice(idx + 1).some((x) => x.items.length > 0);
@@ -467,6 +460,13 @@ function ThreadView({
               );
             })}
           </div>
+          {(hasTurn || asking.length > 0) && (
+            <div class="nx-as-notices">
+              {controls.map(c => <TurnControls key={c.active?.commandId || c.stalled?.commandId || c.queued[0]?.queueId} state={st} control={c}
+                hasDecision={decisions.some(d => d.sessionId === c.active?.sessionId || d.taskId === c.active?.sessionId)} />)}
+              {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
+            </div>
+          )}
           {assistantError.value && <div class="nx-stale">{t("刷新失败，下面是上一次拿到的内容：{0}", assistantError.value)}</div>}
         </div>
         <JumpLatest f={follow} />
@@ -498,7 +498,7 @@ function ThreadView({
           )}
         </>}
         busy={decisions.length > 0}
-        placeholder={decisions.length ? t("先处理上面的请求，再追问…") : t("接着这件事跟 {0} 说（Enter 发送，Shift+Enter 换行）", assistantName())}
+        placeholder={decisions.length ? t("先处理上面的请求，再追问…") : controls.some(c => c.active || c.queued.length) ? t("可以继续补充，消息会按顺序处理…") : t("接着这件事跟 {0} 说（Enter 发送，Shift+Enter 换行）", assistantName())}
         onSend={async (...message) => {
           const ok = await onSendReply(g.key, ...message);
           if (ok) follow.toBottom();

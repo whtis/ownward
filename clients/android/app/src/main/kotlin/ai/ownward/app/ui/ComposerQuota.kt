@@ -2,6 +2,7 @@ package ai.ownward.app.ui
 
 import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AgentState
+import ai.ownward.app.data.HostInfoKind
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.ProviderUsage
 import ai.ownward.app.data.ProvidersUsage
@@ -36,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,6 +112,9 @@ data class ComposerQuota(
     val usage: ProviderUsage?,
     val notice: String?,
     val timezone: String? = null,
+    val providerId: String = "",
+    val quotaGuidePage: String? = null,
+    val client: OwnwardClient? = null,
 )
 
 internal fun quotaReading(engine: ActiveEngineSpec, data: ProvidersUsage?, now: Long, verifiedSession: Boolean = false): ComposerQuota? {
@@ -136,7 +141,8 @@ internal fun quotaReading(engine: ActiveEngineSpec, data: ProvidersUsage?, now: 
     }
     val label = listOfNotNull(name, group).joinToString(" ")
     val value = notice ?: (tr("已用 ", "Used ") + selected.joinToString(" · ") { it.windowText() })
-    return ComposerQuota(name, "$label $value", usage?.copy(windows = windows), notice)
+    val guideFlag = data?.takeIf { it.ok }?.quotaGuidePage
+    return ComposerQuota(name, "$label $value", usage?.copy(windows = windows), notice, providerId = engine.provider, quotaGuidePage = guideFlag)
 }
 
 // 输入框和任务面板共用同一快照。仅当前页面在前台时读，切引擎后旧请求不会覆盖新读数。
@@ -171,8 +177,8 @@ internal fun rememberQuota(
             }
         }
     }
-    val quota = remember(data, engine, now, timezone, verifiedSession) {
-        quotaReading(engine, data, now, verifiedSession)?.copy(timezone = timezone)
+    val quota = remember(data, engine, now, timezone, verifiedSession, client) {
+        quotaReading(engine, data, now, verifiedSession)?.copy(timezone = timezone, client = client)
     }
     // 重置发生在两次查询之间时及时撤下该窗口，不提前查询上游。
     val reset = quota?.usage?.windows?.mapNotNull { it.resetMs() }?.minOrNull()
@@ -203,12 +209,28 @@ internal fun QuotaButton(quota: ComposerQuota, modifier: Modifier = Modifier) {
         Icon(Icons.Filled.KeyboardArrowUp, null, modifier = Modifier.size(16.dp), tint = ownwardColors.TextDim)
     }
     if (!open) return
+    val sheetScope = rememberCoroutineScope()
+    val guideClient = quota.client?.takeIf { quota.quotaGuidePage == "v1" && it.allowsDraftModelPage }
+    LaunchedEffect(guideClient) {
+        if (guideClient != null) HostWebViewRuntime.prewarmAsync(sheetScope)
+    }
     ModalBottomSheet(onDismissRequest = { open = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (guideClient != null && quota.providerId.isNotEmpty()) {
+                    HostInfoDialogButton(
+                        client = guideClient,
+                        kind = HostInfoKind.QUOTA_GUIDE,
+                        provider = quota.providerId,
+                        buttonLabel = tr("额度说明", "Quota guide"),
+                        dialogTitle = tr("额度说明", "Quota guide"),
+                    )
+                }
+            }
             val windows = quota.usage?.windows.orEmpty()
             if (windows.isEmpty()) Text(quota.notice.orEmpty(), color = ownwardColors.TextDim)
             windows.groupBy { it.group }.forEach { (group, rows) ->

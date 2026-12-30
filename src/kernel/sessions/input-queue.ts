@@ -111,6 +111,12 @@ export class SessionInputQueueStore {
   }
   /** 热路径快速判空：整个 daemon 绝大多数时候一条都没排 */
   empty(): boolean { return !existsSync(pathFor(this.dataRoot)); }
+  /** 只投影尚未提交的独占输入身份。列表无需为每个会话重复读盘或复制图片。 */
+  queuedSoloIds(): { sessionId: string; taskId: string; clientMutationId: string }[] {
+    if (this.empty()) return [];
+    return this.read().queues.flatMap(q => q.items.flatMap(i => i.solo && i.taskId && i.clientMutationId
+      ? [{ sessionId: q.sessionId, taskId: i.taskId, clientMutationId: i.clientMutationId }] : []));
+  }
   list(sessionId: string): QueuedItem[] {
     if (this.empty()) return [];
     return structuredClone(this.read().queues.find((q) => q.sessionId === sessionId)?.items ?? []);

@@ -15,6 +15,7 @@ import ai.ownward.app.data.AssistantMsg
 import ai.ownward.app.data.AssistantReport
 import ai.ownward.app.data.AssistantState
 import ai.ownward.app.data.BreakerIncident
+import ai.ownward.app.data.WorkItemDetailLite
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -373,6 +374,65 @@ class AssistantModelTest {
         val th = asThreads(decoded)
         val card = th.first { it.key == "u-brk" }
         assertEquals(AsState("bad", "后台 AI 已暂停"), asThreadState(card, decoded))
+    }
+
+    @Test fun `工具耗时和排队按各自时间显示，没有工具证据时仅提示事件间隔`() {
+        val raw = """
+        {
+          "messages": [
+            {"id":"u1","role":"user","text":"排查","ts":"2026-11-04T11:58:00.000Z"},
+            {"id":"u2","role":"user","threadId":"u1","text":"继续","ts":"2026-11-04T11:59:36.000Z"}
+          ],
+          "controls": [{
+            "active": {
+              "commandId":"cmd","messageId":"u1","phase":"thinking","lastEventAt":"2026-11-04T11:58:30.000Z",
+              "stepCount":3, "runningTools":[
+                {"tool":"list_tasks","startedAt":"2026-11-04T11:59:50.000Z"},
+                {"tool":"other","startedAt":"2026-11-04T11:58:40.000Z"}
+              ],
+              "partial":" ", "lastProgress":" 正在核对 "
+            },
+            "queued":[{"queueId":"q","messageId":"u2"},{"queueId":"other","messageId":"u3"}]
+          }]
+        }
+        """.trimIndent()
+        val state = AppJson.decodeFromString<AssistantState>(raw)
+        val active = state.controls.first().active!!
+        assertEquals("本轮正在处理 · 1 条排队中", asThreadState(asThreads(state).first(), state).label)
+        assertEquals("已排队 24 秒", queuedTurnLabel(state.messages.last().ts, NOW))
+        assertEquals("消息排队中", queuedTurnLabel("?", NOW))
+        assertEquals("消息排队中", queuedTurnLabel(iso(NOW + 1_000), NOW))
+        assertEquals("正在并行调用 2 个工具", activeTurnHeadline(active).title)
+        assertEquals("正在停止本轮…", activeTurnHeadline(active, stopping = true).title)
+        assertEquals("list_tasks · other", activeTurnHeadline(active).detail)
+        assertEquals("最长已运行 1 分 20 秒", activeTurnMeta(active, NOW).heartbeat)
+        assertEquals("", activeTurnMeta(active, NOW).steps)
+        assertEquals("正在核对", active.progressText)
+        assertEquals("新进展", active.copy(partial = "新进展").progressText)
+        val single = active.copy(phase = "tool", runningTools = active.runningTools.take(1))
+        assertEquals("正在查看最近任务", activeTurnHeadline(single).title)
+        assertEquals("工具已运行 10 秒", activeTurnMeta(single, NOW).heartbeat)
+        assertEquals("", activeTurnMeta(single, NOW).steps)
+        val waiting = active.copy(waiting = true)
+        assertEquals("本轮等待你决定", activeTurnHeadline(waiting).title)
+        assertEquals("", activeTurnMeta(waiting, NOW).heartbeat)
+        val quiet = active.copy(runningTools = emptyList())
+        assertEquals("本轮正在处理", activeTurnHeadline(quiet).title)
+        assertEquals("已完成 3 步", activeTurnMeta(quiet, NOW).steps)
+        assertEquals("已 1 分 30 秒 无新事件", activeTurnMeta(quiet, NOW).heartbeat)
+        assertTrue(activeTurnMeta(quiet, NOW).heartbeatQuiet)
+        val fresh = activeTurnMeta(quiet.copy(lastEventAt = iso(NOW - 15_000)), NOW)
+        assertEquals("已 15 秒 无新事件", fresh.heartbeat)
+        assertFalse(fresh.heartbeatQuiet)
+    }
+
+    @Test fun `单执行会话保留派发前对话，兼容旧服务`() {
+        val raw = """{"assistantThread":{"threadId":"u","history":[{"role":"user","text":"查","ts":"a"},{"role":"assistant","text":"明白","ts":"b"}]}}"""
+        val detail = AppJson.decodeFromString<WorkItemDetailLite>(raw)
+        assertEquals(listOf("查", "明白"), detail.assistantThread?.history?.map { it.text })
+        val legacy = """{"assistantThread":{"threadId":"u"}}"""
+        val old = AppJson.decodeFromString<WorkItemDetailLite>(legacy)
+        assertTrue(old.assistantThread!!.history.isEmpty())
     }
 
     @Test fun `主对话实时进度控制、双视图直派角色与归档联动守卫`() {

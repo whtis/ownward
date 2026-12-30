@@ -152,6 +152,18 @@ export function sendSignoffCard(taskId: string, brief: string, reason: string, o
 export function buildSignoffCard(taskId: string, brief: string, reason: string, options: string[], opts?: DecisionCardOpts) {
   const targetId = opts?.itemId || taskId;
   const decisionId = typeof opts?.decisionId === "string" ? opts.decisionId.trim() : "";
+  if (opts?.actionId?.startsWith("lark-work:") && decisionId) {
+    const actions = options.map(opt => button(opt, {
+      t:"signoff", decisionId, option:opt, requestedAt:opts.requestedAt,
+    }, opt === "允许执行" ? "primary" : "default", opt === "允许执行" ?
+      {title:"确认派发这条工作请求？",text:"仅批准卡片原文中的本次工作事项，结果只给本人。"} : undefined));
+    // 同事的原文只渲染成纯文本，不允许插入链接、@ 或仿冒按钮。
+    return {
+      config:{wide_screen_mode:true},
+      header:{title:{tag:"plain_text",content:brief},template:"orange"},
+      elements:[{tag:"div",text:{tag:"plain_text",content:reason}}, {tag:"action",actions}],
+    };
+  }
   const isDeprecatedEvolve = String(opts?.actionId || "").startsWith("evolve:");
   const interactive = Boolean(decisionId && options.length > 0 && !isDeprecatedEvolve);
   const body = `任务 \`${taskId}\`\n**${brief}**${reason ? `\n为什么问你：${reason}` : ""}${options.length ? `\n选项：${options.join(" / ")}` : ""}`;
@@ -376,6 +388,8 @@ export async function handleCardAction(
       }
       const isAnswer = v.answer !== undefined;            // 提问：有答案走 answer 通道，空答案（跳过）走 deny
       const approvals = deps.approvals ?? (await import("./kernel/approval/service.ts")).approvalService(DATA);
+      // 工作审批只能走下方校验绑定和签发轮次的 signoff。
+      if (decisionId.includes(":action:lark-work:") || approvals.get?.(decisionId)?.actionId?.startsWith("lark-work:")) return;
       try {
         const choice = isAnswer ? (v.answer ? "answer" : "deny") : (v.allow ? "allow" : "deny");
         await approvals.decide(decisionId, { choice, ...(isAnswer && v.answer ? { answer: v.answer } : {}) }, "lark");
@@ -397,6 +411,14 @@ export async function handleCardAction(
       if (approvals.get && !cur) {
         await updateCard(token, opId, "⚠️ 这张拍板卡已失效，请在工作台查看", profile);
         return;
+      }
+      if (cur?.actionId?.startsWith("lark-work:")) {
+        const target = (await import("./lark-work.ts")).workCardTarget(cur.actionId);
+        if (!target || payload._botId !== target.id || payload._profile !== target.profile ||
+            opId !== target.ownerOpenId || cur.requestedAt !== requestedAt) {
+          log("lark-work: 拒绝绑定不匹配或已失效的卡片");
+          return;
+        }
       }
       if (cur && cur.state !== "pending") {
         await updateCard(token, opId, settledSummary(cur.outcome), profile);

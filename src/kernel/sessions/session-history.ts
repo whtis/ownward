@@ -24,7 +24,7 @@ export const SESSION_STATE_CACHE_LIMIT=256;
 const PROJECTION_CACHE_LIMIT=64,INPUT_CACHE_LIMIT=5000;
 /** 磁盘投影快照：中大会话（>=100 事件）空闲/终态时持久化投影结果，冷读/重启后 signature 一致直接命中，避免同步重放上万个 payload blob。 */
 export const DISK_PROJECTION_MIN_EVENTS = 100;
-const DISK_PROJECTION_VERSION = 5; // 重放旧 provider-notice，避免沿用未脱敏或 [object Object] 的投影
+const DISK_PROJECTION_VERSION = 6; // 重放旧 Codex stderr，成功轮不再把模型目录刷新超时显示为警告
 function diskProjectionFile(dataRoot: string, sessionId: string): string {
   const key = new Bun.CryptoHasher("sha256").update(sessionId).digest("hex");
   return join(dataRoot, "runner", "projection-cache", `${key}.json`);

@@ -3,9 +3,10 @@
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "./api.ts";
+import { trustedHostOrigin } from "./new/trusted-host.ts";
 import { t } from "./i18n.ts";
-import { navigate } from "./router.ts";
-import { threadTierLabel, tierLabel, TIER_FIELD } from "./new/codex-tier.ts";
+import { threadTierLabel } from "./new/codex-tier.ts";
+import { CodexFastToggle } from "./new/CodexFastToggle.tsx";
 import { caps, capOf, knownDefaultEffort, modelDisplayName, preferredDefaultModel, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
 
 export interface EngineTuple {
@@ -69,7 +70,20 @@ export function EngineTuplePicker({
   const [effort, setEffort] = useState(value.effort || "");
   const [installed, setInstalled] = useState<Record<string, boolean>>({});
   const [pos, setPos] = useState<PopPos>(() => clampPopoverPos(anchor, 284));
+  const [subView, setSubView] = useState<"list" | "compare" | "capabilities">("list");
+  const [CompareView, setCompareView] = useState<typeof import("./new/DraftModelPage.tsx").DraftModelPage | null>(null);
+  const [InfoView, setInfoView] = useState<typeof import("./new/HostInfoPage.tsx").HostInfoPage | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let alive = true;
+    if (subView === "compare" && !CompareView) {
+      void import("./new/DraftModelPage.tsx").then((m) => { if (alive) setCompareView(() => m.DraftModelPage); });
+    } else if (subView === "capabilities" && !InfoView) {
+      void import("./new/HostInfoPage.tsx").then((m) => { if (alive) setInfoView(() => m.HostInfoPage); });
+    }
+    return () => { alive = false; };
+  }, [subView, CompareView, InfoView]);
 
   useEffect(() => {
     setProvider(value.provider || "");
@@ -111,7 +125,7 @@ export function EngineTuplePicker({
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
     };
-  }, [anchor, provider, model, c.source, mode]);
+  }, [anchor, provider, model, c.source, mode, subView]);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -123,6 +137,7 @@ export function EngineTuplePicker({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        if (subView !== "list") { setSubView("list"); return; }
         onClose();
       }
     };
@@ -132,7 +147,7 @@ export function EngineTuplePicker({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey, true);
     };
-  }, [anchor, onClose]);
+  }, [anchor, onClose, subView]);
 
   const activeProvider = mode === "session" ? (value.provider || "claude") : provider;
   const hasProbe = Object.keys(installed).length > 0;
@@ -147,6 +162,19 @@ export function EngineTuplePicker({
 
   const modelLabelOf = (m: string) => modelDisplayName(c, activeProvider, m);
 
+  const canCompare = mode === "draft" && activeProvider === "codex" && c.enabled.codex !== false
+    && c.draftModelPage === "v1" && trustedHostOrigin();
+  const canCapabilities = !!activeProvider && c.sharedInfoPages?.modelCapabilities === "v1" && trustedHostOrigin();
+  const pickModel = (m: string) => {
+    if (saving) return;
+    const allowed = providerEfforts(c, activeProvider, m);
+    const nextEff = effort && allowed.includes(effort)
+      ? effort
+      : knownDefaultEffort(c, activeProvider, m);
+    setModel(m);
+    setEffort(nextEff);
+    void onApply({ provider: activeProvider, model: m, effort: nextEff }, { keepOpen: false });
+  };
   const panel = (
     <div
       ref={popRef}
@@ -159,6 +187,27 @@ export function EngineTuplePicker({
         ...(pos.bottom !== undefined ? { bottom: `${pos.bottom}px` } : { top: `${pos.top ?? 64}px` }),
       }}
     >
+      {canCompare && subView === "compare" ? (
+        CompareView
+          ? <CompareView onBack={() => setSubView("list")} onPick={pickModel} />
+          : <>
+            <button type="button" class="nx-btn" style={{ minHeight: 44 }} onClick={() => setSubView("list")}>{t("返回模型列表")}</button>
+            <p role="status">{t("正在读取模型对比页…")}</p>
+          </>
+      ) : canCapabilities && subView === "capabilities" ? (
+        InfoView
+          ? <InfoView
+            kind="model-capabilities"
+            provider={activeProvider}
+            title={t("模型能力详情")}
+            backLabel={t("返回模型列表")}
+            onBack={() => setSubView("list")}
+          />
+          : <>
+            <button type="button" class="nx-btn" data-act="model-capabilities-back" style={{ minHeight: 44 }} onClick={() => setSubView("list")}>{t("返回模型列表")}</button>
+            <p role="status">{t("正在读取详情页…")}</p>
+          </>
+      ) : <>
       {mode !== "session" && (
         <div class="nx-etp-seg" role="tablist" aria-label={t("引擎")}>
           <button
@@ -208,6 +257,14 @@ export function EngineTuplePicker({
         </div>
       )}
 
+      {(canCompare || canCapabilities) && (
+        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+          {canCompare && <button type="button" class="nx-btn" style={{ minHeight: 44, flex: 1 }} data-act="compare-models" disabled={saving}
+            onClick={() => setSubView("compare")}>{t("对比模型")}</button>}
+          {canCapabilities && <button type="button" class="nx-btn ghost" style={{ minHeight: 44, flex: 1 }} data-act="model-capabilities" disabled={saving}
+            onClick={() => setSubView("capabilities")}>{t("能力详情")}</button>}
+        </div>
+      )}
       {activeProvider && (
         <div class="nx-etp-models" role="listbox" aria-label={t("模型")}>
           {models.length === 0 && (
@@ -224,15 +281,7 @@ export function EngineTuplePicker({
                 class="nx-etp-model"
                 data-on={selected ? "true" : undefined}
                 disabled={saving}
-                onClick={() => {
-                  const allowed = providerEfforts(c, activeProvider, m);
-                  const nextEff = effort && allowed.includes(effort)
-                    ? effort
-                    : knownDefaultEffort(c, activeProvider, m);
-                  setModel(m);
-                  setEffort(nextEff);
-                  void onApply({ provider: activeProvider, model: m, effort: nextEff }, { keepOpen: false });
-                }}
+                onClick={() => pickModel(m)}
               >
                 <span class="nx-etp-model-t">{modelLabelOf(m)}</span>
                 {selected && <span class="nx-etp-check" aria-hidden="true">✓</span>}
@@ -271,11 +320,8 @@ export function EngineTuplePicker({
       {activeProvider === "codex" && (
         <div class="nx-etp-tier">
           {mode === "session" && <span>{t("本会话档位 · {0}", threadTierLabel(c, model, codexServiceTier))}</span>}
-          <button type="button" class="nx-etp-relay-btn" data-act="open-codex-tier"
-            title={t("调整新会话与分叉的默认档位")}
-            onClick={() => { onClose(); navigate({ tab: "settings", item: "models", field: TIER_FIELD }); }}>
-            <span>{t("默认加速 · {0}", tierLabel(c.codexTier?.effective))}</span><span>{t("设置")} ›</span>
-          </button>
+          <CodexFastToggle model={model} disabled={saving} />
+          <span>{t("用于新会话和分叉，已有会话保留原档位")}</span>
           {mode !== "session" && c.codexFast?.[model || cap?.defaultModel || ""] === false && <span>{t("所选模型不支持 Fast")}</span>}
         </div>
       )}
@@ -294,6 +340,7 @@ export function EngineTuplePicker({
           </button>
         </div>
       )}
+      </>}
     </div>
   );
 

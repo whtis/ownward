@@ -1,0 +1,7 @@
+{
+  "name": "BOSS 直聘",
+  "description": "管理求职投递、跟踪沟通和简历进展。仅限本机，自动投递默认关闭。",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "localPanel": { "id": "boss-applications", "title": "投递管理", "platform": "darwin" }
+}

@@ -345,7 +345,7 @@ final class ConnectPanelController: NSWindowController, NSWindowDelegate, NSText
             labelField.stringValue = profile?.name ?? ""
             tokenField.stringValue = ""
             let hasSaved = profile.flatMap { cm.savedToken(for: $0.id) } != nil
-            tokenHintLabel.stringValue = hasSaved ? "钥匙串已保存（留空则沿用）" : "存于本机钥匙串"
+            tokenHintLabel.stringValue = hasSaved ? "原地址可留空，换址需新令牌" : "存于本机钥匙串"
         case .list:
             break
         }

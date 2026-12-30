@@ -45,6 +45,7 @@ swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
 
 echo "== 阿柴桌宠资源"
 cp "$HERE/Pet/achai-cutout.png" "$APP/Contents/Resources/achai-cutout.png"
+cp "$HERE/Pet/achai-actions.png" "$APP/Contents/Resources/achai-actions.png"
 cp "$HERE/Pet/pet.json" "$APP/Contents/Resources/pet.json"
 
 echo "== 图标"

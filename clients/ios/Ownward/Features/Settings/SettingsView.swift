@@ -240,6 +240,7 @@ struct SettingsView: View {
                     .foregroundStyle(OW.textDim)
                     .frame(width: 32, height: 32)
             }
+            .accessibilityLabel(tr("管理设备", "Manage Device"))
             .disabled(switchingProfileId != nil)
         }
         .padding(.vertical, 2)
@@ -259,10 +260,13 @@ struct SettingsView: View {
         }
         defer { probe.close() }
         do {
-            let state = try await probe.state()
-            Haptics.success()
-            settings.routeAfterRebuild = .settings
+            let state = try await probe.probeState()
+            guard settings.profile(id: profile.id) == profile, settings.token(for: profile.id) == tok else {
+                throw ServerProfileError.notFound
+            }
             try settings.activateDevice(id: profile.id, fallbackHostName: state.hostName)
+            settings.routeAfterRebuild = .settings
+            Haptics.success()
         } catch {
             statusMessage = tr("无法切换到「\(profile.displayName)」：\(error.userMessage)", "Could not switch to \"\(profile.displayName)\": \(error.userMessage)")
             statusIsError = true
@@ -341,6 +345,11 @@ private struct ServerProfileEditorSheet: View {
         return settings.hasSavedToken(for: p.id)
     }
 
+    private var changingAddress: Bool {
+        guard let existing = editingProfile else { return false }
+        return !ServerProfileLogic.sameURL(existing.baseURL, url)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -353,8 +362,9 @@ private struct ServerProfileEditorSheet: View {
                         .textContentType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .onChange(of: url) { _, _ in clearSavedToken = false }
                     SecureField(
-                        hasExistingToken && !clearSavedToken
+                        hasExistingToken && !changingAddress && !clearSavedToken
                             ? tr("API Token（留空沿用已保存令牌）", "API Token (leave blank to keep saved)")
                             : tr("API Token（本地/免鉴权部署可留空）", "API Token (optional for local/no-auth)"),
                         text: $token
@@ -365,12 +375,16 @@ private struct ServerProfileEditorSheet: View {
                     .onChange(of: token) { _, val in
                         if !val.isEmpty { clearSavedToken = false }
                     }
-                    if hasExistingToken && token.isEmpty {
-                        Toggle(tr("清除已保存的令牌", "Clear saved token"), isOn: $clearSavedToken)
+                    if (hasExistingToken || changingAddress) && token.isEmpty {
+                        Toggle(changingAddress
+                            ? tr("新地址无需令牌", "Connect without a token at the new address")
+                            : tr("清除已保存的令牌", "Clear saved token"), isOn: $clearSavedToken)
                             .font(.owBodyS)
                     }
                 } footer: {
-                    Text(tr("令牌来自主机 data/secrets/api-token.txt，仅保存在本机钥匙串。", "Token comes from data/secrets/api-token.txt on the host and is stored only in Keychain."))
+                    Text(changingAddress
+                        ? tr("换地址需重新配对，不会发送旧令牌。仅在新主机免鉴权时选择无令牌连接。", "Pair again for a new address. The saved token will not be sent. Only connect without a token if the host does not require authentication.")
+                        : tr("令牌来自主机 data/secrets/api-token.txt，仅保存在本机钥匙串。", "Token comes from data/secrets/api-token.txt on the host and is stored only in Keychain."))
                         .font(.owBodyS)
                 }
 
@@ -382,6 +396,8 @@ private struct ServerProfileEditorSheet: View {
                     }
                 }
             }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
             .navigationTitle(editingProfile == nil ? tr("添加设备", "Add Device") : tr("编辑设备", "Edit Device"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -445,28 +461,29 @@ private struct ServerProfileEditorSheet: View {
                 return
             }
 
-            let effectiveToken = clearSavedToken ? "" : (trimmedToken.isEmpty ? settings.token(for: existing.id) : trimmedToken)
-            guard let probe = OwnwardClient(baseURL: normalized, token: effectiveToken) else {
-                error = ServerProfileError.invalidURL.localizedDescription
-                Haptics.error()
-                return
-            }
-            defer { probe.close() }
             do {
-                let state = try await probe.state()
-                let resolvedName = trimmedName.isEmpty ? (state.hostName ?? "") : trimmedName
-                let tokenUpdate: String? = clearSavedToken ? "" : (trimmedToken.isEmpty ? nil : trimmedToken)
-                let isEditingActive = settings.activeProfileId == existing.id
-                if isEditingActive {
-                    settings.routeAfterRebuild = .settings
+                let replacement = try ServerProfileLogic.editedToken(
+                    from: existing.baseURL, to: normalized,
+                    replacement: clearSavedToken ? "" : (trimmedToken.isEmpty ? nil : trimmedToken)
+                )
+                guard let replacement, let probe = OwnwardClient(baseURL: normalized, token: replacement) else {
+                    throw ServerProfileError.invalidURL
                 }
+                defer { probe.close() }
+                let state = try await probe.probeState()
+                guard settings.profile(id: existing.id) == existing else { throw ServerProfileError.notFound }
+                let resolvedName = trimmedName.isEmpty ? (state.hostName ?? "") : trimmedName
+                let isEditingActive = settings.activeProfileId == existing.id
                 try settings.updateDevice(
                     id: existing.id,
                     baseURL: normalized,
-                    token: tokenUpdate,
+                    token: replacement,
                     name: resolvedName,
                     activate: isEditingActive
                 )
+                if isEditingActive {
+                    settings.routeAfterRebuild = .settings
+                }
                 Haptics.success()
                 onSaved(tr("设备已更新", "Device updated"))
                 dismiss()
@@ -484,15 +501,15 @@ private struct ServerProfileEditorSheet: View {
             }
             defer { probe.close() }
             do {
-                let state = try await probe.state()
+                let state = try await probe.probeState()
                 let resolvedName = trimmedName.isEmpty ? (state.hostName ?? "") : trimmedName
-                settings.routeAfterRebuild = .settings
                 try settings.addOrUpdateDevice(
                     baseURL: normalized,
                     token: trimmedToken,
                     name: resolvedName,
                     activate: true
                 )
+                settings.routeAfterRebuild = .settings
                 Haptics.success()
                 onSaved(tr("已连接设备", "Device connected"))
                 dismiss()

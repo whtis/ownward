@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { agyBackgroundBinary, probeInstalledClis, resolveCliBinary, type CliProbeSnapshot } from "./config/cli-probe.ts";
+import { codexEffortArgs, codexEffortFlag } from "./providers/codex/effort.ts";
 import { notify } from "./notify.ts";
 import { CONFIG_ROOT, ROOT, cfg, log, run, updateState } from "./util.ts";
 
@@ -251,18 +252,19 @@ async function viaCodebuddy(prompt: string, timeoutMs: number, model?: string, e
 }
 
 async function viaCodex(prompt: string, timeoutMs: number, model?: string, effort?: string): Promise<ProviderResult> {
+  const rawBin = cfg.llm?.codexBin || "codex";
+  const bin = resolveCliBinary(rawBin) || rawBin;
+  const effortFlag = await codexEffortFlag([bin], process.env, ROOT);
   const dir = mkdtempSync(join(tmpdir(), "ownward-llm-"));
   const outFile = join(dir, "last.txt");
   const args = [
     "exec", "--sandbox", "read-only", "--skip-git-repo-check",
-    "-c", `model_reasoning_effort=${JSON.stringify(effort || "medium")}`,
+    ...codexEffortArgs(effort || "medium", effortFlag),
     "-C", ROOT, "--output-last-message", outFile,
   ];
   if (model || cfg.llm?.codexModel) args.push("-m", model || cfg.llm.codexModel);
   args.push(prompt);
   try {
-    const rawBin = cfg.llm?.codexBin || "codex";
-    const bin = resolveCliBinary(rawBin) || rawBin;
     const r = await run([bin, ...args], { timeoutMs, input: "" });
     if (r.code !== 0) {
       const error = providerError(r);

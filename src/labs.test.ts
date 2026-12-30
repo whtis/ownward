@@ -23,15 +23,39 @@ afterEach(() => {
 });
 
 describe("实验室（Labs）开关机制与协作室全链路门控", () => {
-  test("默认配置下 labs.rooms 为 false，且缺键/旧配置同样默认关闭", () => {
+  test("所有实验默认关闭，缺键和旧配置同样关闭", () => {
     const defaults = JSON.parse(readFileSync(defaultFile, "utf8"));
-    expect(defaults.labs).toEqual({ rooms: false });
+    expect(defaults.labs).toEqual({ rooms: false, draftModelPage: false, sharedInfoPages: false });
     expect(LAB_EXPERIMENTS.some((e) => e.id === "rooms" && e.defaultEnabled === false)).toBe(true);
-    expect(labsSnapshot({})).toEqual({ rooms: false });
-    expect(labsSnapshot({ labs: { rooms: "yes" } })).toEqual({ rooms: false });
+    expect(labsSnapshot({})).toEqual({ rooms: false, draftModelPage: false, sharedInfoPages: false });
+    expect(labsSnapshot({ labs: { rooms: "yes" } })).toEqual({ rooms: false, draftModelPage: false, sharedInfoPages: false });
     expect(isLabEnabled("rooms", {})).toBe(false);
     expect(isRoomsLabEnabled({ labs: { rooms: false } })).toBe(false);
     expect(isRoomsLabEnabled({ labs: { rooms: true } })).toBe(true);
+  });
+
+  test("模型对比可独立保存和撤回，无需重启，也不更改其他实验", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-draft-lab-"));
+    tempDirs.push(dir);
+    const files = { defaultFile, overrideFile: join(dir, "config.json") };
+    for (const value of [true, false]) {
+      const { sourceDigest } = loadSettings(files).snapshot;
+      const result = applyConfigPatches({
+        sourceDigest,
+        patches: [{ op: "set", path: "/labs/draftModelPage", value }],
+      }, files);
+      expect(result.restartRequired).toBe(false);
+      expect(labsSnapshot(loadSettings(files).snapshot.effective)).toEqual({ rooms: false, draftModelPage: value, sharedInfoPages: false });
+    }
+    for (const value of [true, false]) {
+      const { sourceDigest } = loadSettings(files).snapshot;
+      const result = applyConfigPatches({
+        sourceDigest,
+        patches: [{ op: "set", path: "/labs/sharedInfoPages", value }],
+      }, files);
+      expect(result.restartRequired).toBe(false);
+      expect(labsSnapshot(loadSettings(files).snapshot.effective)).toEqual({ rooms: false, draftModelPage: false, sharedInfoPages: value });
+    }
   });
 
   test("开启、模拟重启重载保留选择、再次关闭持久化全闭环", () => {
@@ -103,8 +127,8 @@ describe("实验室（Labs）开关机制与协作室全链路门控", () => {
       expect(disabledLabForTool("room_request_decision", "room-member")).toBe("rooms");
       expect(disabledLabForTool("dispatch_task", "org-main")).toBeNull();
       expect(labDisabledMessage("rooms")).toContain("设置 → 实验室");
-      expect(labsSignature({ labs: { rooms: false } })).toBe("rooms:0");
-      expect(labsSignature({ labs: { rooms: true } })).toBe("rooms:1");
+      expect(labsSignature({ labs: { rooms: false } })).toBe("rooms:0,draftModelPage:0,sharedInfoPages:0");
+      expect(labsSignature({ labs: { rooms: true } })).toBe("rooms:1,draftModelPage:0,sharedInfoPages:0");
       // 普通任务的交付放行卡工具保持可用
       expect(agentToolNamesFor("task")).toContain("request_delivery");
 

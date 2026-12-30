@@ -1,13 +1,14 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { readRunnerAttachment } from "../../runner/attachments.ts";
-import { stripCodexStdinHint } from "../../runner/codex-stderr.ts";
+import { isCodexRateLimit, stripCodexModelRefreshTimeout, stripCodexStdinHint, stripCodexToolRouter } from "../../runner/codex-stderr.ts";
 import { AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, normalizeCodexContentImages } from "../../runner/agent-images.ts";
 import type { RunnerCommandRecord, RunnerReasonCode } from "../../runner/journals.ts";
 import type { ProviderEventInput, RunnerProvider } from "../../runner/server.ts";
 import { readCodexTranscriptAsync } from "../transcript-history-async.ts";
 import { CodexCatalogMismatch, buildCodexArgs, CODEX_PROVIDER_CAPABILITIES, CODEX_PROVIDER_ID, parseCodexAccess, parseCodexAddDir, parseCodexNewSession, parseCodexSendInput, parseCodexStartInput, type CodexImage, type CodexOptions, parseCodexSetOptions, withCodexOptions } from "./protocol.ts";
 import { emitCoreLog } from "../../kernel/observability/contracts.ts";
+import { codexEffortFlag } from "./effort.ts";
 import { forkCodexRollout } from "./fork.ts";
 import { readCodexAgentTools } from "../../agent-tools.ts";
 import { signalProcessTree } from "../../process-tree.ts";
@@ -26,9 +27,6 @@ const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 const token = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0 ? v as number : 0;
 const nativeRefPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const now = () => new Date().toISOString();
-/** codex 工具路由被策略/沙箱拒单或执行出错时往 stderr 打的 Rust tracing 行：工具结果已交回模型继续处理；
- *  本轮最终 turn.completed 时绝不能在最终答复之后倒灌成 stderr 失败红框，否则连主助手都会误判成「没办成」（2026-12-06 20261206-ijqt 实撞）。 */
-const CODEX_TOOL_ROUTER_STDERR = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(?:ERROR|WARN|INFO)\s+codex_core::tools::router:.*(?:\r?\n|$)/gm;
 
 const PROJECT_DOC_BUDGET = 128 * 1024;
 
@@ -182,7 +180,10 @@ export class CodexRunnerProvider implements RunnerProvider {
   private async *resume(c: RunnerCommandRecord, input: string) { const p = await this.parseWithCatalog(c, home => parseCodexSendInput(input, home)); if (!p.cwd || !p.options || !p.nativeRef) throw fail("PROVIDER_INPUT_INVALID", "resume-run 必须显式携带 cwd/options/nativeRef"); await this.awaitTerminalCleanup(this.sessions.get(c.sessionId)); const cwd = this.cwd(p.cwd), prior = this.sessions.get(c.sessionId); if (prior?.turn || prior?.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); if (prior && (prior.nativeRef !== p.nativeRef || prior.cwd !== cwd || !this.sameOptions(prior.options, p.options))) throw fail("PROVIDER_INPUT_INVALID", "resume-run 与已有 Session 身份冲突"); const s: Session = prior ?? { id: c.sessionId, cwd, options: p.options, nativeRef: p.nativeRef }; this.sessions.set(c.sessionId, s); yield* this.turn(s, c, p.text, p.images); }
   private async *send(c: RunnerCommandRecord, input: string) { const p = await this.parseWithCatalog(c, home => parseCodexSendInput(input, home)); let s = this.sessions.get(c.sessionId); if (!s && p.cwd && p.options && p.nativeRef) { s = { id: c.sessionId, cwd: this.cwd(p.cwd), options: p.options, nativeRef: p.nativeRef }; this.sessions.set(c.sessionId, s); } if (!s) throw fail("PROVIDER_SESSION_NOT_FOUND", "Codex session 不存在"); if (p.nativeRef) { const cwd = this.cwd(p.cwd!); if (p.nativeRef !== s.nativeRef || cwd !== s.cwd || !this.sameOptions(p.options!, s.options)) throw fail("PROVIDER_INPUT_INVALID", "恢复字段与 Session 冲突"); } yield* this.turn(s, c, p.text, p.images); }
   private async *configure(c: RunnerCommandRecord, op: string, mutate: (s: Session) => void): AsyncIterable<Event> { const s = this.sessions.get(c.sessionId); await this.awaitTerminalCleanup(s); if (!s) throw fail("PROVIDER_SESSION_NOT_FOUND", "Codex session 不存在"); if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); s.operation = op; try { yield this.event(c, "started", s.nativeRef ? { nativeRef: s.nativeRef } : {}); mutate(s); if (op === "new-session") yield this.event(c, "session-updated", { payload: JSON.stringify({ nativeRef: null }) }); yield this.event(c, "completed"); } finally { s.operation = undefined; } }
-  private async *interrupt(c: RunnerCommandRecord): AsyncIterable<Event> { const s = this.sessions.get(c.sessionId), t = s?.turn; if (!t || t.command.runId !== c.runId || t.terminal) throw fail("PROVIDER_RUN_NOT_ACTIVE", "目标 run 不在执行"); if (t.interrupting) throw fail("PROVIDER_SESSION_BUSY", "Codex interrupt 已在处理"); t.interrupting = true; yield this.event(c, "started", s!.nativeRef ? { nativeRef: s!.nativeRef } : {}); t.interrupted = true; if (!this.signal(t, "SIGINT")) { t.interrupted = false; t.interrupting = false; throw fail("PROVIDER_UNAVAILABLE", "Codex interrupt 失败"); } const exited = await Promise.race([t.proc!.exited.then(() => true), Bun.sleep(this.options.interruptGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc!.exited.catch(() => -1); } yield this.event(c, "completed"); }
+  private async *interrupt(c: RunnerCommandRecord): AsyncIterable<Event> { const s = this.sessions.get(c.sessionId), t = s?.turn; if (!t || t.command.runId !== c.runId || t.terminal) throw fail("PROVIDER_RUN_NOT_ACTIVE", "目标 run 不在执行"); if (t.interrupting) throw fail("PROVIDER_SESSION_BUSY", "Codex interrupt 已在处理"); t.interrupting = true; yield this.event(c, "started", s!.nativeRef ? { nativeRef: s!.nativeRef } : {}); t.interrupted = true;
+    // 首轮可能还在等 CLI 帮助，此时取消本轮即可，不能让探测结束后再启动任务。
+    if (!t.proc) { this.terminal(t, "interrupted", "user_interrupt"); yield this.event(c, "completed"); return; }
+    if (!this.signal(t, "SIGINT")) { t.interrupted = false; t.interrupting = false; throw fail("PROVIDER_UNAVAILABLE", "Codex interrupt 失败"); } const exited = await Promise.race([t.proc!.exited.then(() => true), Bun.sleep(this.options.interruptGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc!.exited.catch(() => -1); } yield this.event(c, "completed"); }
   private materialize(images: CodexImage[]): { dir?: string; files: string[] } { if (!images.length) return { files: [] }; if (!this.options.dataRoot) throw fail("PROVIDER_INPUT_INVALID", "图片需要 Runner dataRoot"); const root = join(this.options.dataRoot, "runner", "tmp"); mkdirSync(root, { recursive: true, mode: 0o700 }); chmodSync(root, 0o700); const dir = mkdtempSync(join(root, "codex-")); chmodSync(dir, 0o700); const files = images.map((im, i) => { const ext = im.mediaType === "image/jpeg" ? "jpg" : im.mediaType.split("/")[1]!.replace(/[^A-Za-z0-9]/g, "") || "img"; const file = join(dir, `${i}.${ext}`); writeFileSync(file, Buffer.from(readRunnerAttachment(this.options.dataRoot!, im.blob), "base64"), { mode: 0o600 }); return file; }); return { dir, files }; }
   private async *turn(s: Session, c: RunnerCommandRecord, prompt: string, images: CodexImage[], forkServiceTier?: CodexServiceTier): AsyncIterable<Event> {
     if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const q = new Queue(); let complete!: () => void; const completion = new Promise<void>((resolve) => { complete = resolve; }); const t: Turn = { command: c, queue: q, terminal: false, completion, complete, interrupted: false, interrupting: false, timedOut: false, started: false, stderrTail: "", stderrEmitted: false, lastActivityAt: Date.now(), snapshots: new Map(), pendingDelta: "", pendingDeltaBytes: 0 }; s.turn = t;
@@ -192,6 +193,8 @@ export class CodexRunnerProvider implements RunnerProvider {
       const env = { ...this.env };
       if (s.options.home.kind === "path") env.CODEX_HOME = s.options.home.path;
       else delete env.CODEX_HOME;
+      const effortFlag = s.options.effort ? await codexEffortFlag(this.command, env, s.cwd) : undefined;
+      if (t.terminal) { yield* q.iterate(); return; }
       const agentTools = readCodexAgentTools(this.options.dataRoot, s.id, s.workflowAttemptId);
       if (agentTools) Object.assign(env, agentTools.env);
       const codexHome = this.codexHome(s.options);
@@ -207,7 +210,7 @@ export class CodexRunnerProvider implements RunnerProvider {
         ...codexAutoCompactArgs(codexHome, toml, s.options.model, agentTools?.kind, compactConf),
         ...(agentTools?.args ?? []),
       ];
-      const args = resolveSpawnCommand(buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, configArgs, agentTools?.noShell), { env });
+      const args = resolveSpawnCommand(buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, configArgs, agentTools?.noShell, effortFlag), { env });
       let proc: Bun.Subprocess;
       try { proc = Bun.spawn(args, { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32" }); }
       catch { throw fail("PROVIDER_UNAVAILABLE", "无法启动 Codex CLI"); }
@@ -228,7 +231,36 @@ export class CodexRunnerProvider implements RunnerProvider {
   }
   private cleanup(t: Turn) { if (t.temp) { try { rmSync(t.temp, { recursive: true, force: true }); } catch {} t.temp = undefined; } }
   private async stdout(s: Session, t: Turn) { const reader = (t.proc!.stdout as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder("utf-8", { fatal: true }); let buffer = "", bad = 0; try { while (true) { const n = await reader.read(); if (n.done) break; this.touch(t); buffer += decoder.decode(n.value, { stream: true }); if (Buffer.byteLength(buffer) > this.options.maxStdoutBufferBytes) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex stdout 半行超过上限"); let at; while ((at = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, at); buffer = buffer.slice(at + 1); if (!line.trim()) continue; try { const pending = this.frame(s, t, JSON.parse(line)); if (pending) await pending; bad = 0; } catch (e) { if (e instanceof SyntaxError) { this.metrics.invalidLines++; if (++bad >= this.options.maxInvalidLines) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex 连续输出非法 JSON"); } else throw e; } } } buffer += decoder.decode(); if (buffer.trim()) { try { const pending = this.frame(s, t, JSON.parse(buffer)); if (pending) await pending; } catch (e) { if (e instanceof SyntaxError) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex EOF 留下非法半行"); throw e; } } } catch (e) { t.failure = { reason: t.interrupted ? "user_interrupt" : "provider_protocol_error", message: e instanceof Error ? e.message : "stream parse error" }; this.signal(t, "SIGKILL"); } }
-  private async stderr(t: Turn) { try { const reader = (t.proc!.stderr as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder(); while (true) { const n = await reader.read(); if (n.done) break; this.touch(t); t.stderrTail = (t.stderrTail + decoder.decode(n.value, { stream: true })).slice(-this.options.stderrRingBytes); } t.stderrTail = (t.stderrTail + decoder.decode()).slice(-this.options.stderrRingBytes); } catch { this.metrics.droppedFrames++; this.logDrop(t, "stderr-read-error"); } }
+  private async stderr(t: Turn) {
+    const limit = this.options.stderrRingBytes;
+    let skippingTool = false;
+    const append = (chunk: string) => {
+      if (skippingTool) {
+        const newline = chunk.indexOf("\n");
+        if (newline < 0) return;
+        chunk = chunk.slice(newline + 1);
+        skippingTool = false;
+      }
+      let text = t.stderrTail + chunk;
+      if (text.length > limit) {
+        // 超长命令不能只截掉 router 行头，留下的命令片段会被当作独立诊断。
+        const lastLine = text.slice(text.lastIndexOf("\n") + 1);
+        skippingTool = !!lastLine && !stripCodexToolRouter(lastLine);
+        text = stripCodexToolRouter(text).slice(-limit);
+      }
+      t.stderrTail = text;
+    };
+    try {
+      const reader = (t.proc!.stderr as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder();
+      while (true) {
+        const n = await reader.read();
+        if (n.done) break;
+        this.touch(t);
+        append(decoder.decode(n.value, { stream: true }));
+      }
+      append(decoder.decode());
+    } catch { this.metrics.droppedFrames++; this.logDrop(t, "stderr-read-error"); }
+  }
   /** 终态 JSON 帧（stdout）与 stderr 是两条独立管道：高负载下 stdout 可能先于 stderr 读到，
    *  发 terminal 前给 stderr 一段有界排空窗口，既避免丢诊断也不阻塞终态后逗留进程（LINGER_AFTER_DONE）。 */
   private async drainStderr(t: Turn, maxWaitMs: number): Promise<void> {
@@ -294,25 +326,34 @@ export class CodexRunnerProvider implements RunnerProvider {
     }
     this.metrics.droppedFrames++; this.logDrop(t, `unknown-item:${kind}`);
   }
-  private flushStderr(t: Turn, completed = false): void { const tail = stripCodexStdinHint(t.stderrTail); if (!tail.trim() || t.stderrEmitted || t.terminal) return; t.stderrEmitted = true;
+  private flushStderr(t: Turn, completed = false): void {
+    if (t.stderrEmitted || t.terminal) return;
+    const tail = stripCodexStdinHint(t.stderrTail);
+    if (!tail.trim()) return;
+    t.stderrEmitted = true;
+    // stderr 在最终答复后才排空。先隔离工具日志，避免已恢复的拒单被当作上游错误。
+    const stderr = stripCodexToolRouter(tail);
+    const diagnostic = completed ? stripCodexModelRefreshTimeout(stderr) : stderr;
     // 锁冲突要排在最前：它的 stderr 里带 "thread/resume failed"，被裸 `resume` 一匹配就成了
     // resume_not_found，而两者的处置完全相反（找不到→新开会话；被占用→先释放持有者）。
-    const category = /already has an active writer|thread-store conflict/i.test(tail) ? "lock_conflict" : /auth|login|credential|token expired/i.test(tail) ? "auth_expired" : /rate.?limit|429/i.test(tail) ? "rate_limited" : /thread.*not found|rollout.*not found|resume.*not found/i.test(tail) ? "resume_not_found" : "stderr";
-    // 已正常 completed 的轮次：中途工具路由日志（codex_core::tools::router）纯属进程 tracing，模型已继续完成任务，不再发噪声 notice；
-    // 其余未知普通 stderr 降级为 provider_warning（保留诊断可见性，但不伪造成失败红框或翻盘主助手汇报）。
+    const category = /already has an active writer|thread-store conflict/i.test(diagnostic) ? "lock_conflict"
+      : /auth|login|credential|token expired/i.test(diagnostic) ? "auth_expired"
+      : isCodexRateLimit(diagnostic) ? "rate_limited"
+      : /thread.*not found|rollout.*not found|resume.*not found/i.test(diagnostic) ? "resume_not_found" : "stderr";
     if (completed && category === "stderr") {
       // 目前 exec resume 不接受新版标志。仅略去本程序分叉覆盖触发的完整弃用提示，其他诊断照常显示。
       const warnings = t.forkTierOverride
-        ? tail.replace(/^Warning: -c\/--config for service_tier is deprecated\. Use --service-tier <TIER>\.\r?$/gm, "")
-        : tail;
-      const remaining = warnings.replace(CODEX_TOOL_ROUTER_STDERR, "").trim();
+        ? stderr.replace(/^Warning: -c\/--config for service_tier is deprecated\. Use --service-tier <TIER>\.\r?$/gm, "")
+        : stderr;
+      const remaining = warnings.trim();
       if (!remaining) return;
       this.metrics.notices++;
       t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "provider_warning", source: "stderr", message: remaining }) }, "best-effort"));
       return;
     }
     this.metrics.notices++;
-    t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category, source: "stderr", tail }) }, "best-effort")); }
+    t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category, source: "stderr", tail, ...(diagnostic !== tail ? { message: diagnostic } : {}) }) }, "best-effort"));
+  }
   private terminal(t: Turn, type: "completed" | "failed" | "interrupted", reason?: RunnerReasonCode, detail?: Record<string, unknown>) { if (t.terminal) return; this.flushDelta(t); if (detail?.message) { this.metrics.notices++; t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: detail.message }) }, "best-effort")); } t.terminal = true;
     // codex 吐第一行前就被打断（起进程那一两秒点停）：journal 不收 started 之前的 interrupted，会被 Runner 收成 unknown-outcome。
     // 进程已经起了、用户明确打断，结果是确定的：先补一条 started 再落 interrupted

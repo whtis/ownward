@@ -22,7 +22,7 @@ import { recoverStartupLaunches } from "./kernel/sessions/startup-launch-recover
 const PID_FILE = join(DATA, "daemon.pid");
 let stopping = false;
 let stopWorkflows: (() => void) | undefined;
-let stopBoss: (() => void) | undefined;
+let stopPanels: (() => void) | undefined;
 let stopDispatchQueue: (() => void) | undefined;
 
 function acquireLock() {
@@ -41,7 +41,7 @@ function acquireLock() {
     stopping = true;
     stopWorkflows?.();
     stopDispatchQueue?.();
-    stopBoss?.();
+    stopPanels?.();
     markLife("signal(SIGTERM/SIGINT)");
     try {
       const { shiftService } = await import("./shift/service.ts");
@@ -161,7 +161,14 @@ async function main() {
 
   import("./paths.ts").then((m) => m.ensureVault()).catch((e) => log(`ensureVault: ${e}`));
   await import("./plugins/loader.ts").then(async (m) => {
-    const list = await m.loadPlugins();
+    if (!staging && !stopping) {
+      const { startLocalPanelHost } = await import("./plugins/local-panels.ts");
+      stopPanels = startLocalPanelHost({
+        root: m.defaultPluginsRoot(), dataRoot: DATA,
+        notify: text => { void notify(text, { key: "private-plugin", noLark: true }).catch(() => {}); },
+      });
+    }
+    const list = await m.loadPlugins({ force: true });
     const ready = list.filter((p) => p.state === "ready");
     if (ready.length) log(`plugins: 已加载 ${ready.length} 个插件（${ready.map((p) => p.manifest.id).join(", ")}）`);
     if (!staging) await m.syncPluginShifts({ plugins: list });
@@ -352,9 +359,6 @@ async function main() {
       stopWorkflows = () => workflows.stop();
       workflows.start();
     }).catch(e => log(`workflow start failed: ${e}`));
-    void import("./boss/runtime.ts").then(({ startBoss }) => {
-      if (!stopping) stopBoss = startBoss();
-    }).catch(() => log("private scheduler start failed"));
     void import("./today/dispatch-queue.ts").then(({ dispatchQueue }) => {
       if (stopping) return;
       stopDispatchQueue = () => dispatchQueue.stop();

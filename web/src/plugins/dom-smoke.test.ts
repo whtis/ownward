@@ -86,6 +86,11 @@ const VIEWS_FIXTURE = () => ({
   pinned: portfolioPinned ? [{ id: "portfolio", name: "资产总览", shortName: "资产", icon: "wallet" }] : [],
   views: [
     {
+      id: "demo-panel", name: "本机工具", shortName: "工具", origin: "plugin", pluginId: "demo-panel",
+      kind: "iframe", iframeUrl: "/api/plugins/demo-panel/local-panel/", localOnly: true,
+      icon: "layers", enabled: true, pinned: false,
+    },
+    {
       id: "portfolio",
       name: "资产总览",
       shortName: "资产",
@@ -260,6 +265,10 @@ const { win, h, render, act, until, calls } = useDomHarness({
       pluginsRoot: "~/.ownward/plugins",
       plugins: [
         {
+          id: "demo-panel", name: "示例", version: "1", panelTitle: "本机工具", description: "仅本机",
+          state: "ready", enabled: true, tools: [], roles: [], larkPrefixes: [], allowedCommands: [],
+        },
+        {
           id: "ownup",
           name: "Ownup 量化与期权分析",
           version: "2.0.0",
@@ -314,9 +323,19 @@ test("插件中心「已安装」展示渠道/连接器/本地插件与检查器
   expect(ownupRow?.textContent).toContain("2 个 MCP 工具");
   expect(ownupRow?.textContent).not.toContain("~/workspace/private/ownup");
 
+  const open = root.querySelector<HTMLButtonElement>('[data-plugin-id="demo-panel"] button.nx-btn');
+  expect(open?.textContent).toBe("本机工具");
+  expect(root.querySelector("iframe")).toBeNull();
+  await act(async () => { open!.click(); });
+  expect(root.querySelector("iframe")?.getAttribute("src")).toBe("/api/plugins/demo-panel/local-panel/");
+  expect(root.querySelector(".nx-plg-view-head")?.textContent).toContain("固定到左侧栏");
+  expect(root.querySelector(".nx-plg-view-head")?.textContent).not.toContain("编辑定义");
+  const { navigate } = await import("../router.ts");
+  await act(async () => { navigate({ tab: "plugins", item: "installed" }); });
+
   // 点击插件行打开检查器：1024px 空间不足时舞台内浮层，扩至 1440px 宽屏自动升级为右侧停靠列并带可拖拽分割条
   expect(root.querySelector('.nx-split-handle[data-split-pane="pluginsNav"]')).not.toBeNull();
-  await act(async () => { ownupRow!.click(); });
+  await act(async () => { root.querySelector<HTMLElement>('[data-plugin-id="ownup"]')!.click(); });
   const insp = root.querySelector(".nx-plg-insp");
   expect(insp).not.toBeNull();
   expect(root.querySelector(".nx-plg")?.getAttribute("data-insp-mode")).toBe("overlay");

@@ -7,7 +7,7 @@ import { refreshWork } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { AssistantControlRequest, AssistantState, AssistantTurnControl } from "../types.ts";
 import { refreshAssistant } from "./store.ts";
-import { activeTurnHeadline, activeTurnMeta, stepRowVerb } from "./turn-progress.ts";
+import { activeTurnHeadline, activeTurnMeta, queuedTurnLabel, stepRowVerb } from "./turn-progress.ts";
 
 const WAIT_RETRY_MS = 5_000;
 
@@ -24,7 +24,7 @@ export function TurnControls({ state, control, hasDecision }: { state: Assistant
   const waitKey = active?.waiting && stopId !== active.commandId && !hasDecision
     ? `${active.commandId}:${active.sessionId || ""}`
     : "";
-  const activeTickKey = active && (active.startedAt || active.lastEventAt) ? active.commandId : "";
+  const activeTickKey = active?.commandId || queued[0]?.queueId;
   useEffect(() => {
     if (!activeTickKey) return;
     setNow(Date.now());
@@ -75,16 +75,17 @@ export function TurnControls({ state, control, hasDecision }: { state: Assistant
   const meta = active ? activeTurnMeta(active, now, t) : null;
   const metaParts = meta ? [meta.elapsed, meta.steps, meta.heartbeat].filter(Boolean) : [];
   const recentSteps = active?.recentSteps ?? [];
+  const progress = active?.partial || active?.lastProgress;
   return <>
     {active && headline && meta && <div
       class="nx-composer-notice nx-as-turn"
       data-kind="active-turn"
-      data-phase={active.waiting ? "waiting" : active.phase || "starting"}
+      data-phase={active.waiting ? "waiting" : active.runningTools?.length ? "tool" : active.phase || "starting"}
       data-missing-decision={missingDecision ? "true" : undefined}
     >
       <div class="nx-as-turn-row">
-        <span class="nx-composer-notice-text" role="status">
-          <span class="nx-as-turn-head">
+        <span class="nx-composer-notice-text">
+          <span class="nx-as-turn-head" role="status">
             <span class="nx-as-turn-dot" data-state={active.waiting ? "ask" : "run"} aria-hidden="true" />
             <b>{headline.title}</b>
             {headline.detail && <span class="nx-as-turn-detail mono" title={headline.detail}>{headline.detail}</span>}
@@ -94,19 +95,19 @@ export function TurnControls({ state, control, hasDecision }: { state: Assistant
             <span class="nx-as-turn-meta">
               {metaParts.map((part, i) => (
                 <span key={i} class={meta.heartbeatQuiet && part === meta.heartbeat ? "nx-as-turn-quiet" : undefined}>
-                  {i > 0 && <span class="nx-as-turn-sep" aria-hidden="true">·</span>}
+                  {i > 0 && <span class="nx-as-meta-sep" aria-hidden="true">·</span>}
                   {part}
                 </span>
               ))}
               {meta.errors && (
                 <span class="nx-as-turn-err">
-                  {metaParts.length > 0 && <span class="nx-as-turn-sep" aria-hidden="true">·</span>}
+                  {metaParts.length > 0 && <span class="nx-as-meta-sep" aria-hidden="true">·</span>}
                   {meta.errors}
                 </span>
               )}
               {meta.context && (
                 <span class="nx-as-turn-ctx mono">
-                  {(metaParts.length > 0 || meta.errors) && <span class="nx-as-turn-sep" aria-hidden="true">·</span>}
+                  {(metaParts.length > 0 || meta.errors) && <span class="nx-as-meta-sep" aria-hidden="true">·</span>}
                   {meta.context}
                 </span>
               )}
@@ -120,8 +121,8 @@ export function TurnControls({ state, control, hasDecision }: { state: Assistant
             onClick={() => void mutate({ action: "stop", target: active.commandId })}>{t("停止本轮")}</button>
         </span>
       </div>
-      {active.partial && (
-        <div class="nx-as-turn-partial">{active.partial}</div>
+      {progress && (
+        <div class="nx-as-turn-partial" title={progress}>{progress}</div>
       )}
       {recentSteps.length > 0 && (
         <div class="nx-as-turn-trail">
@@ -140,7 +141,7 @@ export function TurnControls({ state, control, hasDecision }: { state: Assistant
             <ul class="nx-as-turn-steps">
               {recentSteps.map((step, i) => (
                 <li key={`${step.at}-${step.tool}-${i}`} class="nx-as-turn-step" data-error={step.error ? "true" : undefined}>
-                  <span class="nx-as-turn-verb">{stepRowVerb(step, t)}</span>
+                  <span class="nx-as-turn-verb" title={step.tool}>{stepRowVerb(step, t)}</span>
                   <span class="nx-as-turn-path mono" title={step.detail || step.tool}>{step.detail || step.tool}</span>
                   {step.error && <span class="nx-as-turn-err">{t("出错")}</span>}
                   <span class="nx-as-turn-time mono">{formatTime(step.at, "time")}</span>
@@ -151,14 +152,23 @@ export function TurnControls({ state, control, hasDecision }: { state: Assistant
         </div>
       )}
     </div>}
-    {queued.map(({ queueId, messageId }) => {
-      const text = state.messages.find((m) => m.id === messageId)?.text.trim();
-      return <div key={queueId} class="nx-composer-notice" data-kind="queued-turn">
-        <span class="nx-composer-notice-text"><b>{t("消息排队中")}</b>{text && <span>{text.length > 80 ? `${text.slice(0, 80)}…` : text}</span>}</span>
-        <button type="button" class="nx-btn sm ghost" disabled={pending}
-          onClick={() => void mutate({ action: "withdraw", target: queueId })}>{t("撤回排队消息")}</button>
-      </div>;
-    })}
+    {queued.length > 0 && <div class="nx-as-queue">
+      {active && !state.breaker && !stalled && <span class="nx-as-queue-hint">{t("本轮结束后自动依次处理")}</span>}
+      <div class="nx-as-queue-list">
+        {queued.map(({ queueId, messageId }) => {
+          const message = state.messages.find((m) => m.id === messageId);
+          const text = message?.text.trim();
+          return <div key={queueId} class="nx-composer-notice" data-kind="queued-turn">
+            <span class="nx-composer-notice-text">
+              <b>{queuedTurnLabel(message?.ts, now, t)}</b>
+              {text && <span title={text}>{text.slice(0, 80)}{text.length > 80 && "…"}</span>}
+            </span>
+            <button type="button" class="nx-btn sm ghost" disabled={pending}
+              onClick={() => void mutate({ action: "withdraw", target: queueId })}>{t("撤回排队消息")}</button>
+          </div>;
+        })}
+      </div>
+    </div>}
     {stalled && <div class="nx-composer-notice" data-kind="stalled-turn">
       <span class="nx-composer-notice-text" role="status">
         <b>{t("有一轮卡在等待结果")}</b>

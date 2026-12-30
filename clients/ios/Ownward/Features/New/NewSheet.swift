@@ -142,6 +142,7 @@ struct DraftView: View {
                     pickerItems: $pickerItems,
                     canSend: !sending,
                     busy: sending,
+                    sendBlocked: client.codexFast.blocksSend((newEngine ?? defaultEngine)?.provider),
                     placeholder: placeholder,
                     onSend: { Task { await send() } },
                     pendingUploads: pendingUploads,
@@ -268,6 +269,7 @@ struct DraftView: View {
     }
 
     private func send() async {
+        guard !client.codexFast.blocksSend((newEngine ?? defaultEngine)?.provider) else { return }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let imgs = pendingImages.map(\.payload)
         let sc = pendingUploads.isEmpty ? nil : uploadScope

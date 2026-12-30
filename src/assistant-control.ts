@@ -9,6 +9,7 @@ import { RunnerClient } from "./runner/client.ts";
 import { RunnerCommandJournal, type RunnerCommandRecord, type RunnerEventRecord } from "./runner/journals.ts";
 import { SessionRepository } from "./sessions/repository.ts";
 import { DATA } from "./util.ts";
+import { getActiveAssistantTools, hasAssistantToolError } from "./assistant-tools.ts";
 
 export type AssistantControlRequest =
   | { action: "stop"; target: string }
@@ -33,6 +34,8 @@ export interface AssistantActiveTurn {
   lastEventAt?: string;
   phase?: AssistantTurnPhase;
   currentTool?: { tool: string; detail?: string };
+  runningTools?: { tool: string; startedAt: string }[];
+  lastProgress?: string;
   stepCount?: number;
   errorCount?: number;
   recentSteps?: AssistantTurnStep[];
@@ -154,28 +157,32 @@ function summarizeActiveProgress(input: {
   let stepCount = 0;
   let errorCount = 0;
   const recentSteps: AssistantTurnStep[] = [];
+  const toolSteps = new Map<string, AssistantTurnStep>();
   let partial = "";
+  let lastProgress = "";
   let model = meta?.model || undefined;
   let effort = meta?.effort || undefined;
   let contextTokens: number | undefined;
 
-  const pushStep = (tool: string, detail: string, at: string, error = false) => {
+  const pushStep = (tool: string, detail: string, at: string, error = false, approval = false, callId?: string) => {
     if (!tool) return;
     const prev = recentSteps[recentSteps.length - 1];
     // 同一工具调用常连续产出 message-completed(tools) 与 approval-requested：2 秒内同名同参数去重，不重复计数
-    if (prev && prev.tool === tool && (prev.detail || "") === detail && Math.abs((Date.parse(at) || 0) - (Date.parse(prev.at) || 0)) <= 2_500) {
+    if (approval && prev && prev.tool === tool && (prev.detail || "") === detail && Math.abs((Date.parse(at) || 0) - (Date.parse(prev.at) || 0)) <= 2_500) {
       if (error && !prev.error) { prev.error = true; errorCount++; }
       return;
     }
     stepCount++;
     if (error) errorCount++;
-    recentSteps.push({ tool, ...(detail ? { detail } : {}), at, ...(error ? { error: true } : {}) });
+    const step = { tool, ...(detail ? { detail } : {}), at, ...(error ? { error: true } : {}) };
+    recentSteps.push(step);
+    if (callId) toolSteps.set(callId, step);
     if (recentSteps.length > RECENT_STEPS_MAX) recentSteps.shift();
   };
 
   for (const row of own) {
-    if (row.at && (!lastEventAt || row.at > lastEventAt)) lastEventAt = row.at;
     if (row.commandId !== active.commandId) continue;
+    if (row.at && (!lastEventAt || row.at > lastEventAt)) lastEventAt = row.at;
     if (row.type === "started" && row.at) {
       startedAt = row.at;
       continue;
@@ -207,7 +214,7 @@ function summarizeActiveProgress(input: {
         const tool = normalizeToolName(body.toolName);
         const detail = summarizeToolDetail(tool, body.input, vaultRoot);
         if (tool) {
-          pushStep(tool, detail, row.at);
+          pushStep(tool, detail, row.at, false, true);
           currentTool = { tool, ...(detail ? { detail } : {}) };
           phase = "tool";
           partial = "";
@@ -219,14 +226,18 @@ function summarizeActiveProgress(input: {
       if (typeof body === "string") {
         if (body.trim()) {
           partial = body.trim().slice(-PARTIAL_MAX);
+          lastProgress = partial;
           phase = "responding";
           currentTool = undefined;
         }
         continue;
       }
       if (typeof body !== "object") continue;
+      if (body.role === "assistant" && typeof body.text === "string" && body.text.trim()) {
+        lastProgress = body.text.trim().slice(-PARTIAL_MAX);
+      }
       if (body.role === "tool" && body.error) {
-        const last = recentSteps[recentSteps.length - 1];
+        const last = toolSteps.get(body.callId) ?? recentSteps[recentSteps.length - 1];
         if (last && !last.error) {
           last.error = true;
           errorCount++;
@@ -239,11 +250,15 @@ function summarizeActiveProgress(input: {
         continue;
       }
       if (body.role === "tool-result" && Array.isArray(body.results)) {
-        const hasErr = body.results.some((r: any) => r?.is_error === true || r?.error === true);
-        if (hasErr) {
-          const last = recentSteps[recentSteps.length - 1];
-          if (last && !last.error) { last.error = true; errorCount++; }
-          else errorCount++;
+        for (const result of body.results) {
+          const step = toolSteps.get(result?.callId);
+          const name = normalizeToolName(result?.name) || step?.tool;
+          if (!result?.is_error && !result?.error && !(name && hasAssistantToolError(name, result?.content))) continue;
+          const failed = step ?? recentSteps.findLast(s => !s.error && (!name || s.tool === name));
+          if (!failed?.error) {
+            errorCount++;
+            if (failed) failed.error = true;
+          }
         }
         currentTool = undefined;
         phase = "thinking";
@@ -267,7 +282,8 @@ function summarizeActiveProgress(input: {
           const detail = kind === "mcp_tool_call"
             ? summarizeToolDetail(tool, item.invocation?.arguments ?? item.arguments ?? item.input, vaultRoot)
             : summarizeToolDetail(tool, item, vaultRoot);
-          const failed = (Number.isFinite(item.exit_code) && item.exit_code !== 0) || item.status === "failed" || item.error === true;
+          const failed = (Number.isFinite(item.exit_code) && item.exit_code !== 0) || item.status === "failed" || !!item.error
+            || (kind === "mcp_tool_call" && hasAssistantToolError(tool, item.result));
           pushStep(tool, detail, row.at, failed);
           currentTool = undefined;
           phase = "thinking";
@@ -281,12 +297,12 @@ function summarizeActiveProgress(input: {
         for (const item of tools) {
           const tool = normalizeToolName(item.name);
           const detail = summarizeToolDetail(tool, item.input, vaultRoot);
-          pushStep(tool, detail, row.at);
+          pushStep(tool, detail, row.at, false, false, item.id);
           currentTool = { tool, ...(detail ? { detail } : {}) };
         }
         phase = "tool";
         partial = "";
-      } else if (typeof body.text === "string" && body.text.trim()) {
+      } else if ((!body.role || body.role === "assistant") && typeof body.text === "string" && body.text.trim()) {
         partial = body.text.trim().slice(-PARTIAL_MAX);
         phase = "responding";
         currentTool = undefined;
@@ -297,12 +313,19 @@ function summarizeActiveProgress(input: {
     }
   }
 
+  const runningTools = waiting ? [] : getActiveAssistantTools(active.sessionId, active.runId, active.commandId);
   if (waiting) phase = "waiting";
+  else if (runningTools.length) {
+    phase = "tool";
+    if (currentTool?.tool !== runningTools[0]!.tool) currentTool = { tool: runningTools[0]!.tool };
+  }
   const cleanPartial = partial.replace(/\s+/g, " ").trim().slice(-PARTIAL_MAX);
   return {
     ...(startedAt ? { startedAt } : {}),
     ...(lastEventAt ? { lastEventAt } : {}),
     phase,
+    ...(runningTools.length ? { runningTools } : {}),
+    ...(lastProgress && phase !== "responding" ? { lastProgress: lastProgress.replace(/\s+/g, " ").trim() } : {}),
     ...(currentTool && phase === "tool" ? { currentTool } : {}),
     ...(stepCount > 0 ? { stepCount } : {}),
     ...(errorCount > 0 ? { errorCount } : {}),

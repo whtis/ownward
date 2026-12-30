@@ -931,6 +931,7 @@ struct WorkItemDetail: Decodable, Sendable, Equatable {
 /// 任务详情只取服务端明确给出的原话题。旧服务没有此字段时不按任务标题或最近聊天猜测。
 struct AssistantThreadOrigin: Decodable, Sendable, Equatable {
     @Defaulted var threadId: String
+    @Defaulted var history: [WorkThreadMsg]
 }
 
 /// GET /api/work/items/:id（src/workbench.ts workItemDetail）：任务 / 线程有 item；as: / pr: 只有 card
@@ -1154,6 +1155,11 @@ struct AssistantCurrentTool: Decodable, Sendable, Equatable, Hashable {
     }
 }
 
+struct AssistantRunningTool: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var tool: String
+    @Defaulted var startedAt: String
+}
+
 struct AssistantActiveTurn: Decodable, Sendable, Equatable, Hashable {
     @Defaulted var commandId: String
     var messageId: String? = nil
@@ -1166,6 +1172,8 @@ struct AssistantActiveTurn: Decodable, Sendable, Equatable, Hashable {
     var stepCount: Int? = nil
     var errorCount: Int? = nil
     @Defaulted var recentSteps: [AssistantTurnStep]
+    @Defaulted var runningTools: [AssistantRunningTool]
+    var lastProgress: String? = nil
     var partial: String? = nil
     var model: String? = nil
     var effort: String? = nil
@@ -1183,6 +1191,8 @@ struct AssistantActiveTurn: Decodable, Sendable, Equatable, Hashable {
         stepCount: Int? = nil,
         errorCount: Int? = nil,
         recentSteps: [AssistantTurnStep] = [],
+        runningTools: [AssistantRunningTool] = [],
+        lastProgress: String? = nil,
         partial: String? = nil,
         model: String? = nil,
         effort: String? = nil,
@@ -1194,6 +1204,8 @@ struct AssistantActiveTurn: Decodable, Sendable, Equatable, Hashable {
         self.startedAt = startedAt; self.lastEventAt = lastEventAt; self.phase = phase
         self.currentTool = currentTool; self.stepCount = stepCount; self.errorCount = errorCount
         _recentSteps = Defaulted(wrappedValue: recentSteps)
+        _runningTools = Defaulted(wrappedValue: runningTools)
+        self.lastProgress = lastProgress
         self.partial = partial; self.model = model; self.effort = effort; self.contextTokens = contextTokens
     }
 }
@@ -1339,6 +1351,8 @@ struct ControlResult: Decodable, Sendable, Equatable {
 
 struct AgentState: Decodable, Sendable, Equatable {
     var forkUnavailableReason: String?
+    var forkGuidePage: String?
+    var codexServiceTier: String?
     var quotaUnavailable: Bool?
     @Defaulted var messages: [DevMsg]
     @Defaulted var turnEnds: [TurnEnd]
@@ -1377,6 +1391,11 @@ struct AgentState: Decodable, Sendable, Equatable {
         messages.contains { $0.role == "system" && $0.name == "delivery-receipt" && $0.receipt?.isActive == true }
     }
     var canInput: Bool { control == "ownward" && operability != "read-only" }
+    var inheritableCodexTier: String? {
+        let p = (providerId?.isEmpty == false ? providerId : nil) ?? backend
+        guard p == "codex", codexServiceTier == "priority" || codexServiceTier == "default" else { return nil }
+        return codexServiceTier
+    }
 }
 
 /// GET /api/usage：各家订阅额度窗口（src/provider-usage.ts）。窗口按各家实际返回：Claude 5h + 周，
@@ -1400,6 +1419,7 @@ struct ProvidersUsage: Decodable, Sendable, Equatable {
     var claude: ProviderUsage?
     var codex: ProviderUsage?
     var agy: ProviderUsage?
+    var quotaGuidePage: String?
     /// 会话是谁的引擎就取谁的额度；codebuddy 之类没有额度源返回 nil
     func usage(for provider: String) -> ProviderUsage? {
         switch provider { case "claude": return claude; case "codex": return codex; case "agy": return agy; default: return nil }

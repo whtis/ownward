@@ -19,7 +19,7 @@ export const SETTINGS_SECTIONS = [
   { id: "assistant", group: "work", label: "主助手", desc: "工作方式、角色记忆、心跳与事件分流" },
   { id: "dispatch", group: "work", label: "派发", desc: "派发默认值、Worktree、卡住巡检与上下文压缩" },
   { id: "labs", group: "work", label: "实验室", desc: "按需开启实验性功能；默认关闭，可随时开关" },
-  { id: "connectors", group: "outside", label: "连接器", desc: "飞书、GitHub 与 BOSS 直聘投递管理" },
+  { id: "connectors", group: "outside", label: "连接器", desc: "飞书、GitHub 的开关与凭据" },
   { id: "vault", group: "outside", label: "知识库", desc: "知识库目录、工作仓库识别与同步" },
   { id: "skills", group: "outside", label: "Skills", desc: "跨引擎符号链接同步与纳管" },
   { id: "system", group: "system", label: "引擎与安全", desc: "引擎开关、启动命令、目录权限与工作台网络" },

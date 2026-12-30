@@ -24,7 +24,7 @@ class App : Application() {
         synchronized(this) {
             cached?.let { (c, client) -> if (c == config) return client }
             cached?.second?.close()
-            val client = OwnwardClient(config.baseUrl, config.token)
+            val client = OwnwardClient(config.baseUrl, config.token, pairedProfile = config.paired)
             cached = config to client
             return client
         }

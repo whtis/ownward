@@ -24,7 +24,7 @@ const indirect: Array<[string, string, string]> = [
   ["org-main", "assistant", "consultTimeoutSec provider"],
   ["compact-policy", "engine", "autoCompact compactAtTokens compactWindowPercent"],
   ["compact-policy", "engine.compactByProvider", "claude agy codex codebuddy"],
-  ["labs", "labs", "rooms"],
+  ["labs", "labs", "rooms draftModelPage sharedInfoPages"],
   ["sources/lark", "connectors.lark", "groupPolicy eventKeys"],
   ["lark-bots", "connectors.lark", "bots"],
   ["connector-config", "connectors.github", "enabled"],

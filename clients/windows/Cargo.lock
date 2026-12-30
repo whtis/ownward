@@ -2464,8 +2464,10 @@ dependencies = [
 
 [[package]]
 name = "ownward-windows"
-version = "4.14.0"
+version = "4.15.0"
 dependencies = [
+ "cookie",
+ "getrandom 0.2.17",
  "png 0.17.16",
  "serde",
  "serde_json",
@@ -2475,6 +2477,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "ureq",
+ "url",
  "windows-sys 0.59.0",
  "winreg 0.52.0",
  "zip",

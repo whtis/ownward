@@ -10,6 +10,8 @@ import { labDisabledMessage } from "./labs.ts";
 export type { ToolCaller } from "./agent-tool-registry.ts";
 import { LOST_AFTER_MS, judgeCommand, realCommandDeps, type CommandDeps, type CommandOutcome } from "./command-report.ts";
 import { appendMcpCall } from "./insights/mcp-log.ts";
+import { callAgentTool, isReadOnlyTool } from "./assistant-tools.ts";
+import { assistantQueueHint } from "./assistant-queue-hint.ts";
 
 export { reportFromCommand, type TurnMsg } from "./command-report.ts";
 
@@ -33,6 +35,7 @@ export interface MainRequest {
   taskId?: string;
   mutationId?: string;
   userMsgId?: string;
+  dispatchDir?: string;
   threadId?: string;
   /** 用户原话中显式提及的 Ownward 分享 token，允许新派发的任务原地更新对应分享页。 */
   shareIds?: string[];
@@ -44,7 +47,7 @@ export interface MainRequest {
   read?: boolean;
 }
 export type LedgerEvent =
-  | { ev: "requested"; id: string; roleId: string; mainTaskId: string; kind: "start" | "continue"; text: string; at: string; taskId?: string; mutationId?: string; userMsgId?: string; threadId?: string; shareIds?: string[]; delegationPurpose?: "work" | "review" | "research" }
+  | { ev: "requested"; id: string; roleId: string; mainTaskId: string; kind: "start" | "continue"; text: string; at: string; taskId?: string; mutationId?: string; userMsgId?: string; dispatchDir?: string; threadId?: string; shareIds?: string[]; delegationPurpose?: "work" | "review" | "research" }
   | { ev: "task"; id: string; taskId: string; mutationId: string; at: string }
   | { ev: "reported"; id: string; outcome: MainOutcome; report: string; truncated?: boolean; title?: string; at: string }
   | { ev: "read"; ids: string[]; at: string }
@@ -320,16 +323,22 @@ export async function handleAgentMcp(req: Request): Promise<Response> {
   const args = params?.arguments && typeof params.arguments === "object" ? params.arguments as Record<string, unknown> : {};
   const startedAt = Date.now();
   try {
-    const result = await tool.handler(caller, args);
+    const { text, ok } = await callAgentTool(caller, tool, args);
     appendMcpCall({
       tool: tool.name,
       callerKind: caller.kind,
       taskId: caller.mainTask.id,
       roleId: caller.mainTask.roleId || "",
-      ok: true,
+      ok,
       durationMs: Date.now() - startedAt,
     });
-    return rpc(id, { content: [{ type: "text", text: JSON.stringify(result) }] });
+    const content = [{ type: "text", text }];
+    if (ok && caller.kind === "org-main" && isReadOnlyTool(tool)) {
+      // 查询结果可以复用，队列提示必须每次重新核对。
+      const hint = await assistantQueueHint(caller);
+      if (hint) content.push({ type: "text", text: hint });
+    }
+    return rpc(id, { content });
   } catch (e: any) {
     appendMcpCall({
       tool: tool.name,

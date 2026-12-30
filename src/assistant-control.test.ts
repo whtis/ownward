@@ -410,3 +410,54 @@ test("paused org-main can withdraw its exact unsent message and drain an old res
     expect(code, stdout + stderr).toBe(0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 15_000);
+
+test("主会话保留最近说明，区分正在调用、连续完成、嵌套失败与待审批", async () => {
+  const { callAgentTool } = await import("./assistant-tools.ts");
+  const events: RunnerEventRecord[] = [];
+  const bodies: unknown[] = [];
+  const add = (body: unknown, type: RunnerEventRecord["type"] = "message-completed", commandId = command.commandId) => {
+    const n = bodies.push(body);
+    events.push({ ...command, commandId, schemaVersion: 1, eventId: "e" + n, sequence: n, at: new Date(now + n).toISOString(),
+      type, payloadRef: String(n), ...(type === "approval-requested" ? { approvalRequestId: "approve" } : {}) });
+  };
+  const view = () => projectAssistantControl({ ...projection, activeIds: new Set([command.commandId]), events, readPayload: e => bodies[Number(e.payloadRef) - 1] }).active;
+  add({ role: "assistant", text: "正在核对会话" });
+  add({ role: "thinking", type: "reasoning", item: { text: "内部推理" } });
+  add({ role: "assistant", text: "其他轮" }, "message-completed", "other");
+  const caller: Parameters<typeof callAgentTool>[0] = { ...command, kind: "org-main", sessionLive: true,
+    mainTask: { id: "main", kind: "org-main" } as import("./agent-tool-registry.ts").ToolCaller["mainTask"] };
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const result = callAgentTool(caller, { name: "clawd_sessions", kinds: ["org-main"], description: "test",
+    inputSchema: { type: "object", properties: {} }, handler: async () => { await pending; return {}; } }, {});
+  try {
+    expect(view()).toMatchObject({ phase: "tool", currentTool: { tool: "clawd_sessions" }, lastProgress: "正在核对会话",
+      runningTools: [{ tool: "clawd_sessions" }], lastEventAt: events[1]!.at });
+    add({ kind: "tool", toolName: "clawd_sessions" }, "approval-requested");
+    expect(view()?.phase).toBe("waiting");
+    expect(view()?.runningTools).toBeUndefined();
+    events.pop();
+  } finally { finish(); await result; }
+  const call = (history: unknown) => ({ role: "tool", type: "mcp_tool_call", item: { tool: "clawd_sessions",
+    result: { content: [{ type: "text", text: JSON.stringify({ history }) }] } } });
+  add(call({ messages: [] }));
+  add(call({ error: "history timeout" }));
+  expect(view()).toMatchObject({ phase: "thinking", stepCount: 2, errorCount: 1, lastProgress: "正在核对会话" });
+  expect(view()?.runningTools).toBeUndefined();
+  expect(JSON.stringify(view())).not.toMatch(/内部推理|其他轮|history timeout/);
+});
+
+test("工具并行返回时将完整历史读取失败记在对应步骤，不因截断猜测错误", () => {
+  const payloads = [
+    { role: "assistant", tools: ["one", "two"].map(id => ({ id, name: "mcp__ownward__clawd_sessions" })) },
+    { role: "tool-result", results: [
+      { name: "mcp__ownward__clawd_sessions", callId: "two", content: '{"history":{"error":' },
+      { name: "mcp__ownward__clawd_sessions", callId: "one", content: '{"history":{"error":"timeout"}}' },
+    ] },
+  ];
+  const events: RunnerEventRecord[] = payloads.map((_, i) => ({ ...command, schemaVersion: 1, eventId: "e" + i, sequence: i + 1,
+    type: "message-completed", at: new Date(now + i).toISOString(), payloadRef: String(i) }));
+  const result = projectAssistantControl({ ...projection, activeIds: new Set([command.commandId]), events, readPayload: e => payloads[Number(e.payloadRef)] });
+  expect(result.active?.errorCount).toBe(1);
+  expect(result.active?.recentSteps?.map(s => !!s.error)).toEqual([true, false]);
+});

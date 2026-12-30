@@ -369,7 +369,7 @@ internal fun ChatInboxScreen(
                 if (!choosing && !withHistory && scope != ChatScope.ROLE) {
                     assistant?.breaker?.let { item("breaker") { AssistantBreakerBanner(it) } }
                     if (controls.isNotEmpty()) item("controls") {
-                        ThreadControls(client, controls, snackbar) { state.refreshAssistant() }
+                        ThreadControls(client, assistant, controls, snackbar) { state.refreshAssistant() }
                     }
                     if (otherConsults.isNotEmpty()) item("consults") {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) { ConsultCard(otherConsults, other = true) }

@@ -6,7 +6,7 @@ import { expandCodexHome } from "../../sessions/provider-home.ts";
 import { codexServiceTier } from "../../codex-catalog.ts";
 import { readInitialHistorySnapshot } from "./initial-history.ts";
 import { RunnerClient, type RunnerWriteGuard } from "../../runner/client.ts";
-import { stripCodexStdinHint } from "../../runner/codex-stderr.ts";
+import { stripCodexModelRefreshTimeout, stripCodexStdinHint, stripCodexToolRouter } from "../../runner/codex-stderr.ts";
 import { cleanMessage } from "../observability/contracts.ts";
 import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { codexMcpOutputParts, contentImageUrls } from "../../runner/agent-images.ts";
@@ -283,16 +283,11 @@ function pendingView(requestId: string | undefined, body: any, at: string): Reco
 /** usage payload 里进 kernel 会话状态 tokens 的键（claude 的 scope/input/output/context/contextWindow + codex 的缓存与推理输出）：其余新字段只进统计台账 */
 const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextTokens", "contextWindow", "cachedInputTokens", "reasoningOutputTokens"] as const;
 export const DEFAULT_MESSAGE_TEXT_LIMIT = 64_000;
-/** 已正常 completed 的轮次里遗留的普通 stderr（如历史 journal 中 Codex 工具路由被策略拒单的 Rust tracing 行）：
- *  降级为温和 warning 并提炼人可读原因，不再挂大红失败框、带重试按钮或把主助手汇报翻盘成「没办成」。 */
-function formatCompletedStderrWarning(raw: string, detail: string): string {
-  if (/codex_core::tools::router:/i.test(raw)) {
-    const rejected = safeNoticeDetail(raw.slice(0, 4000).match(/rejected:\s*([^"`\\]+)/i)?.[1]?.trim() ?? "");
-    return rejected
-      ? `⚠️ Codex 工具执行提示（本轮已完成）：部分命令被安全策略拒绝（${rejected}），模型已改用其他方式继续`
-      : "⚠️ Codex 工具执行提示（本轮已完成）：中途有命令被策略拒绝或执行失败，模型已改用其他方式继续";
-  }
-  return `⚠️ stderr 诊断（本轮已完成）：${detail}`;
+function formatCodexToolWarning(raw: string): string {
+  const rejected = safeNoticeDetail(raw.slice(0, 4000).match(/rejected:\s*([^"`\\]+)/i)?.[1]?.trim() ?? "");
+  return rejected
+    ? `⚠️ Codex 工具执行提示：部分命令被安全策略拒绝（${rejected}）`
+    : "⚠️ Codex 工具执行提示：中途有命令被拒绝或执行失败。";
 }
 
 // Codex 会先发 error.message，再在 turn.failed 里用 error: { message } 重发。
@@ -689,8 +684,16 @@ export class RunnerAgentStateProjector {
     if (!body || typeof body !== "object" || typeof body.category !== "string") return;
     // 旧 Runner 已把启动提示写进 journal。按原始行处理，避免截断或合并空白后误删真正的诊断。
     let diagnostic = noticeDiagnostic(body);
-    if (this.session.providerId === "codex" && body.source === "stderr" && (body.category === "provider_warning" || body.category === "stderr")) {
-      const remaining = stripCodexStdinHint(diagnostic);
+    if (this.session.providerId === "codex" && body.source === "stderr") {
+      // 失败轮保留原始工具日志供排查，旧 Runner 也可能给它打了限流标签。纯工具日志不能解释退出原因。
+      const withoutTools = stripCodexToolRouter(diagnostic);
+      if (withoutTools !== diagnostic && !withoutTools.trim()) {
+        this.messages.push({ role: "system", name: "warning", text: formatCodexToolWarning(diagnostic), ts: at });
+        return;
+      }
+      // Codex 仅在 turn.completed 后把普通 stderr 标为 provider_warning。失败轮和结构化错误照实显示。
+      const stderr = stripCodexStdinHint(withoutTools);
+      const remaining = body.category === "provider_warning" ? stripCodexModelRefreshTimeout(stderr) : stderr;
       if (remaining !== diagnostic && !remaining.trim()) return;
       diagnostic = remaining;
     }
@@ -754,7 +757,7 @@ export class RunnerAgentStateProjector {
     this.lastNotice = { msg, commandId };
     if (body.category === "stderr" && commandId) {
       const list = this.turnStderr.get(commandId) ?? [];
-      list.push({ msg, detail: formatCompletedStderrWarning(diagnostic, detail) });
+      list.push({ msg, detail: /codex_core::tools::router:/i.test(diagnostic) ? formatCodexToolWarning(diagnostic) : `⚠️ stderr 诊断（本轮已完成）：${detail}` });
       this.turnStderr.set(commandId, list);
     }
   }

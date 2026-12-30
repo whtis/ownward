@@ -92,11 +92,43 @@ enum DevMessagesResult: Sendable {
     case updated(AgentState, String?)
 }
 
+/// 探测、目录和对比页必须由已选择的地址直接提供。
+private final class DirectRequestDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 final class OwnwardClient: Sendable {
     let base: String          // 无尾斜杠
     let token: String
     private let session: URLSession
     private let streamSession: URLSession
+    private let draftPageSession: URLSession
+    private let lifecycleLock = NSLock()
+    private nonisolated(unsafe) var closed = false
+    private nonisolated(unsafe) var activeStreamTasks: [UUID: Task<Void, Never>] = [:]
+
+    var isClosed: Bool {
+        lifecycleLock.withLock { closed }
+    }
+
+    private func ensureOpen() throws {
+        if isClosed { throw URLError(.cancelled) }
+    }
+
+    private func registerStreamTask(_ id: UUID, task: Task<Void, Never>) -> Bool {
+        lifecycleLock.withLock {
+            guard !closed else { return false }
+            activeStreamTasks[id] = task
+            return true
+        }
+    }
+
+    private func removeStreamTask(_ id: UUID) {
+        lifecycleLock.withLock { _ = activeStreamTasks.removeValue(forKey: id) }
+    }
 
     init?(baseURL: String, token: String) {
         let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,6 +140,7 @@ final class OwnwardClient: Sendable {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 60
+        cfg.urlCredentialStorage = nil
         cfg.httpCookieStorage = nil       // 鉴权只走 Bearer，不让服务端 302 下发的 cookie 干扰
         session = URLSession(configuration: cfg)
         // 聊天 NDJSON 流：首 token 可能等很久，单次读超时拉到 10 分钟，整条回复 1 小时
@@ -116,12 +149,36 @@ final class OwnwardClient: Sendable {
         scfg.timeoutIntervalForResource = 3600
         scfg.httpCookieStorage = nil
         streamSession = URLSession(configuration: scfg)
+        let direct = URLSessionConfiguration.ephemeral
+        direct.httpCookieStorage = nil
+        direct.urlCredentialStorage = nil
+        direct.urlCache = nil
+        direct.timeoutIntervalForResource = 12
+        draftPageSession = URLSession(configuration: direct, delegate: DirectRequestDelegate(), delegateQueue: nil)
     }
 
-    /// 切换设备或断开连接时主动取消全部在途请求与长连接 SSE
+    /// 切换设备或断开连接时主动取消全部在途请求与长连接 SSE。
+    /// 不在此处立即 invalidateAndCancel()：并发收尾中的 SwiftUI Task 若在失效瞬间创建新任务会触发 CFNetwork ObjC 异常崩溃；
+    /// 统一先置 closed 并取消全部在途任务，等 OwnwardClient 引用归零进入 deinit 再释放 URLSession。
     func close() {
+        let tasksToCancel = lifecycleLock.withLock { () -> [Task<Void, Never>] in
+            closed = true
+            let all = Array(activeStreamTasks.values)
+            activeStreamTasks.removeAll()
+            return all
+        }
+        tasksToCancel.forEach { $0.cancel() }
+        for s in [session, streamSession, draftPageSession] {
+            s.getAllTasks { tasks in
+                tasks.forEach { $0.cancel() }
+            }
+        }
+    }
+
+    deinit {
         session.invalidateAndCancel()
         streamSession.invalidateAndCancel()
+        draftPageSession.invalidateAndCancel()
     }
 
     // MARK: - 底层
@@ -154,13 +211,18 @@ final class OwnwardClient: Sendable {
         }
     }
 
-    private func exec(_ req: URLRequest) async throws -> Data {
-        let (data, resp) = try await session.data(for: req)
+    private func exec(_ req: URLRequest, direct: Bool = false) async throws -> Data {
+        try ensureOpen()
+        var request = req
+        if direct { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        let (data, resp) = try await session.data(for: request, delegate: direct ? DirectRequestDelegate() : nil)
+        try ensureOpen()
         guard let http = resp as? HTTPURLResponse else { throw ApiError(code: -1, message: "无效响应") }
         guard (200..<300).contains(http.statusCode) else {
             let errorCode = (try? JSONDecoder().decode(ErrorCodeBody.self, from: data))?.errorCode
             throw ApiError(code: http.statusCode, message: failMessage(code: http.statusCode, body: data), errorCode: errorCode, body: data)
         }
+        if direct && (http.statusCode != 200 || http.url != req.url) { throw URLError(.badServerResponse) }
         return data
     }
 
@@ -199,7 +261,37 @@ final class OwnwardClient: Sendable {
 
     // MARK: - 连接检查
 
-    func state() async throws -> StateSnapshot { try await get("/api/state") }
+    func state() async throws -> StateSnapshot {
+        try decode(await exec(makeRequest("/api/state"), direct: true))
+    }
+
+    /// StateSnapshot 允许旧主机缺字段，配对时不能把空对象当作连接成功。
+    func probeState() async throws -> StateSnapshot {
+        let result = try await state()
+        guard result.pid > 0, !result.now.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw URLError(.badServerResponse)
+        }
+        return result
+    }
+
+    func hostPageBytes(url: URL) async throws -> (URL, URLSession.AsyncBytes, URLResponse) {
+        try ensureOpen()
+        // 历史连接时间不能证明配对仍有效，取页前用当前连接再次确认主机状态。
+        _ = try await probeState()
+        try Task.checkCancellation()
+        try ensureOpen()
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (bytes, response) = try await draftPageSession.bytes(for: request)
+        try ensureOpen()
+        return (url, bytes, response)
+    }
+
+    func draftPageBytes() async throws -> (URL, URLSession.AsyncBytes, URLResponse) {
+        guard let url = DraftModelPage.endpoint(self) else { throw URLError(.badURL) }
+        return try await hostPageBytes(url: url)
+    }
 
     // MARK: - 今日（与 web today/store.ts 同批接口）
 
@@ -292,10 +384,12 @@ final class OwnwardClient: Sendable {
 
     /// 条件轮询：带 If-None-Match，命中 304 免传输与解码
     func devMessagesIfChanged(id: String, tail: Int? = nil, etag: String? = nil) async throws -> DevMessagesResult {
+        try ensureOpen()
         var req = makeRequest("/api/dev/messages?id=" + Self.enc(id) + (tail.map { "&tail=\($0)" } ?? ""))
         req.cachePolicy = .reloadIgnoringLocalCacheData
         if let etag, !etag.isEmpty { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         let (data, resp) = try await session.data(for: req)
+        try ensureOpen()
         guard let http = resp as? HTTPURLResponse else { throw ApiError(code: -1, message: tr("无效响应", "Invalid response")) }
         if http.statusCode == 304 { return .notModified }
         guard (200..<300).contains(http.statusCode) else {
@@ -339,7 +433,16 @@ final class OwnwardClient: Sendable {
         try await get("/api/dev/repo/diff?id=" + Self.enc(id) + "&turn=" + Self.enc(turn))
     }
     func devInterrupt(id: String) async throws -> OkMsg { try await post("/api/dev/interrupt", ["id": .string(id)]) }
-    func devFork(id: String) async throws -> DispatchResult { try await post("/api/dev/fork", ["id": .string(id)]) }
+    static func devForkBody(id: String, inheritCodexServiceTier: String? = nil) -> [String: JSONValue] {
+        var body: [String: JSONValue] = ["id": .string(id)]
+        if let tier = inheritCodexServiceTier, tier == "priority" || tier == "default" {
+            body["inheritCodexServiceTier"] = .string(tier)
+        }
+        return body
+    }
+    func devFork(id: String, inheritCodexServiceTier: String? = nil) async throws -> DispatchResult {
+        try await post("/api/dev/fork", Self.devForkBody(id: id, inheritCodexServiceTier: inheritCodexServiceTier))
+    }
 
     /// 跨引擎接力或同引擎重配：保留历史，下一轮使用新的 provider/model/effort。
     /// 旧 Run 结果未知时服务端回 errorCode=SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED，
@@ -696,9 +799,10 @@ final class OwnwardClient: Sendable {
             catch { return .failure(error) }
         }()
         async let publicTask: AppRelease? = {
+            guard !self.isClosed else { return nil }
             var req = URLRequest(url: Self.publicIOSReleaseURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            guard let (data, resp) = try? await self.session.data(for: req),
+            guard let (data, resp) = try? await self.session.data(for: req), !self.isClosed,
                   let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let parsed = try? JSONDecoder().decode(AppRelease.self, from: data),
                   parsed.ok, parsed.versionCode > 0, !parsed.versionName.isEmpty else {
@@ -735,10 +839,12 @@ final class OwnwardClient: Sendable {
     nonisolated(unsafe) private static let imageCache = NSCache<NSURL, NSData>()
 
     func imageData(_ url: URL) async throws -> Data {
+        try ensureOpen()
         if let hit = Self.imageCache.object(forKey: url as NSURL) { return hit as Data }
         var req = URLRequest(url: url)
         if let (k, v) = authHeader { req.setValue(v, forHTTPHeaderField: k) }
         let (data, resp) = try await session.data(for: req)
+        try ensureOpen()
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ApiError(code: (resp as? HTTPURLResponse)?.statusCode ?? -1, message: "图片加载失败")
         }
@@ -755,17 +861,21 @@ final class OwnwardClient: Sendable {
 
     func events() -> AsyncThrowingStream<SSEEvent, Error> {
         let req = makeRequest("/api/events", method: "GET")
-        let session = streamSession
         return AsyncThrowingStream { continuation in
-            let task = Task {
+            let tokenId = UUID()
+            let task = Task { [weak self] in
+                defer { self?.removeStreamTask(tokenId) }
                 do {
-                    let (bytes, resp) = try await session.bytes(for: req)
+                    guard let self else { throw URLError(.cancelled) }
+                    try self.ensureOpen()
+                    let (bytes, resp) = try await self.streamSession.bytes(for: req)
+                    try self.ensureOpen()
                     guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                         throw ApiError(code: (resp as? HTTPURLResponse)?.statusCode ?? -1, message: "SSE 连接失败")
                     }
                     var parser = SSELineParser()
                     for try await line in bytes.lines {
-                        if Task.isCancelled { break }
+                        if Task.isCancelled || self.isClosed { break }
                         if let ev = parser.feed(line) { continuation.yield(ev) }
                     }
                     continuation.finish()
@@ -773,7 +883,15 @@ final class OwnwardClient: Sendable {
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            if !registerStreamTask(tokenId, task: task) {
+                task.cancel()
+                continuation.finish(throwing: URLError(.cancelled))
+                return
+            }
+            continuation.onTermination = { [weak self] _ in
+                task.cancel()
+                self?.removeStreamTask(tokenId)
+            }
         }
     }
 
@@ -848,7 +966,7 @@ final class OwnwardClient: Sendable {
     }
 
     func providerCatalogRaw() async throws -> JSONValue {
-        try await get("/api/providers/catalog")
+        try decode(await exec(makeRequest("/api/providers/catalog"), direct: true))
     }
 
     func providerCatalogModels() async throws -> [String: [String]] {
@@ -913,11 +1031,13 @@ extension OwnwardClient {
     func uploadLibraryFile(_ copy: LibraryCopy, from start: Int64,
                            progress: @MainActor @Sendable (Int64, Int64) -> Void) async throws -> LibraryFile {
         try await copy.upload(from: start, send: { [self] offset, size, bytes in
+            try ensureOpen()
             var req = makeRequest("\(Self.libraryPath)/\(copy.id)?offset=\(offset)", method: "POST", body: bytes)
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.setValue(pathSegment(copy.name), forHTTPHeaderField: "X-File-Name")
             req.setValue(String(size), forHTTPHeaderField: "X-File-Size")
             let (data, response) = try await streamSession.data(for: req, delegate: LibraryRequestDelegate())
+            try ensureOpen()
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             guard (200..<300).contains(code) else { throw ApiError(code: code, message: failMessage(code: code, body: data)) }
             return try decode(data)
@@ -925,11 +1045,13 @@ extension OwnwardClient {
     }
 
     func downloadLibraryFile(_ file: LibraryFile, preview: Bool) async throws -> LibraryCopy {
+        try ensureOpen()
         guard UUID(uuidString: file.id) != nil else { throw URLError(.badServerResponse) }
         let action = preview ? "preview" : "download"
         var req = makeRequest("\(Self.libraryPath)/\(file.id)/\(action)")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         let (location, response) = try await streamSession.download(for: req, delegate: LibraryRequestDelegate())
+        try ensureOpen()
         defer { try? FileManager.default.removeItem(at: location) }
         let code = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard code == 200 else {

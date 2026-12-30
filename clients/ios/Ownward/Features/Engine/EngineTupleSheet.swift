@@ -35,7 +35,12 @@ struct EngineTupleSheet: View {
     let client: OwnwardClient
     let mode: EngineSheetMode
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppSettings.self) private var settings
 
+    @State private var canCompare = false
+    @State private var comparing = false
+    @State private var canShowCapabilities = false
+    @State private var showingCapabilities = false
     @State private var provider: String = ""
     @State private var model: String = ""
     @State private var effort: String = ""
@@ -226,7 +231,22 @@ struct EngineTupleSheet: View {
                         // 2. Model 选择
                         let models = modelsFor(provider)
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(tr("2. 模型 (Model)", "2. Model")).font(.owLabel).foregroundStyle(OW.textDim)
+                            HStack {
+                                Text(tr("2. 模型 (Model)", "2. Model")).font(.owLabel).foregroundStyle(OW.textDim)
+                                Spacer()
+                                if canShowCapabilities, settings.canUseDraftPage(client) {
+                                    Button { showingCapabilities = true } label: {
+                                        Text(tr("能力详情", "Capabilities"))
+                                            .font(.owLabel).frame(minHeight: 44).contentShape(Rectangle())
+                                    }
+                                }
+                                if isDraft, provider == "codex", canCompare, settings.canUseDraftPage(client) {
+                                    Button { comparing = true } label: {
+                                        Text(tr("对比模型（试用）", "Compare models (pilot)"))
+                                            .font(.owLabel).frame(minHeight: 44).contentShape(Rectangle())
+                                    }
+                                }
+                            }
                             VStack(spacing: 0) {
                                 ForEach(models, id: \.self) { m in
                                     modelOptionRow(value: m, label: displayNameFor(provider, model: m))
@@ -289,6 +309,21 @@ struct EngineTupleSheet: View {
             }
         }
         .presentationBackground(OW.bg)
+        .sheet(isPresented: $comparing) {
+            DraftModelComparison(client: client, models: catalogModels["codex"] ?? []) { slug in
+                guard isDraft, provider == "codex", canCompare, settings.canUseDraftPage(client),
+                      catalogModels["codex"]?.contains(slug) == true else { return }
+                selectModel(slug)
+            }
+        }
+        .sheet(isPresented: $showingCapabilities) {
+            HostInfoSheet(
+                client: client,
+                kind: .modelCapabilities,
+                provider: provider,
+                title: tr("模型能力详情", "Model capabilities")
+            )
+        }
         .task { await bootstrap() }
     }
 
@@ -301,18 +336,22 @@ struct EngineTupleSheet: View {
             : tr("切换引擎并接力", "Switch engine & relay")
     }
 
+    private func selectModel(_ value: String) {
+        Haptics.selection()
+        confirmUnknown = false
+        errorMsg = nil
+        model = value
+        let allowed = effortsFor(provider, model: value)
+        if effort.isEmpty || !allowed.contains(effort) {
+            effort = knownDefaultEffortFor(provider, model: value)
+        }
+    }
+
     @ViewBuilder
     private func modelOptionRow(value: String, label: String) -> some View {
         let selected = model == value
         Button {
-            Haptics.selection()
-            confirmUnknown = false
-            errorMsg = nil
-            model = value
-            let allowed = effortsFor(provider, model: value)
-            if effort.isEmpty || !allowed.contains(effort) {
-                effort = knownDefaultEffortFor(provider, model: value)
-            }
+            selectModel(value)
         } label: {
             HStack {
                 Text(label).font(.owBodyS).foregroundStyle(selected ? OW.accent : OW.text).lineLimit(1)
@@ -385,6 +424,7 @@ struct EngineTupleSheet: View {
         }
 
         if let raw = try? await client.providerCatalogRaw(), case .object(let root) = raw {
+            guard !Task.isCancelled, settings.client === client else { return }
             if case .object(let en) = root["enabled"] {
                 for (k, v) in en {
                     if case .bool(let b) = v { enabledProviders[k] = b }
@@ -447,6 +487,8 @@ struct EngineTupleSheet: View {
                     }
                 }
                 catalogModels["codex"] = slugs
+                canCompare = isDraft && !slugs.isEmpty && enabledProviders["codex"] != false
+                    && root["draftModelPage"] == .string("v1") && settings.canUseDraftPage(client)
                 catalogDisplayNames["codex"] = names
                 if !defs.isEmpty { modelDefaultEffortsByProvider["codex"] = defs }
                 if let dm = cdx["defaultModel"]?.stringValue, !dm.isEmpty {
@@ -463,6 +505,11 @@ struct EngineTupleSheet: View {
                     if let ce = cd["effort"]?.stringValue, !ce.isEmpty { catalogCliDefaultEfforts["codex"] = ce }
                 }
             }
+            if case .object(let info) = root["sharedInfoPages"] {
+                canShowCapabilities = info["modelCapabilities"] == .string("v1") && settings.canUseDraftPage(client)
+            } else {
+                canShowCapabilities = false
+            }
             catalogLoaded = true
             if providerSwitched && !provider.isEmpty {
                 if model.isEmpty { model = preferredDefaultModelFor(provider) }
@@ -474,7 +521,7 @@ struct EngineTupleSheet: View {
     }
 
     private func applySelection() async {
-        guard !saving else { return }
+        guard !saving, settings.client === client else { return }
         saving = true
         defer { saving = false }
         errorMsg = nil

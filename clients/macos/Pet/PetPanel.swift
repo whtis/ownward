@@ -5,12 +5,13 @@ import QuartzCore
 
 @MainActor
 final class PetCanvasView: NSView {
-    var renderer: PetRenderer
+    let renderer: PetRenderer
     var state: PetState = .idle {
         didSet {
             if oldValue != state {
                 applyStateVisuals()
                 applyAnimationsIfVisible()
+                if state == .failed { playFailure() }
             }
         }
     }
@@ -45,9 +46,8 @@ final class PetCanvasView: NSView {
     private let badgeBgLayer = CAShapeLayer()
     private let badgeTextLayer = CATextLayer()
 
-    // 仅在 SpriteSheet 模式下启用切帧定时器；默认 Cutout 模式完全不启定时器（0% CPU 唤醒）
-    private var spriteTimer: Timer?
-    private let startTime = ProcessInfo.processInfo.systemUptime
+    // 一次性唤醒只用来随机安排下一段动作。逐帧切换交给 Core Animation。
+    private var nextAction: Timer?
     private var animating = false
 
     private var hovered = false {
@@ -71,6 +71,10 @@ final class PetCanvasView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(motionPreferenceChanged(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+        )
         setupLayers()
         layoutLayers()
         applyStateVisuals()
@@ -96,9 +100,7 @@ final class PetCanvasView: NSView {
         spriteLayer.anchorPoint = CGPoint(x: 0.5, y: 0.0)
         spriteLayer.contentsGravity = .resizeAspect
         spriteLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        if renderer.usesGPUAnimations {
-            spriteLayer.contents = renderer.bakedSpriteImage
-        }
+        spriteLayer.contents = renderer.bakedSpriteImage
         root.addSublayer(spriteLayer)
 
         sleepyLayer.string = "z"
@@ -261,47 +263,88 @@ final class PetCanvasView: NSView {
 
     func stopAnimating() {
         animating = false
-        spriteTimer?.invalidate()
-        spriteTimer = nil
-        clearLayerAnimations()
+        applyAnimationsIfVisible()
         hideHoverTooltip()
     }
 
-    private func clearLayerAnimations() {
-        spriteLayer.removeAllAnimations()
+    private var allowsAnimation: Bool {
+        animating && !isHidden && window?.isVisible == true && connected &&
+            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    func playBell() {
+        guard allowsAnimation, let clip = renderer.clips["bell"] else { return }
+        spriteLayer.removeAnimation(forKey: "action")
+        spriteLayer.removeAnimation(forKey: "shake")
+        spriteLayer.add(clip.animation(looping: false), forKey: "bell")
+    }
+
+    // 手动预览不等下一次随机动作。切回实时模式时也要撤掉残留的演示。
+    func previewAction(_ demo: PetState?) {
+        spriteLayer.removeAnimation(forKey: "bell")
+        spriteLayer.removeAnimation(forKey: "action")
+        spriteLayer.removeAnimation(forKey: "shake")
+        guard allowsAnimation, let demo else { return }
+        switch demo {
+        case .waiting, .review:
+            playBell()
+        case .failed:
+            playFailure()
+        case .idle, .running:
+            guard let clip = renderer.clips[demo == .running ? "work" : "blink"] else { return }
+            spriteLayer.add(clip.animation(looping: false), forKey: "action")
+            nextAction?.invalidate()
+            scheduleAction(first: false)
+        }
+    }
+
+    private func scheduleAction(first: Bool) {
+        let working = state == .running
+        guard let clip = renderer.clips[working ? "work" : "blink"] else { return }
+        let delay = working ? (first ? 1.2 : Double.random(in: 3...5)) : Double.random(in: 5...12)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.allowsAnimation else { return }
+                if self.spriteLayer.animation(forKey: "bell") == nil {
+                    self.spriteLayer.add(clip.animation(looping: false), forKey: "action")
+                }
+                self.scheduleAction(first: false)
+            }
+        }
+        timer.tolerance = 0.15
+        nextAction = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func motionPreferenceChanged(_ notification: Notification) {
+        applyAnimationsIfVisible()
+    }
+
+    private func applyAnimationsIfVisible() {
+        nextAction?.invalidate()
+        nextAction = nil
+        let active = allowsAnimation
+        // 按铃是一次独立事件。期间状态、角标和尺寸照常更新，结束时自然落回最新状态。
+        for key in spriteLayer.animationKeys() ?? [] where !active || key != "bell" {
+            spriteLayer.removeAnimation(forKey: key)
+        }
         shadowLayer.removeAllAnimations()
         haloLayer.removeAllAnimations()
         sleepyLayer.removeAllAnimations()
         badgePulseLayer.removeAllAnimations()
         sleepyLayer.opacity = 0
-    }
+        guard active else { return }
 
-    private func applyAnimationsIfVisible() {
-        spriteTimer?.invalidate()
-        spriteTimer = nil
-        clearLayerAnimations()
-
-        guard animating, !isHidden, window?.isVisible == true else { return }
-
-        // SpriteSheet 模式：回退到轻量帧步进
-        if !renderer.usesGPUAnimations {
-            let fps = max(4.0, min(20.0, renderer.preferredFPS(for: state)))
-            let interval = 1.0 / fps
-            let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    let elapsed = ProcessInfo.processInfo.systemUptime - self.startTime
-                    self.spriteLayer.contents = self.renderer.spriteFrame(for: self.state, elapsed: elapsed)
-                }
+        updateBadgePulseAnimation()
+        if renderer.loopsByState {
+            if let clip = renderer.clips[state.rawValue] ?? renderer.clips["idle"] {
+                spriteLayer.add(clip.animation(looping: true), forKey: "loop")
             }
-            t.tolerance = interval * 0.25
-            RunLoop.main.add(t, forMode: .common)
-            spriteTimer = t
             return
         }
+        scheduleAction(first: true)
 
-        // Cutout 模式：100% CoreAnimation GPU 合成，零定时器唤醒
-        let basePos = spriteLayer.position
+        // 轻微的整体动作保持原来的底部锚点，和短帧动画分开。
         let ease = CAMediaTimingFunction(name: .easeInEaseOut)
 
         switch state {
@@ -333,89 +376,46 @@ final class PetCanvasView: NSView {
             }
 
         case .running:
-            let tilt = CABasicAnimation(keyPath: "transform.rotation.z")
-            tilt.fromValue = -0.042; tilt.toValue = 0.042
-            tilt.duration = 0.68; tilt.autoreverses = true; tilt.repeatCount = .infinity; tilt.timingFunction = ease
-
-            let bob = CABasicAnimation(keyPath: "position.y")
-            bob.fromValue = basePos.y; bob.toValue = basePos.y + 3.0
-            bob.duration = 0.34; bob.autoreverses = true; bob.repeatCount = .infinity; bob.timingFunction = ease
-
-            spriteLayer.add(tilt, forKey: "run.tilt")
-            spriteLayer.add(bob, forKey: "run.bob")
+            let lean = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+            lean.values = [0, -0.032, -0.032, 0, 0]
+            lean.keyTimes = [0, 0.16, 0.38, 0.54, 1]
+            lean.duration = 4.0
+            lean.repeatCount = .infinity
+            spriteLayer.add(lean, forKey: "run.lean")
 
             let haloPulse = CABasicAnimation(keyPath: "opacity")
             haloPulse.fromValue = 0.20; haloPulse.toValue = 0.44
-            haloPulse.duration = 0.68; haloPulse.autoreverses = true; haloPulse.repeatCount = .infinity
+            haloPulse.duration = 0.85; haloPulse.autoreverses = true; haloPulse.repeatCount = .infinity
             haloLayer.add(haloPulse, forKey: "run.halo")
 
-        case .waiting:
-            // 每 2.4s 克制轻跳两下，中间平稳等待
-            let hopY = CAKeyframeAnimation(keyPath: "position.y")
-            hopY.values = [basePos.y, basePos.y + 10.0, basePos.y, basePos.y + 6.5, basePos.y, basePos.y]
-            hopY.keyTimes = [0.0, 0.08, 0.16, 0.24, 0.32, 1.0]
-            hopY.duration = 2.4; hopY.repeatCount = .infinity
-
-            let hopSY = CAKeyframeAnimation(keyPath: "transform.scale.y")
-            hopSY.values = [1.0, 1.045, 0.985, 1.03, 1.0, 1.0]
-            hopSY.keyTimes = [0.0, 0.08, 0.16, 0.24, 0.32, 1.0]
-            hopSY.duration = 2.4; hopSY.repeatCount = .infinity
-
-            let hopRot = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            hopRot.values = [0.0, 0.036, 0.0, -0.028, 0.0, 0.0]
-            hopRot.keyTimes = [0.0, 0.08, 0.16, 0.24, 0.32, 1.0]
-            hopRot.duration = 2.4; hopRot.repeatCount = .infinity
-
-            spriteLayer.add(hopY, forKey: "wait.y")
-            spriteLayer.add(hopSY, forKey: "wait.sy")
-            spriteLayer.add(hopRot, forKey: "wait.rot")
-
-            let shScale = CAKeyframeAnimation(keyPath: "transform.scale")
-            shScale.values = [1.0, 0.78, 1.0, 0.86, 1.0, 1.0]
-            shScale.keyTimes = [0.0, 0.08, 0.16, 0.24, 0.32, 1.0]
-            shScale.duration = 2.4; shScale.repeatCount = .infinity
-            shadowLayer.add(shScale, forKey: "wait.shadow")
-
-            let haloPulse = CABasicAnimation(keyPath: "opacity")
-            haloPulse.fromValue = 0.28; haloPulse.toValue = 0.68
-            haloPulse.duration = 0.9; haloPulse.autoreverses = true; haloPulse.repeatCount = .infinity
-            haloLayer.add(haloPulse, forKey: "wait.halo")
-
-        case .review:
-            let nodY = CAKeyframeAnimation(keyPath: "position.y")
-            nodY.values = [basePos.y, basePos.y + 3.2, basePos.y, basePos.y]
-            nodY.keyTimes = [0.0, 0.10, 0.20, 1.0]
-            nodY.duration = 3.0; nodY.repeatCount = .infinity
-
-            let nodRot = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            nodRot.values = [0.0, 0.032, 0.0, 0.0]
-            nodRot.keyTimes = [0.0, 0.10, 0.20, 1.0]
-            nodRot.duration = 3.0; nodRot.repeatCount = .infinity
-
-            spriteLayer.add(nodY, forKey: "rev.y")
-            spriteLayer.add(nodRot, forKey: "rev.rot")
+        case .waiting, .review:
+            // 提醒只敲一次，之后安静等候，待处理数量仍由独立角标表达。
+            if state == .waiting {
+                let tilt = CABasicAnimation(keyPath: "transform.rotation.z")
+                tilt.fromValue = 0; tilt.toValue = 0.048
+                tilt.duration = 2.1; tilt.autoreverses = true; tilt.repeatCount = .infinity; tilt.timingFunction = ease
+                spriteLayer.add(tilt, forKey: "wait.tilt")
+            }
 
         case .failed:
-            let shakeX = CAKeyframeAnimation(keyPath: "position.x")
-            shakeX.values = [basePos.x, basePos.x - 3.6, basePos.x + 3.4, basePos.x - 2.2, basePos.x + 1.4, basePos.x, basePos.x]
-            shakeX.keyTimes = [0.0, 0.03, 0.06, 0.09, 0.12, 0.15, 1.0]
-            shakeX.duration = 3.2; shakeX.repeatCount = .infinity
-
-            let shakeRot = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            shakeRot.values = [0.0, -0.042, 0.04, -0.025, 0.015, 0.0, 0.0]
-            shakeRot.keyTimes = [0.0, 0.03, 0.06, 0.09, 0.12, 0.15, 1.0]
-            shakeRot.duration = 3.2; shakeRot.repeatCount = .infinity
-
-            spriteLayer.add(shakeX, forKey: "fail.x")
-            spriteLayer.add(shakeRot, forKey: "fail.rot")
+            break
         }
+    }
 
-        updateBadgePulseAnimation()
+    private func playFailure() {
+        guard allowsAnimation, !renderer.loopsByState, spriteLayer.animation(forKey: "bell") == nil else { return }
+        if let clip = renderer.clips["droop"] {
+            spriteLayer.add(clip.animation(looping: false), forKey: "action")
+        }
+        let shake = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        shake.values = [0, -0.042, 0.04, -0.025, 0.015, 0]
+        shake.duration = 0.48
+        spriteLayer.add(shake, forKey: "shake")
     }
 
     private func updateBadgePulseAnimation() {
         badgePulseLayer.removeAllAnimations()
-        guard animating, state == .waiting, !badgeContainer.isHidden else {
+        guard allowsAnimation, state == .waiting, !badgeContainer.isHidden else {
             badgePulseLayer.opacity = 0
             return
         }
@@ -450,7 +450,8 @@ final class PetCanvasView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
-        return renderer.hitTest(point: local, in: bounds, hasBadge: badgeText != nil || !connected) ? self : nil
+        let sprite = spriteLayer.presentation() ?? spriteLayer
+        return renderer.hitTest(point: local, in: bounds, hasBadge: !badgeContainer.isHidden, sprite: sprite) ? self : nil
     }
 
     override func mouseEntered(with event: NSEvent) { hovered = true }

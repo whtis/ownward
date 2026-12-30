@@ -89,6 +89,7 @@ const POINTER_LABELS: Record<string, string> = {
   "/approval/precheck/timeoutSec": "审批预审超时（秒）",
   "/assistant/lark/enabled": "飞书私聊转给主助手",
   "/assistant/lark/workflowDraftRoleId": "需求草稿的项目 Owner ID（留空关闭）",
+  "/assistant/lark/workIntakeBotId": "接收同事工作私聊的主助手机器人 ID（留空关闭）",
   "/assistant/lark/workflowDraftBotId": "需求草稿的主助手机器人 ID（留空关闭）",
   "/providers/claude-code/enabled": "启用 Claude Code",
   "/providers/codex/enabled": "启用 Codex",
@@ -193,6 +194,8 @@ const POINTER_LABELS: Record<string, string> = {
   "/providers/pi/defaultModel": "pi 默认模型",
   "/providers/pi/defaultEffort": "pi 默认思考深度",
   "/connectors/lark/eventKeys": "订阅的事件",
+  "/labs/draftModelPage": "草稿模型对比",
+  "/labs/sharedInfoPages": "共享只读详情页",
   "/labs/rooms": "启用协作室（实验室）",
 };
 export const groupLabel = (key: string) => { const seg = key.split("/").pop()!; return GROUP_KEY_NAMES[key] || GROUP_NAMES[seg] || seg; };

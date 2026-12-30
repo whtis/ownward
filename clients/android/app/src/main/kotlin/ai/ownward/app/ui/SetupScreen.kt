@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,10 +56,10 @@ fun SetupScreen(
 ) {
     var name by rememberSaveable { mutableStateOf("") }
     var url by rememberSaveable { mutableStateOf("") }
-    var token by rememberSaveable { mutableStateOf("") }
-    var testing by rememberSaveable { mutableStateOf(false) }
-    var switchingId by rememberSaveable { mutableStateOf<String?>(null) }
-    var error by rememberSaveable { mutableStateOf<String?>(null) }
+    var token by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf(false) }
+    var switchingId by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     Column(
@@ -138,7 +139,15 @@ fun SetupScreen(
                             }
                             IconButton(
                                 enabled = !testing && switchingId == null,
-                                onClick = { scope.launch { settings.deleteDevice(profile.id) } },
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            settings.deleteDevice(profile.id)
+                                        } catch (e: ServerProfileException.SecureStorage) {
+                                            error = e.message
+                                        }
+                                    }
+                                },
                             ) {
                                 Icon(
                                     Icons.Outlined.Delete,
@@ -196,15 +205,20 @@ fun SetupScreen(
                     error = ServerProfileException.InvalidUrl().message
                     return@Button
                 }
+                val enteredToken = token.trim()
+                val probeToken = enteredToken.ifEmpty {
+                    val same = savedProfiles.firstOrNull { ServerProfilesLogic.sameUrl(it.baseUrl, normalized) }
+                    same?.let { savedTokens[it.id] }.orEmpty()
+                }
                 testing = true; error = null
                 scope.launch {
-                    val probe = OwnwardClient(normalized, token.trim())
+                    val probe = OwnwardClient(normalized, probeToken)
                     try {
                         val st = probe.state()
                         val resolvedName = name.trim().ifEmpty { st.hostName.orEmpty() }
                         settings.addOrUpdateDevice(
                             baseUrl = normalized,
-                            token = token,
+                            token = enteredToken,
                             name = resolvedName,
                             activate = true,
                         )

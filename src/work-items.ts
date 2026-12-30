@@ -60,6 +60,7 @@ export interface WorkItem {
   reason: string;
   /** 等你批准 / 答复的项数（runnerState.pending 的计数） */
   pending: number;
+  queuedCount?: number;
   /** 留给 P1.1 的 Decision：这张卡在等哪几个决定。这一版不填 */
   decisionIds?: string[];
   nodes: WorkNode[];
@@ -497,6 +498,30 @@ export interface AssistantThreadOrigin {
   title: string;
   headline: string;
   siblings: AssistantThreadSibling[];
+  history?: { role: "user" | "assistant"; text: string; ts: string }[];
+}
+
+// 只有单任务接手时才把发起前的对话接到执行流上。按发起轮截断，而非按回执时间：
+// 派发期间用户可能已经排了下一句。这里只做给本人看的文本投影，不写进执行输入或分享。
+function handoffHistory(group: WorkAssistantGroup, taskId: string, taskText?: string) {
+  const at = group.turns.findIndex(turn => turn.items.some(m =>
+    (m.dispatch?.taskId === taskId && m.dispatch.mode === "new") || m.roleProposal?.taskId === taskId));
+  if (at < 0 || !group.turns[at]?.user || group.turns[at]?.user?.delivery) return [];
+  const rows: NonNullable<AssistantThreadOrigin["history"]> = [];
+  const push = (m: WorkAssistantMsg) => {
+    if (m.delivery || m.error || m.report || m.reportFor || m.dispatch || m.roleProposal || m.ask || m.askUser || m.divider) return;
+    const text = m.text.trim();
+    if (!text || (m.role !== "user" && m.role !== "assistant")) return;
+    rows.push({ role: m.role, text: text.length > 1600 ? text.slice(0, 1600) + "…" : text, ts: m.ts });
+  };
+  for (const turn of group.turns.slice(0, at)) {
+    if (turn.user?.delivery) continue;
+    if (turn.user) push(turn.user);
+    turn.items.forEach(push);
+  }
+  const trigger = group.turns[at]!.user!;
+  if (trigger.text.trim() !== taskText?.trim()) push(trigger);
+  return rows.slice(-10);
 }
 
 /** 反查任务所属的主对话事卡及同卡兄弟派发任务（供详情页回跳主对话事卡与兄弟切换） */
@@ -545,12 +570,14 @@ export function assistantThreadOrigin(
       ...(failed ? { failed: true as const } : {}),
     });
   }
+  const history = siblingIds.length === 1 ? handoffHistory(matched, taskId, byTask.get(taskId)?.task) : [];
   return {
     id: `as:${matched.key}`,
     threadId: matched.key,
     title,
     headline,
     siblings,
+    ...(history.length ? { history } : {}),
   };
 }
 
@@ -768,6 +795,7 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
   // 以及派发了 ≥ 2 个独立任务的多派发父事卡（保留 as:<key> 作为父行收口子任务，单任务派发维持扁平）
   if (st) {
     const resolved = new Set(st.resolvedAsks || []);
+    const queued = new Set(st.control?.queued?.map(q => q.messageId));
     for (const g of assistantGroups(st)) {
       if (!isAssistantGroupAnchored(g)) continue;
       const id = `as:${g.key}`;
@@ -815,12 +843,14 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
         : g.items.filter((m) => !m.error && (m.text?.trim() || m.report) && (wm <= 0 || (Date.parse(m.ts || "") || 0) > wm)).length;
       const rawTitle = assistantGroupRawTitle(g);
       const startedAt = g.user?.ts || g.items[0]?.ts || g.lastTs;
+      const queuedCount = queued.size ? g.turns.filter(t => queued.has(t.key)).length : 0;
       const it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] } = {
         id, kind: "ask", fromAssistant: true, title: oneLine(rawTitle, 90), headline: workHeadline("ask", rawTitle), who: { roleName: "Ownward", project: "" }, pending: 0, lastAt, startedAt,
         conclusion: firstPara(reply?.text), links: { sessionId: "" },
         nodes: [{ label: "判断", state: state.key === "run" ? "running" : state.key === "bad" ? "failed" : state.key === "ask" || state.key === "warn" ? "waiting" : "done" }],
         column: "done", reason: "", acts: ["seen"],
         ...(askUnreadCount > 0 ? { unreadCount: askUnreadCount } : {}),
+        ...(queuedCount > 0 ? { queuedCount } : {}),
       };
       const seenIt = !manual && seenAt(id, ownLastAt);
       if (state.key === "run") Object.assign(it, { column: "running", reason: state.label, acts: [] });
@@ -1268,6 +1298,19 @@ async function sources(now: number) {
     catch (e) { log(`work-items: 读不出 ${r.id} 的消息（${e instanceof Error ? e.message : e}），按一会话一卡`); return row; }
   });
   const st = assistantState(undefined, DATA, undefined, (messages, busy) => workAssistantAnchors(messages, busy, rows, store, now)) as WorkAssistantState;
+  if (st.busy?.length && !st.breaker) {
+    const { SessionInputQueueStore } = await import("./kernel/sessions/input-queue.ts");
+    const orgs = new Set(tasksAll.filter(t => t.kind === "org-main" && !t.orgRetired).map(t => t.id));
+    const pending = new Set(st.busy);
+    try {
+      const queued = new SessionInputQueueStore(DATA).queuedSoloIds().flatMap(q => {
+        if (!orgs.has(q.taskId) || !q.clientMutationId.startsWith("assistant:")) return [];
+        const messageId = q.clientMutationId.slice("assistant:".length);
+        return pending.has(messageId) ? [{ messageId }] : [];
+      });
+      if (queued.length) st.control = { queued };
+    } catch { /* 读队列失败时保留已有在途状态 */ }
+  }
   const archivedAsCount = assistantGroups(st).filter((g) => {
     if (!isAssistantGroupAnchored(g) || g.items.some((m) => m.dispatch)) return false;
     const archIso = st.archivedThreads?.[g.key];
@@ -1763,7 +1806,7 @@ export function setWorkBroadcaster(fn: (payload: WorkItemsFrame) => void, active
 export async function workInputsSignature(root = DATA, now = Date.now()): Promise<string> {
   const st = (f: string) => { try { const x = statSync(f); return `${x.size}:${x.mtimeMs}`; } catch { return "-"; } };
   const { kernelSessionsFile } = await import("./storage/layout.ts");
-  const files = [join(root, "runner", "events.jsonl"), join(root, "runner", "commands.jsonl"), join(root, "kernel", "decisions.jsonl"), join(root, "tasks.json"),
+  const files = [join(root, "session-input-queue.json"), join(root, "runner", "events.jsonl"), join(root, "runner", "commands.jsonl"), join(root, "kernel", "decisions.jsonl"), join(root, "tasks.json"),
     join(root, "assistant", "thread.jsonl"), join(root, "assistant", "archived.json"), join(root, "roles", "main-requests.jsonl"), join(root, "rooms", "index.json"), join(root, "rooms", "delivery-jobs.json"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), join(root, "pinned-sessions.json"), kernelSessionsFile(root),
     // legacy 会话文件 / codex 元数据都是原子写（临时文件 + rename），目录 mtime 跟着变
     join(root, "tasks")];

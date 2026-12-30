@@ -2,6 +2,13 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.15.0] — 2026-12-30
+
+- **Switch Codex default Fast directly in the composer and inherit tiers on fork** across Web, iOS, and Android. Toggle the default Fast tier beside the model selector without leaving your conversation, and choose whether a forked Codex session keeps its parent service tier or follows the default setting.
+- **Scroll long conversations smoothly and follow handoffs in Main chat.** Segment-level windowing in Web keeps 2,400+ message sessions under 1,200 DOM nodes and within the 60 fps scroll budget while preserving reading anchors and search jumps. Main chat also continues existing matters on demand, showing live tool elapsed time, queue duration, and read-only handoff context.
+- **Harden multi-device pairing and remote origin isolation** across Windows, macOS, iOS, and Android. Changing a host address now requires fresh credentials and isolated session storage, Windows restricts bridge permissions per window and origin, iOS safely tears down active streams when switching servers, and Android prewarms WebView off the main thread.
+- **Preview opt-in host-served model comparison and guide pages** in **Settings → Labs** (`labs.draftModelPage` and `labs.sharedInfoPages`) across Web, iOS, and Android for draft Codex model comparison, subscription quota details, live CLI model capabilities, and session fork rules, alongside Codex × Antigravity dual-engine cross-review and CLI effort capability detection.
+
 ## [4.14.0] — 2026-12-29
 
 - **Manage multiple conversations** on desktop, mobile Web, iOS and Android. Archive eligible sessions, mark selected ordinary results as read, or compare selected summaries in a draft you review before sending. Pending requests stay open.

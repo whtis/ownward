@@ -65,15 +65,16 @@ final class TaskSessionStore {
     var forkBlockReason: String? {
         guard let state else { return tr("会话加载中", "Loading session") }
         if sending { return tr("消息发送中", "Sending message") }
+        if client.codexFast.blocksSend(state.sessionProvider) { return tr("正在保存 Fast 设置", "Saving Fast settings") }
         return forkUnavailableMessage(state, taskKind: detail?.item?.kind)
     }
 
-    func fork() async -> String? {
+    func fork(inheritCodexServiceTier: String? = nil) async -> String? {
         guard !forking, forkBlockReason == nil else { return nil }
         forking = true
         defer { forking = false }
         do {
-            let result = try await client.devFork(id: taskId)
+            let result = try await client.devFork(id: taskId, inheritCodexServiceTier: inheritCodexServiceTier)
             let next = try result.forkedTaskID(from: taskId)
             Haptics.success()
             return next
@@ -357,6 +358,7 @@ final class TaskSessionStore {
     var pollInterval: Duration { (state?.isRunning == true || state?.hasActiveDeliveryReceipt == true) ? .milliseconds(2500) : .seconds(8) }
 
     func send(text: String, images: [OutImage], uploadScope: String? = nil, fileNames: [String] = [], retryOptId: String? = nil, quote: MessageQuote? = nil) async -> Bool {
+        guard !client.codexFast.blocksSend(state?.sessionProvider) else { return false }
         let cmid = retryOptId ?? "m-\(UUID().uuidString.lowercased())"
         // 引用发送期间保留输入框中的原文、选区和附件，避免失败后的重试行丢失引用。
         if quote == nil {
@@ -386,6 +388,7 @@ final class TaskSessionStore {
     }
 
     func sendAskAnswer(_ text: String) async -> Bool {
+        guard !client.codexFast.blocksSend(state?.sessionProvider) else { return false }
         do {
             _ = try await client.devSend(id: taskId, text: text, images: [])
             manualUnreadGuarded = false
@@ -619,10 +622,12 @@ struct TaskDetailView: View {
     @State private var sheetTab: SessionSheetTab?
     @State private var sheetTurnStart: Int?
     @State private var showEngineSheet = false
+    @State private var showForkGuide = false
     @State private var confirmFork = false
     @State private var visit = 0
     @State private var forkNotice: ActionToast?
     @Environment(\.scenePhase) private var phase
+    @Environment(AppSettings.self) private var settings
     @State private var activePendingId: String?
     @FocusState private var focused: Bool
     @Environment(ApprovalCenter.self) private var approvalCenter
@@ -641,6 +646,23 @@ struct TaskDetailView: View {
     private var running: Bool { state?.isRunning ?? false }
     private var forkBlockReason: String? {
         uploadingCount > 0 ? tr("附件上传中", "Uploading attachments") : store.forkBlockReason
+    }
+    private var forkGuideProvider: String? {
+        guard let p = state?.sessionProvider, HostInfoKind.forkGuide.allows(provider: p) else { return nil }
+        return p
+    }
+    private func performFork(inheritTier: String? = nil) {
+        let current = visit
+        Task {
+            guard let id = await store.fork(inheritCodexServiceTier: inheritTier) else { return }
+            if current == visit, phase == .active, !Task.isCancelled {
+                openTask(id)
+            } else {
+                forkNotice = ActionToast(message: tr("已分叉", "Chat forked"), actionLabel: tr("打开新会话", "Open new chat")) {
+                    openTask(id)
+                }
+            }
+        }
     }
     private var pendingList: [PendingPerm] {
         mergeTaskPending(sessionPending: state?.pending ?? [], decisions: approvalCenter.decisions + store.pendingSignoffs, taskId: taskId)
@@ -714,6 +736,11 @@ struct TaskDetailView: View {
                                    systemImage: "arrow.triangle.branch") { confirmFork = true }
                                 .disabled(store.forking)
                         }
+                        if state?.forkGuidePage == "v1", settings.canUseDraftPage(client) {
+                            Button(tr("分叉说明", "Fork guide"), systemImage: "doc.text.magnifyingglass") {
+                                showForkGuide = true
+                            }
+                        }
                         if let card = store.detail?.card {
                             if canQuickMarkSeen(card) {
                                 Button(tr("标为已读", "Mark as read"), systemImage: "envelope.open") {
@@ -741,23 +768,39 @@ struct TaskDetailView: View {
             }
             .alert(tr("分叉到新会话？", "Fork into a new chat?"), isPresented: $confirmFork) {
                 Button(tr("取消", "Cancel"), role: .cancel) {}
-                Button(tr("分叉", "Fork")) {
-                    let current = visit
-                    Task {
-                        guard let id = await store.fork() else { return }
-                        if current == visit, phase == .active, !Task.isCancelled {
-                            openTask(id)
-                        } else {
-                            forkNotice = ActionToast(message: tr("已分叉", "Chat forked"), actionLabel: tr("打开新会话", "Open new chat")) {
-                                openTask(id)
-                            }
-                        }
+                if let tier = state?.inheritableCodexTier {
+                    Button(tr("按默认设置分叉", "Fork with default tier")) {
+                        performFork(inheritTier: nil)
                     }
+                    .disabled(store.forking || forkBlockReason != nil)
+                    Button(tier == "priority" ? tr("沿用 Fast 档位分叉", "Fork & keep Fast tier") : tr("沿用标准档位分叉", "Fork & keep Standard tier")) {
+                        performFork(inheritTier: tier)
+                    }
+                    .disabled(store.forking || forkBlockReason != nil)
+                } else {
+                    Button(tr("分叉", "Fork")) {
+                        performFork(inheritTier: nil)
+                    }
+                    .disabled(store.forking || forkBlockReason != nil)
                 }
-                .disabled(store.forking || forkBlockReason != nil)
             } message: {
-                Text(tr("新会话保留上下文，与原会话共用工作目录。两边的文件改动会互相影响。草稿留在这里，分叉不会自动发送消息。",
-                        "The new chat keeps the context and shares the working directory. File changes affect both chats. Your draft stays here. No message will be sent."))
+                if state?.inheritableCodexTier == "priority" {
+                    Text(tr("新会话保留上下文，与原会话共用工作目录。两边的文件改动会互相影响。草稿留在这里，分叉不会自动发送消息。沿用 Fast 可能增加用量。",
+                            "The new chat keeps the context and shares the working directory. File changes affect both chats. Your draft stays here. No message will be sent. Keeping Fast may use more quota."))
+                } else {
+                    Text(tr("新会话保留上下文，与原会话共用工作目录。两边的文件改动会互相影响。草稿留在这里，分叉不会自动发送消息。",
+                            "The new chat keeps the context and shares the working directory. File changes affect both chats. Your draft stays here. No message will be sent."))
+                }
+            }
+            .sheet(isPresented: $showForkGuide) {
+                HostInfoSheet(
+                    client: client,
+                    kind: .forkGuide,
+                    provider: forkGuideProvider,
+                    tier: state?.inheritableCodexTier,
+                    title: tr("会话分叉说明", "Session Fork Guide")
+                )
+                .presentationDetents([.medium, .large])
             }
             .sheet(item: Binding(
                 get: { sheetTab.map { SheetToken(tab: $0) } },
@@ -944,6 +987,17 @@ struct TaskDetailView: View {
             .padding(.horizontal, 8).padding(.bottom, 4)
         } else {
             VStack(spacing: 0) {
+                if state?.sessionProvider == "codex" {
+                    HStack(spacing: 6) {
+                        Button { showEngineSheet = true } label: {
+                            Label(state?.quotaEngine?.pickerLabel ?? "Codex", systemImage: "cpu")
+                                .font(.owLabelS).lineLimit(1)
+                        }.buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
+                        CodexFastButton(client: client, engine: state?.quotaEngine)
+                        Spacer(minLength: 0)
+                    }.padding(.horizontal, 16)
+                    CodexFastMessage(client: client)
+                }
                 QuotaButton(engine: state?.quotaEngine, snapshot: store.quota, timezone: store.timezone, verifiedSession: true)
                     .padding(.horizontal, 16)
                 ComposerBar(
@@ -952,6 +1006,7 @@ struct TaskDetailView: View {
                     pickerItems: $pickerItems,
                     canSend: !store.sending && (state?.canInput ?? false),
                     busy: store.sending,
+                    sendBlocked: client.codexFast.blocksSend(state?.sessionProvider),
                     running: running,
                     queued: state?.queued ?? [],
                     onCancelQueued: { q in Task { await store.cancelQueued(q) } },
@@ -997,6 +1052,9 @@ struct TaskDetailView: View {
             scrollToBottomTrigger: store.scrollToBottomTrigger,
             restoreAnchor: store.restoreAnchor
         ) {
+            if let origin = store.detail?.assistantThread, !origin.threadId.isEmpty, !origin.history.isEmpty {
+                AssistantOriginHistory(origin: origin).id("origin-" + origin.threadId)
+            }
             if omitted > 0 {
                 Button { Task { await store.loadEarlier() } } label: {
                     Text(tr("加载更早的 \(String(omitted)) 条", "Load \(String(omitted)) earlier")).caption()
@@ -1152,6 +1210,7 @@ struct TaskDetailView: View {
     }
 
     private func send() async {
+        guard !client.codexFast.blocksSend(state?.sessionProvider) else { return }
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = pendingImages
         let files = pendingUploads.map(\.name)
@@ -1175,6 +1234,28 @@ struct TaskDetailView: View {
 }
 
 // MARK: - 主流专用组件
+
+private struct AssistantOriginHistory: View {
+    let origin: AssistantThreadOrigin
+
+    var body: some View {
+        let count = origin.history.count
+        DisclosureGroup {
+            ForEach(Array(origin.history.enumerated()), id: \.offset) { _, message in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(message.role == "user" ? tr("我", "Me") : tr("主助手", "Assistant"))
+                        .font(.owLabelS).foregroundStyle(OW.textDim)
+                    Text(verbatim: message.text).font(.owBodyS).textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+            }
+        } label: {
+            Text(tr("派发前的对话（\(count) 条）", "Before dispatch (\(count))")).font(.owLabel)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+}
 
 private struct MainMsgRowView: View {
     let msg: DevMsg

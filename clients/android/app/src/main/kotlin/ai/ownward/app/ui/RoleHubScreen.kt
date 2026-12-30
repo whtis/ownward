@@ -203,6 +203,8 @@ fun RoleHubScreen(
         }
     }
     val defaultEngine = engineState?.roleDefault(detail?.role)
+    val fast = rememberCodexFast(client)
+    val fastEngine = if (effectiveCont) bound else newEngine ?: defaultEngine
     val defaultEngineLabel = defaultEngine?.pickerLabel
     val quota = rememberQuota(
         client, if (effectiveCont) bound else newEngine ?: defaultEngine, engineState?.timezone,
@@ -219,6 +221,7 @@ fun RoleHubScreen(
     }
 
     fun submit() {
+        if (client.codexFast.state.value.blocksSend(fastEngine?.provider)) return
         val trimmed = input.trim()
         val imgs = pendingImages.map { it.second }
         val sc = uploadScope?.takeIf { pendingUploads.isNotEmpty() }
@@ -349,12 +352,19 @@ fun RoleHubScreen(
                 }
                 OwnwardComposer(
                     quota = quota,
+                    tools = {
+                        if (fastEngine?.provider == "codex") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(fastEngine.model.ifBlank { "Codex" }, modifier = Modifier.weight(1f), maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                            CodexFastButton(client, fast, fastEngine.model, !sending) { snackbar.showSnackbar(it) }
+                        }
+                    },
                     input = input,
                     onInput = { input = it },
                     pendingImages = pendingImages,
                     onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it.first == uri } },
                     onPickImages = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    canSend = !sending,
+                    canSend = !sending && !fast.blocksSend(fastEngine?.provider),
                     busy = sending,
                     placeholder = if (effectiveCont) tr("继续在当前会话跟 $roleName 说…", "Continue chatting with $roleName…")
                     else tr("派新事项给 $roleName…", "Dispatch new work to $roleName…"),

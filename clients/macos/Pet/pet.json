@@ -2,39 +2,31 @@
   "schemaVersion": 1,
   "id": "achai-shopkeeper",
   "name": "阿柴掌柜",
-  "description": "Ownward 看店柴犬掌柜阿柴（MVP 透明剪影 + 原生微动效，预留 Sprite Sheet 协议扩展位）",
+  "description": "眨眼动耳、低头扫视、抬爪按铃和垂耳轻摇，动作间隙使用原始透明剪影。",
   "mode": "cutout",
   "asset": "achai-cutout.png",
-  "canvas": {
-    "width": 512,
-    "height": 512
-  },
-  "states": {
-    "idle": {
-      "fps": 9,
-      "motion": "breathe",
-      "label": "看店中"
-    },
-    "running": {
-      "fps": 15,
-      "motion": "work",
-      "label": "办理中"
-    },
-    "waiting": {
-      "fps": 20,
-      "motion": "hop",
-      "label": "等你拍板"
-    },
-    "review": {
-      "fps": 12,
-      "motion": "nod",
-      "label": "有结果待看"
-    },
-    "failed": {
-      "fps": 18,
-      "motion": "shake",
-      "label": "有事项出错"
+  "canvas": { "width": 512, "height": 512 },
+  "spritesheet": {
+    "image": "achai-actions.png",
+    "frameWidth": 272,
+    "frameHeight": 272,
+    "rows": {
+      "blink": {
+        "row": 0, "frames": 5, "fps": 18,
+        "sequence": [0, 1, 2, 2, 1, 0, 0, 3, 4, 3, 0]
+      },
+      "work": {
+        "row": 1, "frames": 8, "fps": 14,
+        "sequence": [0, 1, 2, 3, 3, 3, 3, 2, 4, 5, 6, 6, 6, 6, 5, 7, 0]
+      },
+      "bell": {
+        "row": 2, "frames": 11, "fps": 16,
+        "sequence": [0, 1, 2, 3, 4, 4, 4, 3, 5, 6, 6, 7, 8, 9, 10, 0]
+      },
+      "droop": {
+        "row": 3, "frames": 7, "fps": 14,
+        "sequence": [0, 1, 2, 3, 4, 4, 4, 4, 3, 5, 6, 1, 0]
+      }
     }
-  },
-  "spritesheet": null
+  }
 }

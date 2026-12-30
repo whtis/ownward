@@ -38,6 +38,15 @@ struct ForkAndQuotaTests {
             let result = try decode(DispatchResult.self, json)
             #expect(throws: ApiError.self) { try result.forkedTaskID(from: "source") }
         }
+        #expect(OwnwardClient.devForkBody(id: "t1") == ["id": .string("t1")])
+        #expect(OwnwardClient.devForkBody(id: "t1", inheritCodexServiceTier: "priority") == ["id": .string("t1"), "inheritCodexServiceTier": .string("priority")])
+        #expect(OwnwardClient.devForkBody(id: "t1", inheritCodexServiceTier: "default") == ["id": .string("t1"), "inheritCodexServiceTier": .string("default")])
+        #expect(OwnwardClient.devForkBody(id: "t1", inheritCodexServiceTier: "fast") == ["id": .string("t1")])
+        let fastCodex = try decode(AgentState.self, #"{"providerId":"codex","codexServiceTier":"priority","forkGuidePage":"v1"}"#)
+        #expect(fastCodex.inheritableCodexTier == "priority")
+        #expect(fastCodex.forkGuidePage == "v1")
+        let claudeWithTier = try decode(AgentState.self, #"{"providerId":"claude","codexServiceTier":"priority"}"#)
+        #expect(claudeWithTier.inheritableCodexTier == nil)
     }
 
     @Test func quotaUsesCurrentProviderOnly() throws {

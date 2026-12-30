@@ -400,6 +400,18 @@ html[data-wp] .nx-rc-quick-wrap { background: transparent; }
 }
 
 .nx-tier-badge { flex: none; font: 600 11.5px/1.3 var(--font-ui); color: var(--text-primary); }
+.nx-fast-toggle { flex: none; gap: 4px; min-height: 28px; padding: 2px 7px; color: var(--text-secondary); background: var(--surface-3); border: 1px solid var(--border-default); cursor: pointer; }
+.nx-fast-toggle[aria-checked="true"], button.nx-fast-toggle[aria-checked="true"]:hover:not(:disabled) { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.nx-fast-toggle:hover:not(:disabled) { border-color: var(--accent); }
+.nx-fast-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.nx-fast-toggle:disabled { cursor: default; opacity: .6; }
+.nx-fast-toggle svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.nx-fast-state { width: 10px; text-align: center; }
+.nx-composer-models { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
+.nx-composer-bar .nx-composer-models > .nx-pop-anchor { flex: 0 1 auto; min-width: 0; }
+@media (max-width: 759px), (pointer: coarse) {
+  .nx-fast-toggle { min-height: 44px; }
+}
 .nx-etp-tier { border-top: 1px solid var(--border-subtle); padding-top: 4px; font-size: 12.5px; color: var(--text-secondary); }
 .nx-etp-tier > span { display: block; padding: 4px 8px; overflow-wrap: anywhere; }
 .nx-etp-tier .nx-etp-relay-btn { width: 100%; justify-content: space-between; }

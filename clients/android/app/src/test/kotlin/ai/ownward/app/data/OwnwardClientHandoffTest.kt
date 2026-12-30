@@ -36,6 +36,15 @@ class OwnwardClientHandoffTest {
         server.enqueue(MockResponse().setResponseCode(400).setBody("""{"ok":false,"msg":"分叉未启用"}"""))
         assertEquals("分叉未启用", runCatching { client.devFork("old-task") }.exceptionOrNull()?.message)
         assertEquals(6, server.requestCount)
+        repeat(5) { server.takeRequest() }
+
+        server.enqueue(MockResponse().setBody("""{"ok":true,"task":{"id":"priority-task"}}"""))
+        assertEquals("priority-task", client.devFork("old-task", "priority"))
+        assertEquals("""{"id":"old-task","inheritCodexServiceTier":"priority"}""", server.takeRequest().body.readUtf8())
+
+        server.enqueue(MockResponse().setBody("""{"ok":true,"task":{"id":"default-task"}}"""))
+        assertEquals("default-task", client.devFork("old-task", "invalid-tier"))
+        assertEquals("""{"id":"old-task"}""", server.takeRequest().body.readUtf8())
     }
 
     @Test fun handoffPostsProviderAndManualReason() = runBlocking {

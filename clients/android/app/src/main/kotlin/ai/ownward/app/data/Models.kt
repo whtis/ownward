@@ -637,7 +637,10 @@ data class WorkItemView(
 )
 
 @Serializable
-data class AssistantThreadOrigin(val threadId: String = "")
+data class AssistantThreadOrigin(
+    val threadId: String = "",
+    val history: List<WorkThreadMsg> = emptyList(),
+)
 
 /** GET /api/work/items/:id（契约 WorkItemDetailResponse）：任务 / 线程有 item；as: / pr: 只有 card */
 @Serializable
@@ -740,6 +743,12 @@ data class AssistantCurrentTool(
 )
 
 @Serializable
+data class AssistantRunningTool(
+    val tool: String = "",
+    val startedAt: String = "",
+)
+
+@Serializable
 data class AssistantActiveTurn(
     val commandId: String = "",
     val messageId: String? = null,
@@ -752,6 +761,8 @@ data class AssistantActiveTurn(
     val stepCount: Int? = null,
     val errorCount: Int? = null,
     val recentSteps: List<AssistantTurnStep> = emptyList(),
+    val runningTools: List<AssistantRunningTool> = emptyList(),
+    val lastProgress: String? = null,
     val partial: String? = null,
     val model: String? = null,
     val effort: String? = null,
@@ -928,6 +939,7 @@ data class QueuedView(
 
 @Serializable
 data class AgentState(
+    val codexServiceTier: String? = null,
     val messages: List<DevMsg> = emptyList(),
     val turnEnds: List<TurnEnd> = emptyList(),
     val turn: String = "idle", // running | idle
@@ -961,10 +973,17 @@ data class AgentState(
     val fullAccess: Boolean = false,
     val cwd: String = "",
     val forkUnavailableReason: String? = null,
+    val forkGuidePage: String? = null,
     val quotaUnavailable: Boolean = false,
 ) {
     val hasActiveDeliveryReceipt: Boolean
         get() = messages.any { it.role == "system" && it.name == "delivery-receipt" && it.receipt?.isActive == true }
+
+    val inheritableCodexTier: String?
+        get() {
+            val p = providerId?.ifBlank { null } ?: backend
+            return codexServiceTier?.takeIf { p == "codex" && (it == "priority" || it == "default") }
+        }
 }
 
 @Serializable
@@ -1000,6 +1019,7 @@ data class ProvidersUsage(
     val codex: ProviderUsage? = null,
     val agy: ProviderUsage? = null,
     val ok: Boolean = true,
+    val quotaGuidePage: String? = null,
 ) {
     /** 会话是谁的引擎就取谁的额度；codebuddy 之类没有额度源返回 null */
     fun forProvider(providerId: String): ProviderUsage? = when (providerId) {

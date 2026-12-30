@@ -86,6 +86,7 @@ src/assistant.ts     主助手「Ownward」的对话线（data/assistant/thread.
                      交给角色的指令被模型改写过（isModelWritten：和用户原话不一样）就给任务打 modelInput，追加的话先打再发（红线 4）
                      一句话从哪来回话回哪：user 消息带 origin（目前只有飞书私聊），append 落盘后 deliver 把每条回话送回去（失败只记日志，规则 10）；
                      daemon 启动 assistantRecoverOrphans 给飞书来的 orphan 补一句「请重发」（手机上没有重发键，规则 9）
+src/lark-work.ts 同事私聊（assistant.lark.workIntakeBotId，默认关闭）只接指定主助手的非本人消息，先于插件和主助手，triage 跳过。业务直接登记，操作须本人拍板，私事与敏感请求拒绝。data/lark/work/ 按绑定和消息去重。批准后仅以工作区权限开独立任务，不订阅 PR、不自动回传结果。
 src/lark-assistant.ts 飞书私聊 → 主助手（assistant.lark.enabled）：准入是规则——私聊 + 你本人 + 文字 + 不是「排查 / 纠正」（support 先判）；
                      接管 = assistantSend(text, cid=lark:<message_id>, origin)，projectOne 不再 touchChat、triage 不再分流。回话形状 outboundFor：
                      reply / 失败 → 文字；dispatch / follow → 带「打开任务」的通知卡；report → 整段 markdown（结论原话按 REPORT_MAX_CHARS 裁 + 落款，不进卡，
@@ -129,6 +130,7 @@ src/capture.ts       自动收割：定时扫描 ~/.claude/projects 全部 trans
 src/command-report.ts 一条命令有结论了吗：按命令终态判，不按消息时间戳。主会话台账和主助手带回共用（judgeCommand / reportFromCommand）；要对得上命令，追加的话必须带 clientMutationId + solo 独占一帧
 src/agent-mcp.ts     Agent MCP 网关（/mcp/agent）与异步任务台账（data/roles/main-requests.jsonl）：V4 移除长期角色主会话 role-main 与 consult-role，保留 /mcp/agent 鉴权（按 token→session→kind 校验）与台账巡检 sweepAgentLedger（含并发单飞与 dirty 尾重跑）
 src/agent-tool-registry.ts daemon 侧 MCP 工具注册表（按 org-main / task / room-member 过滤 + 跨引擎 Schema 严格校验），统一加载 org-main / ask-user / delegation / orchestrator / rooms / shift / plugins / portfolio 模块
+src/assistant-tools.ts 主会话 MCP 按 sessionId、runId、commandId 跟踪在途工具，仅复用本轮白名单内的相同只读快照。assistant-queue-hint.ts 只提示同话题还有后续消息，不传排队正文或改变投递顺序。
 src/org-main.ts      助手编排（kind=org-main）。Web 的 newThread:true 使用 card:<根发言 id>|<模型选择或 auto>，首次发送才创建 Runner，会话内排队，跨会话并行。共享入口保持原来的按日滚动策略。
                      cwd=vault 根、不开 worktree、永远 noShell，工具超时由配置派生。核心工具（/mcp/agent，kinds=org-main）：
                      list_roles / list_tasks（只读）、propose_role（原地建角建议）、dispatch_task / follow_task（id 只认服务端查表；已移除每角色活跃任务数上限；verbatim 原文照转；

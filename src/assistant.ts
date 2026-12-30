@@ -778,6 +778,19 @@ function undeliveredMessages(all: readonly AssistantMsg[]): Map<string, NonNulla
   return messages;
 }
 
+// 仅供模型上下文。保留锚点身份，避免过滤后丢失独立会话边界或把后续轮拆成新事项。
+// 不把未送达的原话作为后续轮的“历史”重新发出，尤其是换引擎、冷启动与降级时。
+export function readAssistantContext(root = DATA): AssistantMsg[] {
+  const all = readThread(root);
+  const hidden = new Set(undeliveredMessages(all).keys());
+  for (const q of new SessionInputQueueStore(root).queuedSoloIds()) {
+    if (q.clientMutationId.startsWith("assistant:")) hidden.add(q.clientMutationId.slice("assistant:".length));
+  }
+  return all.map(m => m.role === "user" && hidden.has(m.id)
+    ? { id: m.id, role: m.role, ts: m.ts, text: "", threadId: m.threadId, isolated: m.isolated }
+    : m);
+}
+
 /** 纯函数：给 ask_user 卡补上「答了什么」——从线程里读第一次有效回答。all 是整条线程（卡在窗口里、答在窗口外也认） */
 export function withAskAnswers(msgs: AssistantMsg[], all: AssistantMsg[] = msgs, undelivered = undeliveredMessages(all)): AssistantMsg[] {
   const ans = new Map<string, AssistantMsg>();
@@ -1136,7 +1149,7 @@ async function sendToOrgMain(user: AssistantMsg): Promise<void> {
 
 /** 老路径：一次性 llmJson 分派（prompts/assistant-simple.md）。fallback = 主会话用不了才走到这，回话标 mode: "simple" */
 async function handleSimple(user: AssistantMsg, fallback = false): Promise<void> {
-  const roles = roleBriefs(), all = readThread();
+  const roles = roleBriefs(), all = readAssistantContext();
   const visible = filterRoutineShiftNotices(user.isolated || user.quote ? focusedMessages(all, user.id) : sharedConversationMessages(all));
   const tasks = taskBriefs(simpleTaskFilter(user, all, visible));
   const curSlice = currentConversationSlice(visible).filter((m) => m.id !== user.id);

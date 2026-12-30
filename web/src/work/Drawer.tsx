@@ -29,6 +29,7 @@ import { loadRepo, repoErrorText, repoOf } from "./repo-state.ts";
 import { threadTierLabel, tierLabel } from "../new/codex-tier.ts";
 import { caps, type CodexTier } from "../new/catalog.ts";
 import { forkReason, forkSession, openForkSettings, LazyHandoff } from "../new/relay-entry.tsx";
+import { trustedHostOrigin } from "../new/trusted-host.ts";
 import { ApprovalModeSwitch, SandboxSwitch, TaskExtras } from "./gaps.tsx";
 import { openRepo } from "./task-actions.ts";
 import { loadTurnDiff, loadTurns, turnDiffKey, turnDiffOf, turnViewFor, type TurnFile, type TurnSummary } from "./turns.ts";
@@ -73,7 +74,39 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
   ];
   const ctl = dev.control ?? "ownward";
   const [relay, setRelay] = useState<"" | "confirm" | "fork" | "handoff">("");
+  const [showForkGuide, setShowForkGuide] = useState(false);
+  const [ForkInfoView, setForkInfoView] = useState<typeof import("../new/HostInfoPage.tsx").HostInfoPage | null>(null);
+  const forkConfirmRef = useRef<HTMLDivElement>(null);
+  const rawProvider = dev.backend || dev.providerId || "";
+  const forkGuideProvider = rawProvider === "codex" || rawProvider === "claude" || rawProvider === "pi" ? rawProvider : undefined;
+  const canForkGuide = dev.forkGuidePage === "v1" && trustedHostOrigin();
   const blocked = forkReason(dev);
+
+  useEffect(() => {
+    setShowForkGuide(false);
+  }, [sessionId]);
+
+  useEffect(() => {
+    let alive = true;
+    if (showForkGuide && !ForkInfoView) {
+      void import("../new/HostInfoPage.tsx").then((m) => { if (alive) setForkInfoView(() => m.HostInfoPage); });
+    }
+    return () => { alive = false; };
+  }, [showForkGuide, ForkInfoView]);
+
+  useEffect(() => {
+    if (!showForkGuide) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowForkGuide(false);
+      }
+    };
+    document.addEventListener("keydown", key, true);
+    return () => document.removeEventListener("keydown", key, true);
+  }, [showForkGuide]);
+
   return (
     <div class="nx-pane">
       <dl class="nx-kvlist">
@@ -87,8 +120,8 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
         {running && <button type="button" class="nx-btn sm danger" onClick={() => void interrupt(sessionId)}>{t("中断本轮")}</button>}
         {ctl === "ownward" && <button type="button" class="nx-btn sm ghost" onClick={() => void control(sessionId, "release")}>{t("释放输入权")}</button>}
         {ctl !== "ownward" && <button type="button" class="nx-btn sm" onClick={() => void control(sessionId, "take")}>{t("接管输入")}</button>}
-        <button type="button" class="nx-btn sm ghost" data-act="fork" disabled={!!blocked || relay === "fork"} aria-expanded={relay === "confirm"} title={blocked || t("带着完整上下文新开一个会话，原会话不受影响")} onClick={() => { setInherit(null); setRelay(relay === "confirm" ? "" : "confirm"); }}>{t(relay === "fork" ? "分叉中…" : "分叉")}</button>
-        <span class="nx-pop-anchor"><button type="button" class="nx-btn sm ghost" disabled={relay === "fork"} aria-expanded={relay === "handoff"} title={t("换一家引擎接着做：原会话保留")} onClick={() => setRelay(relay === "handoff" ? "" : "handoff")}>{t("接力到另一引擎…")}</button>
+        <button type="button" class="nx-btn sm ghost" data-act="fork" disabled={!!blocked || relay === "fork"} aria-expanded={relay === "confirm"} title={blocked || t("带着完整上下文新开一个会话，原会话不受影响")} onClick={() => { setInherit(null); setShowForkGuide(false); setRelay(relay === "confirm" ? "" : "confirm"); }}>{t(relay === "fork" ? "分叉中…" : "分叉")}</button>
+        <span class="nx-pop-anchor"><button type="button" class="nx-btn sm ghost" disabled={relay === "fork"} aria-expanded={relay === "handoff"} title={t("换一家引擎接着做：原会话保留")} onClick={() => { setShowForkGuide(false); setRelay(relay === "handoff" ? "" : "handoff"); }}>{t("接力到另一引擎…")}</button>
           {relay === "handoff" && <LazyHandoff sessionId={sessionId} dev={dev} onClose={() => setRelay("")} />}</span>
         <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
           onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void openShareFor(item, dev, task)}>{t("分享")}</button>
@@ -97,7 +130,7 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
         {codex && dev.forkUnavailableReason === "disabled" && dev.operability !== "read-only" &&
           <button type="button" class="nx-btn sm ghost" data-act="open-fork-settings" onClick={() => openForkSettings(sessionId, { availableTier: canInherit ? tier : undefined })}>{t("去开启")}</button>}
       </div> : relay === "confirm" && (
-        <div class="nx-fork-confirm" role="group" aria-label={t("确认分叉")}>
+        <div ref={forkConfirmRef} class="nx-fork-confirm" role="group" aria-label={t("确认分叉")}>
           {t("新会话会沿用上下文，等你发消息后才开始。两个会话共用工作目录，修改同一文件时可能冲突。")}
           {canInherit && <label class="nx-fork-tier">
             <input type="checkbox" checked={useParent}
@@ -108,10 +141,29 @@ function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMess
           <div class="nx-pane-acts">
             <button type="button" class="nx-btn sm" data-act="confirm-fork" onClick={async () => {
               setRelay("fork");
-              try { await forkSession(sessionId, useParent ? tier : undefined); } finally { setInherit(null); setRelay(""); }
+              try { await forkSession(sessionId, useParent ? tier : undefined); } finally { setInherit(null); setShowForkGuide(false); setRelay(""); }
             }}>{t("确认分叉")}</button>
-            <button type="button" class="nx-btn sm ghost" onClick={() => setRelay("")}>{t("取消")}</button>
+            <button type="button" class="nx-btn sm ghost" onClick={() => { setShowForkGuide(false); setRelay(""); }}>{t("取消")}</button>
+            {canForkGuide && !showForkGuide && (
+              <button type="button" class="nx-btn sm ghost" data-act="fork-guide" onClick={() => setShowForkGuide(true)}>{t("分叉说明")}</button>
+            )}
           </div>
+          {canForkGuide && showForkGuide && (
+            ForkInfoView
+              ? <ForkInfoView
+                kind="fork-guide"
+                provider={forkGuideProvider}
+                tier={tier === "priority" || tier === "default" ? tier : undefined}
+                title={t("分叉说明")}
+                backLabel={t("返回分叉确认")}
+                onClose={() => setShowForkGuide(false)}
+                onLayout={() => forkConfirmRef.current?.scrollIntoView({ block: "end" })}
+              />
+              : <>
+                <button type="button" class="nx-btn" data-act="fork-guide-back" style={{ minHeight: 44 }} onClick={() => setShowForkGuide(false)}>{t("返回分叉确认")}</button>
+                <p role="status">{t("正在读取详情页…")}</p>
+              </>
+          )}
         </div>
       )}
       <TaskExtras dev={dev} sessionId={sessionId} />

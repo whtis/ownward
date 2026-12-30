@@ -2,6 +2,8 @@
 // 完整展开。回归背景：原投影只取 body.text，thinking/工具行/工具报错/codex 命令执行/
 // 限流提示全被丢——「web 会话比终端少内容」的根源。
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "os";
+import { join } from "path";
 import { RunnerAgentStateProjector, toolBrief } from "./runner-consumer.ts";
 
 const session: any = { id: "s1", providerId: "claude", control: "ownward" };
@@ -238,6 +240,28 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     ], "codex");
     expect(failed.messages).toHaveLength(1);
     expect(failed.messages[0].text).toContain("provider_exit（exit 143）");
+  });
+
+  test("Codex 成功轮只移除 stderr 的模型目录刷新超时整行，保留其他警告和失败诊断", () => {
+    const timeout = "ERROR codex_models_manager::manager: failed to refresh available models: request timed out";
+    const line = "2026-12-29T13:48:30.824334Z " + timeout;
+    const warning = (message: string) => ({ type: "provider-notice", body: { category: "provider_warning", source: "stderr", message } });
+    const done = { type: "completed" };
+    expect(project([warning(line), done], "codex").messages).toEqual([]);
+    const mixed = project([warning(`first\r\n${line}\r\n${timeout}\nlast`), done], "codex");
+    expect(mixed.messages).toHaveLength(1);
+    expect(mixed.messages[0].text).toEndWith("first last");
+    for (const other of [line + " after retry", line.replace("manager:", "other:"), "ERROR request timed out", "Warning: " + timeout]) {
+      expect(project([warning(other), done], "codex").messages[0].text).toContain(other);
+    }
+    expect(project([warning(line), done], "claude").messages[0].text).toContain(line);
+    expect(project([{ type: "provider-notice", body: { category: "provider_warning", message: line } }, done], "codex").messages[0].text).toContain(line);
+    const failed = project([
+      { type: "provider-notice", body: { category: "stderr", source: "stderr", tail: line } },
+      { type: "failed", reason: "provider_exit" },
+    ], "codex");
+    expect(failed.messages[0].name).toBe("error");
+    expect(failed.messages[0].text).toContain(line);
   });
 
   test("codex MCP 图文结果按原顺序投影，图片独立成行避免被工具折叠", () => {
@@ -587,6 +611,47 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     ]);
     expect(running2.turn).toBe("running");
     expect(running2.turnStartedAt).toBe(t0 + 2_000);
+  });
+
+  test.each([
+    ["COMPLETED", "completed", "done", "调研已完成"],
+    ["LIMIT", "completed", "failed", "没办成：⚠️ 撞到限流：HTTP 429 Too Many Requests"],
+    ["FAILED", "failed", "failed", "没办成：⚠️ boom"],
+  ] as const)("Codex 拒单后输出答复，再处理 stderr 和终态，验证最终汇报 %s", async (scenario, terminal, outcome, report) => {
+    const { CodexRunnerProvider } = await import("../../providers/codex/adapter.ts");
+    const { reportFromCommand } = await import("../../command-report.ts");
+    const fake = join(import.meta.dir, "../../providers/codex/testing/fake-codex.ts");
+    const provider = new CodexRunnerProvider([process.execPath, fake], { ...process.env, NODE_ENV: "test", OWNWARD_CODEX_FAKE: "1" });
+    const input = JSON.stringify({ text: "TOOL_REJECTED_STDERR_" + scenario, cwd: tmpdir(), images: [],
+      options: { access: "workspace-write", extraDirs: [], home: { kind: "default" } } });
+    const events = [];
+    try {
+      for await (const e of provider.execute({
+        schemaVersion: 1, commandId: "c1", runId: "r1", sessionId: "s1", providerId: "codex",
+        kind: "start-run", acceptedAt: new Date().toISOString(),
+      }, input)) events.push({ type: e.type, reason: e.reason, body: e.payload && JSON.parse(e.payload) });
+    } finally { await provider.close(); }
+    expect(events.at(-1)?.type).toBe(terminal);
+    const state = project(events, "codex");
+    expect(reportFromCommand(terminal, state.messages, "2026-08-20T00:00:00Z", "2026-08-20T00:01:00Z")).toEqual({ outcome, report });
+  });
+
+  test("旧 Runner 在答复后补发的误标限流工具日志既不能翻盘成功，也不能冒充退出原因", async () => {
+    const { reportFromCommand } = await import("../../command-report.ts");
+    const tail = '2026-12-29T16:07:10.429671Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\\\"<command>\\\")" }\n';
+    const events = [
+      { type: "message-completed", body: { role: "assistant", text: "报告已完成" } },
+      { type: "usage", body: {} },
+      { type: "provider-notice", body: { category: "rate_limited", source: "stderr", tail } },
+    ];
+    for (const type of ["completed", "failed"] as const) {
+      const terminal = type === "completed" ? { type } : { type, reason: "provider_exit", exitCode: 7 };
+      const { messages } = project([...events, terminal], "codex");
+      const out = reportFromCommand(type, messages, "2026-08-20T00:00:00Z", "2026-08-20T00:01:00Z");
+      expect(JSON.stringify(messages)).not.toMatch(/撞到限流|<command>/);
+      if (type === "completed") expect(out).toEqual({ outcome: "done", report: "报告已完成" });
+      else expect(out).toMatchObject({ outcome: "failed", report: expect.stringContaining("exit 7") });
+    }
   });
 
   // 2026-12-06 20261206-ijqt 实撞：历史 journal 中 turn.completed 前落盘的 Codex tools::router stderr 降级为 warning，

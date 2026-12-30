@@ -1,0 +1,5 @@
+{
+  "extends": "../../../web/tsconfig.json",
+  "include": ["../../../web/src/env.d.ts", "../../../web/src/english-dictionary.ts", "*.ts", "*.tsx"],
+  "exclude": ["*.test.ts"]
+}

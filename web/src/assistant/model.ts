@@ -126,12 +126,15 @@ export function shiftMessageBody(m: Pick<AssistantMsg, "text" | "shift">): strin
 
 const OUTCOME_BAD: Record<string, string> = { interrupted: "被停掉了", cancelled: "没有下发" };
 /** 这一块现在什么状态：run 在跑 / ask 等你 / warn 定时告警 / done 办完 / bad 出了问题 */
-export function asThreadState(g: ThreadInput, st: AssistantState, task: TaskLookup = () => ""): { key: ThreadKey; label: string } {
+export function asThreadState(g: ThreadInput, st: AssistantState, task: TaskLookup = () => ""): { key: ThreadKey; label: string; queuedCount?: number } {
   const busy = new Set(st.busy || []), orphans = new Set(st.orphans || []), resolved = new Set(st.resolvedAsks || []);
   const memberIds = new Set(g.turns?.length ? g.turns.map((t) => t.key) : [g.key]);
   const controls = visibleTurnControls(st, memberIds);
   if (controls.some(c => c.active?.waiting)) return { key: "ask", label: "本轮等待你决定" };
-  if (controls.some(c => c.active)) return { key: "run", label: "本轮正在处理" };
+  if (controls.some(c => c.active)) {
+    const queuedCount = controls.reduce((n, c) => n + c.queued.length, 0);
+    return queuedCount ? { key: "run", label: "本轮正在处理 · {0} 条排队中", queuedCount } : { key: "run", label: "本轮正在处理" };
+  }
   if (controls.some(c => c.stalled)) return { key: "bad", label: "有一轮卡在等待结果" };
   if (controls.some(c => c.queued.length)) return { key: "run", label: "消息排队中" };
   if ([...memberIds].some((id) => busy.has(id))) return st.breaker ? { key: "bad", label: "后台 AI 已暂停" } : { key: "run", label: "正在安排" };

@@ -336,9 +336,6 @@ html, body {
     if (d && typeof d.invoke === "function") {
       return d.invoke(action, payload || {});
     }
-    if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function") {
-      return window.__TAURI_INTERNALS__.invoke("desktop_post", { action, payload: payload || {} });
-    }
     return Promise.reject(new Error("桌面桥接尚未就绪"));
   }
 
@@ -373,7 +370,7 @@ html, body {
     inpName.value = prof ? (prof.name || "") : "";
     inpToken.value = "";
     if (prof && prof.hasToken) {
-      inpToken.placeholder = "已保存在凭据管理器（留空则保持原令牌）";
+      inpToken.placeholder = "同一主机留空可沿用，换地址请重新输入";
       el("btn-clear-token").hidden = false;
     } else {
       inpToken.placeholder = "在远程主机 data/secrets/api-token.txt 查看";
@@ -393,9 +390,10 @@ html, body {
 
   function renderList() {
     const isRemote = !!(state.isRemote || state.mode === "remote");
+    const ready = state.workbenchReady !== false;
     const profiles = Array.isArray(state.profiles) ? state.profiles : [];
     el("chk-notify").checked = state.localNotificationsEnabled !== false;
-    el("list-status").textContent = isRemote
+    el("list-status").textContent = !ready ? "尚未连接，请重试或选择其他主机" : isRemote
       ? `当前已连接远程主机：${state.serverLabel || state.serverOrigin || ""}`
       : `当前连接本机服务（${state.serverOrigin || "http://127.0.0.1:4517"}）`;
 
@@ -406,18 +404,18 @@ html, body {
     const localCard = document.createElement("div");
     localCard.className = "card";
     localCard.innerHTML = `
-      <span class="dot ${!isRemote ? "on" : ""}"></span>
+      <span class="dot ${ready && !isRemote ? "on" : ""}"></span>
       <div class="card-main">
-        <div class="card-title"><span class="name">本机模式</span>${!isRemote ? '<span class="tag active">当前连接</span>' : ""}</div>
+        <div class="card-title"><span class="name">本机模式</span>${ready && !isRemote ? '<span class="tag active">当前连接</span>' : ""}</div>
         <div class="mono">127.0.0.1（本机 Runner + daemon）</div>
       </div>
       <div class="card-acts"></div>
     `;
-    if (isRemote) {
+    if (isRemote || !ready) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn";
-      btn.textContent = "切换";
+      btn.textContent = isRemote ? "切换" : "重试";
       btn.onclick = async () => {
         setError(listErr, "");
         setBusy(true);
@@ -435,7 +433,7 @@ html, body {
     box.appendChild(localCard);
 
     for (const p of profiles) {
-      const active = isRemote && (p.active === true || p.id === state.activeProfileId);
+      const active = ready && isRemote && (p.active === true || p.id === state.activeProfileId);
       const card = document.createElement("div");
       card.className = "card";
 

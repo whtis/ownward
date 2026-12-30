@@ -71,12 +71,16 @@ class OwnwardClient(
     private val token: String,
     private val publicReleaseUrl: String = PUBLIC_RELEASE_URL,
     apkReadTimeoutMs: Long = 30_000L,
+    private val pairedProfile: Boolean = false,
 ) {
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    // 配对和能力协商只能由当前主机直接响应，不能把跳转目标当作已配对的主机。
+    private val directHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     // 公开 Pages 元数据探活走短超时：国内网络若直连 GitHub Pages 黑洞，不拖慢服务端兜底结果
     private val releaseProbeHttp = http.newBuilder()
@@ -95,6 +99,8 @@ class OwnwardClient(
         .callTimeout(10, TimeUnit.MINUTES)
         .build()
     @Volatile private var closed = false
+    private val callsLock = Any()
+    private val ownedCalls = mutableSetOf<Call>()
 
     // 附件上传：单文件最大 25MB，写/读超时放宽到 90s
     private val uploadHttp = http.newBuilder()
@@ -103,10 +109,17 @@ class OwnwardClient(
         .build()
 
     internal val library = LibraryApi(uploadHttp, ::req, ::failMsg)
+    val codexFast = CodexFastStore(::providerCatalogRaw, ::fastSettings, ::applyFastSettings)
+    internal suspend fun fastSettings(): JsonObject = get("/api/settings/effective")
+    internal suspend fun applyFastSettings(body: JsonObject): JsonObject = post("/api/config", body)
 
     /** 切换设备或断开连接时主动取消全部在途请求并清空连接池 */
     fun close() {
-        closed = true
+        synchronized(callsLock) {
+            closed = true
+            ownedCalls.forEach { it.cancel() }
+        }
+        codexFast.close()
         for (c in listOf(http, releaseProbeHttp, streamHttp, uploadHttp, apkHttp)) {
             c.dispatcher.cancelAll()
             c.connectionPool.evictAll()
@@ -124,7 +137,8 @@ class OwnwardClient(
 
     private fun failMsg(code: Int, body: String): String {
         val msg = runCatching { AppJson.decodeFromString<OkMsg>(body).msg }.getOrNull()
-        return if (!msg.isNullOrBlank()) msg else when (code) {
+        val configMessage = runCatching { (AppJson.parseToJsonElement(body).jsonObject["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.content }.getOrNull()
+        return if (!msg.isNullOrBlank()) msg else if (!configMessage.isNullOrBlank()) configMessage else when (code) {
             401 -> tr("token 无效，请检查设置", "Invalid token; check Settings")
             429 -> tr("尝试次数过多，10 分钟后再试", "Too many attempts. Try again in 10 minutes.")
             else -> tr("请求失败 HTTP $code", "Request failed: HTTP $code")
@@ -132,7 +146,12 @@ class OwnwardClient(
     }
 
     private suspend fun exec(rb: Request.Builder): String = withContext(Dispatchers.IO) {
-        http.newCall(rb.build()).execute().use(::responseBody)
+        val call = synchronized(callsLock) {
+            check(!closed) { tr("连接已关闭", "Connection closed") }
+            http.newCall(rb.build()).also { ownedCalls.add(it) }
+        }
+        try { call.execute().use(::responseBody) }
+        finally { synchronized(callsLock) { ownedCalls.remove(call) } }
     }
 
     private fun responseBody(resp: Response): String {
@@ -168,7 +187,20 @@ class OwnwardClient(
     }
 
     // ---- 连接检查 ----
-    suspend fun state(): StateSnapshot = get("/api/state")
+    private suspend inline fun <reified T> directGet(path: String): T = withContext(Dispatchers.IO) {
+        check(!closed)
+        val body = directHttp.newCall(req(path).build()).execute().use { response ->
+            if (response.isSuccessful && response.code != 200) throw IOException("HTTP ${response.code}")
+            responseBody(response)
+        }
+        val result = AppJson.decodeFromString<T>(body)
+        check(!closed)
+        result
+    }
+
+    suspend fun state(): StateSnapshot = directGet<StateSnapshot>("/api/state").also {
+        if (it.now.isBlank() || it.pid <= 0) throw IOException(tr("主机未返回有效状态", "Invalid server status"))
+    }
 
     // ---- 今日 ----
     suspend fun actions(): List<Action> = get("/api/actions")
@@ -311,8 +343,14 @@ class OwnwardClient(
     suspend fun devInterrupt(id: String): OkMsg =
         post("/api/dev/interrupt", buildJsonObject { put("id", id) })
 
-    suspend fun devFork(id: String): String {
-        val reply = post<DispatchResult>("/api/dev/fork", buildJsonObject { put("id", id) })
+    suspend fun devFork(id: String, inheritCodexServiceTier: String? = null): String {
+        val body = buildJsonObject {
+            put("id", id)
+            if (inheritCodexServiceTier == "priority" || inheritCodexServiceTier == "default") {
+                put("inheritCodexServiceTier", inheritCodexServiceTier)
+            }
+        }
+        val reply = post<DispatchResult>("/api/dev/fork", body)
         if (!reply.ok) throw ApiException(200, reply.msg.ifBlank { tr("分叉失败", "Fork failed") })
         return reply.taskId()?.takeIf { it != id }
             ?: throw ApiException(200, tr("未收到新会话编号，请先检查会话列表", "Missing new session ID. Check the chat list first."))
@@ -841,7 +879,26 @@ class OwnwardClient(
 
     suspend fun activeEngine(): ActiveEngineResponse = get("/api/engine/active")
 
-    suspend fun providerCatalogRaw(): JsonObject = get("/api/providers/catalog")
+    suspend fun providerCatalogRaw(): JsonObject = directGet("/api/providers/catalog")
+
+    internal val allowsDraftModelPage: Boolean
+        get() = pairedProfile && !closed && canLoadDraftModelPage(baseUrl, token)
+
+    internal suspend fun draftModelPage(models: List<String>, english: Boolean): DraftModelPage = withContext(Dispatchers.IO) {
+        check(allowsDraftModelPage)
+        state() // 每次重新打开时确认当前连接仍然有效。
+        val lang = if (english) "en" else "zh"
+        val request = req("/api/providers/draft-model-page?v=1&lang=$lang").header("Cache-Control", "no-store").build()
+        DraftModelPage.fetch(http, request, models).also { check(!closed) }
+    }
+
+    internal suspend fun hostInfoPage(kind: HostInfoKind, provider: String?, english: Boolean, tier: String? = null): HostInfoPage = withContext(Dispatchers.IO) {
+        check(allowsDraftModelPage)
+        state() // 每次重新打开时确认当前连接仍然有效。
+        val path = HostInfoPage.endpointPath(kind, provider, english, tier)
+        val request = req(path).header("Cache-Control", "no-store").build()
+        HostInfoPage.fetch(http, request).also { check(!closed) }
+    }
 
     suspend fun providerCatalogModels(): Map<String, List<String>> {
         val root = providerCatalogRaw()

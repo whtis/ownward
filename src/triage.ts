@@ -54,8 +54,9 @@ export async function runTriage(): Promise<void> {
     // 给排查助手的私聊（support 用同一条确定性规则接管）也不再分流，免得重复通知；给主助手的私聊同理（lark-assistant.ts）
     const assistant = cfg.assistant?.lark?.enabled === true ? await import("./lark-assistant.ts") : null;
     const { isPluginLarkMessage } = await import("./plugins/loader.ts");
+    const intake = cfg.assistant?.lark?.workIntakeBotId ? await import("./lark-work.ts") : null;
     const domainFree = excludeDomainOnlyEvents(pending).filter((e) =>
-      !(e.source === "lark" && (isPluginLarkMessage(e.payload) || (assistant && assistant.isAssistantMessage(e.payload))))
+      !(e.source === "lark" && (intake?.isWorkDM(e.payload) || isPluginLarkMessage(e.payload) || (assistant && assistant.isAssistantMessage(e.payload))))
     );
     // 有任务订阅着的 PR：动静已经直接进那个任务了，不再分流通知（pr-watch-runner.ts）
     const { subscribedKeys } = await import("./pr-watch-runner.ts"), { prThreadKey } = await import("./pr-watch.ts"), subs = subscribedKeys();

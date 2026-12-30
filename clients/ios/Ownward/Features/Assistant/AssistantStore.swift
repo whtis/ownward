@@ -86,6 +86,7 @@ final class AssistantStore {
     }
 
     func answer(_ card: AssistantAskUser) async {
+        guard !client.codexFast.blocksSend(state?.replyEngine?.provider) else { return }
         let p = picks(for: card)
         guard card.answer == nil, !askSending.contains(card.id), !askSent.contains(card.id), askComplete(card, p) else { return }
         cancelHandoff()
@@ -163,7 +164,7 @@ final class AssistantStore {
     }
 
     func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, quote: MessageQuote? = nil) async -> Bool {
-        guard !sending else { return false }
+        guard !sending, !client.codexFast.blocksSend((engine ?? state?.replyEngine)?.provider) else { return false }
         cancelHandoff()
         let current = visit
         sending = true

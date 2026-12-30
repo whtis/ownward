@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -44,6 +45,7 @@ data class ServerConfig(
     val baseUrl: String = "",
     val token: String = "",
     val profileId: String = "",
+    val paired: Boolean = false,
 ) {
     val configured: Boolean get() = baseUrl.isNotBlank()  // token 可空：本地直连/免鉴权部署
 }
@@ -63,12 +65,13 @@ data class ServerRegistrySnapshot(
                 baseUrl = active.baseUrl,
                 token = tokens[active.id].orEmpty(),
                 profileId = active.id,
+                paired = active.lastConnectedAtMs != null,
             )
         }
 
     fun profile(id: String): ServerProfile? = profiles.firstOrNull { it.id == id }
     fun tokenFor(id: String): String = tokens[id].orEmpty()
-    fun hasSavedToken(id: String): Boolean = !tokens[id].isNullOrBlank()
+    fun hasSavedToken(id: String): Boolean = tokens.containsKey(id)
 }
 
 sealed class ServerProfileException(message: String) : IllegalArgumentException(message) {
@@ -77,6 +80,12 @@ sealed class ServerProfileException(message: String) : IllegalArgumentException(
     )
     class DuplicateUrl(val existingName: String) : ServerProfileException(
         tr("列表中已存在相同地址的设备（$existingName）", "A device with this address already exists ($existingName)"),
+    )
+    class ReconnectRequired : ServerProfileException(
+        tr("地址已变更，请输入新令牌。若新设备免鉴权，请勾选清除已保存令牌。", "Enter a token for the new address, or clear the saved token to connect without one."),
+    )
+    class SecureStorage : ServerProfileException(
+        tr("无法加密令牌，未保存更改。请解锁设备后重试。", "Could not encrypt the token. No changes were saved. Unlock the device and try again."),
     )
     class NotFound : ServerProfileException(
         tr("找不到对应的设备配置", "Device profile not found"),
@@ -104,16 +113,18 @@ object ServerProfilesLogic {
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme != "http" && scheme != "https") return null
         val host = uri.host?.lowercase() ?: return null
-        if (host.isBlank()) return null
+        if (host.isBlank() || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+            (uri.port != -1 && uri.port !in 1..65535)) return null
         val portPart = if (uri.port != -1) ":${uri.port}" else ""
         val cleanPath = uri.rawPath.orEmpty().trimEnd('/')
         return "$scheme://$host$portPart$cleanPath"
     }
 
     fun sameUrl(lhs: String, rhs: String): Boolean {
-        val a = normalizeUrl(lhs) ?: lhs.trim().trimEnd('/')
-        val b = normalizeUrl(rhs) ?: rhs.trim().trimEnd('/')
-        return a.equals(b, ignoreCase = true)
+        val a = normalizeUrl(lhs) ?: return false
+        val b = normalizeUrl(rhs) ?: return false
+        // 只归一化协议和主机名，反向代理下大小写不同的路径可能属于不同实例。
+        return a == b
     }
 
     fun hostDisplay(baseUrl: String): String {
@@ -168,7 +179,7 @@ object ServerProfilesLogic {
             val ordered = profiles.sortedByDescending { it.id == activeId }
             val seen = HashSet<String>()
             profiles = ordered.filter { p ->
-                val key = (normalizeUrl(p.baseUrl) ?: p.baseUrl).lowercase()
+                val key = normalizeUrl(p.baseUrl) ?: p.baseUrl
                 seen.add(key)
             }
         }
@@ -256,6 +267,15 @@ object ServerProfilesLogic {
         return ServerRegistrySnapshot(profiles = profiles, activeProfileId = nextActive, tokens = tokens) to saved
     }
 
+    // null 只表示沿用原地址令牌；显式清除传空串。探测前和写事务内都要检查。
+    internal fun editToken(state: ServerRegistrySnapshot, id: String, baseUrl: String, token: String?): String {
+        val profile = state.profile(id) ?: throw ServerProfileException.NotFound()
+        if (token != null) return token.trim()
+        if (sameUrl(profile.baseUrl, baseUrl)) return state.tokenFor(id)
+        if (state.hasSavedToken(id)) throw ServerProfileException.ReconnectRequired()
+        return ""
+    }
+
     fun update(
         state: ServerRegistrySnapshot,
         id: String,
@@ -274,16 +294,18 @@ object ServerProfilesLogic {
         val profiles = state.profiles.toMutableList()
         val tokens = state.tokens.toMutableMap()
         val old = profiles[idx]
+        val cleanToken = editToken(state, id, normalized, token)
         val updated = old.copy(
             name = name.trim(),
             baseUrl = normalized,
-            lastConnectedAtMs = if (activate) nowMs else old.lastConnectedAtMs,
+            lastConnectedAtMs = when {
+                activate -> nowMs
+                !sameUrl(old.baseUrl, normalized) || cleanToken != state.tokenFor(id) -> null
+                else -> old.lastConnectedAtMs
+            },
         )
         profiles[idx] = updated
-        if (token != null) {
-            val clean = token.trim()
-            if (clean.isEmpty()) tokens.remove(id) else tokens[id] = clean
-        }
+        if (cleanToken.isEmpty()) tokens.remove(id) else tokens[id] = cleanToken
 
         val nextActive = if (activate) id else state.activeProfileId
         return ServerRegistrySnapshot(profiles = profiles, activeProfileId = nextActive, tokens = tokens) to updated
@@ -337,7 +359,7 @@ internal fun normalizeTopLevelRoot(root: String?): String = when (root) {
  * token 用 Android Keystore（AES-GCM）加密后再落 DataStore——远程 daemon 的 token 是敏感凭据，
  * 明文存在 /data/data 里，root 设备或未加密备份就能读走（iOS 端存 Keychain，这里对齐其安全性）。
  * 密钥不出 Keystore、绑定本机。旧明文（无 enc: 前缀）读时原样返回，下次 save 自动加密——透明迁移。
- * Keystore 不可用时加密退回明文（不把 token 写丢）；解密失败（换机/密钥丢失）当作未配置，让用户重填。
+ * 加密失败抛给 DataStore 终止事务。解密失败按未配置显示，除非用户显式替换、清除或删除，否则保留密文。
  */
 private object TokenCrypto {
     private const val KEY_ALIAS = "ownward-token-key"
@@ -369,13 +391,15 @@ private object TokenCrypto {
             val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
             PREFIX + Base64.encodeToString(cipher.iv + ct, Base64.NO_WRAP)
         } catch (e: Exception) {
-            plain  // Keystore 不可用：退回明文，别把 token 写丢
+            throw ServerProfileException.SecureStorage()
         }
     }
 
+    fun isEncrypted(stored: String) = stored.startsWith(PREFIX)
+
     fun decrypt(stored: String): String {
         if (stored.isEmpty()) return ""
-        if (!stored.startsWith(PREFIX)) return stored  // 旧明文（迁移前）原样读
+        if (!isEncrypted(stored)) return stored  // 旧明文（迁移前）原样读
         return try {
             val raw = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
             val iv = raw.copyOfRange(0, IV_LEN)
@@ -397,7 +421,9 @@ data class UpdatePrefs(
     val autoDownloadWifi: Boolean = true,
 )
 
-class Settings(private val context: Context) {
+class Settings internal constructor(private val dataStore: DataStore<Preferences>) {
+    constructor(context: Context) : this(context.dataStore)
+
     private val keyBaseUrl = stringPreferencesKey("base_url")
     private val keyToken = stringPreferencesKey("token")
     private val keyProfilesJson = stringPreferencesKey("server_profiles_json")
@@ -418,7 +444,8 @@ class Settings(private val context: Context) {
             if (name.startsWith("profile_token_") && v is String && v.isNotEmpty()) {
                 val id = name.removePrefix("profile_token_")
                 val dec = TokenCrypto.decrypt(v)
-                if (dec.isNotEmpty()) out[id] = dec
+                // 密文可能因设备暂时未解锁而不可读，仍要把它视为已保存。
+                out[id] = dec
             }
         }
         return out
@@ -439,6 +466,7 @@ class Settings(private val context: Context) {
         p: androidx.datastore.preferences.core.MutablePreferences,
         next: ServerRegistrySnapshot,
         previousIds: Set<String>,
+        replaceTokenFor: String? = null,
     ) {
         p[keyProfilesJson] = AppJson.encodeToString(next.profiles)
         if (next.activeProfileId != null) {
@@ -451,11 +479,14 @@ class Settings(private val context: Context) {
             p.remove(tokenKey(oldId))
         }
         for (profile in next.profiles) {
-            val tok = next.tokens[profile.id].orEmpty()
-            if (tok.isEmpty()) {
-                p.remove(tokenKey(profile.id))
-            } else {
-                p[tokenKey(profile.id)] = TokenCrypto.encrypt(tok)
+            val key = tokenKey(profile.id)
+            val legacy = profile.id == ServerProfilesLogic.LEGACY_MIGRATED_ID && p[keyProfilesMigrated] != true
+            val previous = if (legacy) p[keyToken] else p[key]
+            val tok = next.tokenFor(profile.id)
+            when {
+                profile.id != replaceTokenFor && previous != null && TokenCrypto.isEncrypted(previous) -> p[key] = previous
+                tok.isEmpty() -> p.remove(key)
+                else -> p[key] = TokenCrypto.encrypt(tok)
             }
         }
         p[keyProfilesMigrated] = true
@@ -463,7 +494,7 @@ class Settings(private val context: Context) {
         p.remove(keyToken)
     }
 
-    val registry: Flow<ServerRegistrySnapshot> = context.dataStore.data
+    val registry: Flow<ServerRegistrySnapshot> = dataStore.data
         .map { p -> resolveFromPrefs(p).snapshot }
         .distinctUntilChanged()
 
@@ -471,11 +502,11 @@ class Settings(private val context: Context) {
         .map { it.activeConfig }
         .distinctUntilChanged()
 
-    val topLevelRoot: Flow<String> = context.dataStore.data
+    val topLevelRoot: Flow<String> = dataStore.data
         .map { p -> normalizeTopLevelRoot(p[keyTopLevelRoot]) }
         .distinctUntilChanged()
 
-    val updatePrefs: Flow<UpdatePrefs> = context.dataStore.data
+    val updatePrefs: Flow<UpdatePrefs> = dataStore.data
         .map { p ->
             UpdatePrefs(
                 lastCheckAtMs = p[keyLastUpdateCheck] ?: 0L,
@@ -488,7 +519,7 @@ class Settings(private val context: Context) {
 
     /** 幂等落盘旧版单设备配置迁移，清理旧键防止删设备后复活 */
     suspend fun ensureMigrated() {
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             if (p[keyProfilesMigrated] == true) return@edit
             val resolved = resolveFromPrefs(p) { ServerProfilesLogic.LEGACY_MIGRATED_ID }
             if (resolved.migratedFromLegacy) {
@@ -510,7 +541,7 @@ class Settings(private val context: Context) {
         activate: Boolean = true,
     ): ServerProfile {
         var result: ServerProfile? = null
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             val current = resolveFromPrefs(p).snapshot
             val prevIds = current.profiles.map { it.id }.toSet()
             val (next, saved) = ServerProfilesLogic.addOrUpdate(
@@ -520,7 +551,7 @@ class Settings(private val context: Context) {
                 name = name,
                 activate = activate,
             )
-            writeSnapshot(p, next, prevIds)
+            writeSnapshot(p, next, prevIds, replaceTokenFor = saved.id.takeIf { token.isNotBlank() })
             result = saved
         }
         return result!!
@@ -534,7 +565,7 @@ class Settings(private val context: Context) {
         activate: Boolean = false,
     ): ServerProfile {
         var result: ServerProfile? = null
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             val current = resolveFromPrefs(p).snapshot
             val prevIds = current.profiles.map { it.id }.toSet()
             val (next, updated) = ServerProfilesLogic.update(
@@ -545,14 +576,15 @@ class Settings(private val context: Context) {
                 name = name,
                 activate = activate,
             )
-            writeSnapshot(p, next, prevIds)
+            val changedAddress = !ServerProfilesLogic.sameUrl(current.profile(id)!!.baseUrl, updated.baseUrl)
+            writeSnapshot(p, next, prevIds, replaceTokenFor = id.takeIf { token != null || changedAddress })
             result = updated
         }
         return result!!
     }
 
     suspend fun renameDevice(id: String, name: String) {
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             val current = resolveFromPrefs(p).snapshot
             val prevIds = current.profiles.map { it.id }.toSet()
             val next = ServerProfilesLogic.rename(current, id, name)
@@ -562,7 +594,7 @@ class Settings(private val context: Context) {
 
     suspend fun activateDevice(id: String, fallbackHostName: String? = null): ServerProfile {
         var result: ServerProfile? = null
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             val current = resolveFromPrefs(p).snapshot
             val prevIds = current.profiles.map { it.id }.toSet()
             val (next, activated) = ServerProfilesLogic.activate(
@@ -577,7 +609,7 @@ class Settings(private val context: Context) {
     }
 
     suspend fun deleteDevice(id: String) {
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             val current = resolveFromPrefs(p).snapshot
             val prevIds = current.profiles.map { it.id }.toSet()
             val next = ServerProfilesLogic.delete(current, id)
@@ -587,24 +619,24 @@ class Settings(private val context: Context) {
 
     suspend fun saveTopLevelRoot(root: String) {
         val normalized = normalizeTopLevelRoot(root)
-        context.dataStore.edit { p ->
+        dataStore.edit { p ->
             if (p[keyTopLevelRoot] != normalized) p[keyTopLevelRoot] = normalized
         }
     }
 
     suspend fun saveLastUpdateCheck(ms: Long) {
-        context.dataStore.edit { p -> p[keyLastUpdateCheck] = ms }
+        dataStore.edit { p -> p[keyLastUpdateCheck] = ms }
     }
 
     suspend fun saveDismissedUpdateCode(code: Int) {
-        context.dataStore.edit { p -> p[keyDismissedUpdateCode] = code }
+        dataStore.edit { p -> p[keyDismissedUpdateCode] = code }
     }
 
     suspend fun savePromptedUpdateCode(code: Int) {
-        context.dataStore.edit { p -> p[keyPromptedUpdateCode] = code }
+        dataStore.edit { p -> p[keyPromptedUpdateCode] = code }
     }
 
     suspend fun saveAutoDownloadWifi(enabled: Boolean) {
-        context.dataStore.edit { p -> p[keyAutoDownloadWifi] = enabled }
+        dataStore.edit { p -> p[keyAutoDownloadWifi] = enabled }
     }
 }

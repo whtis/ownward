@@ -319,10 +319,7 @@ struct RoleHubView: View {
                         Text(tr("目标：\(cont.askTitle ?? cont.title)", "To: \(cont.askTitle ?? cont.title)"))
                             .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                         Spacer()
-                    } else {
-                        Spacer()
-                        DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: roleEngine?.pickerLabel)
-                    }
+                    } else { Spacer() }
                 }
                 .padding(.horizontal, 16).padding(.top, 6)
             } else {
@@ -330,10 +327,20 @@ struct RoleHubView: View {
                     Text(tr("开启独立新会话", "Starts a new session"))
                         .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                     Spacer()
-                    DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: roleEngine?.pickerLabel)
                 }
                 .padding(.horizontal, 16).padding(.top, 6)
             }
+            HStack(spacing: 6) {
+                if effectiveMode == .cont {
+                    Text(composerEngine?.pickerLabel ?? "").font(.owLabelS).lineLimit(1)
+                } else {
+                    DraftEnginePicker(client: client, selection: $newEngine, defaultLabel: roleEngine?.pickerLabel)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                CodexFastButton(client: client, engine: composerEngine)
+                Spacer(minLength: 0)
+            }.padding(.horizontal, 16)
+            CodexFastMessage(client: client)
             LiveQuotaButton(client: client, engine: composerEngine,
                             timezone: engineState?.timezone, verifiedSession: effectiveMode == .cont)
                 .padding(.horizontal, 16)
@@ -343,6 +350,7 @@ struct RoleHubView: View {
                 pickerItems: $pickerItems,
                 canSend: !sending,
                 busy: sending,
+                sendBlocked: client.codexFast.blocksSend(composerEngine?.provider),
                 placeholder: effectiveMode == .cont ? tr("继续在当前会话跟 \(roleName) 说…", "Continue chatting with \(roleName)…") : tr("派新事项给 \(roleName)…", "Dispatch new work to \(roleName)…"),
                 onSend: { Task { await submit() } },
                 pendingUploads: pendingUploads,
@@ -421,6 +429,7 @@ struct RoleHubView: View {
     }
 
     private func submit() async {
+        guard !client.codexFast.blocksSend(composerEngine?.provider) else { return }
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let imgs = pendingImages.map(\.payload)
         let sc = pendingUploads.isEmpty ? nil : uploadScope

@@ -346,6 +346,70 @@ struct AssistantModelTests {
         #expect(asThreadState(card, decoded) == ThreadState(key: .bad, label: "后台 AI 已暂停"))
     }
 
+    @Test func 工具耗时和排队按各自时间显示_没有工具证据时仅提示事件间隔() throws {
+        let raw = #"""
+        {
+          "messages": [
+            {"id":"u1","role":"user","text":"排查","ts":"2026-11-04T11:58:00.000Z"},
+            {"id":"u2","role":"user","threadId":"u1","text":"继续","ts":"2026-11-04T11:59:36.000Z"}
+          ],
+          "controls": [{
+            "active": {
+              "commandId":"cmd","messageId":"u1","phase":"thinking","lastEventAt":"2026-11-04T11:58:30.000Z",
+              "stepCount":3, "runningTools":[
+                {"tool":"list_tasks","startedAt":"2026-11-04T11:59:50.000Z"},
+                {"tool":"other","startedAt":"2026-11-04T11:58:40.000Z"}
+              ],
+              "partial":" ", "lastProgress":" 正在核对 "
+            },
+            "queued":[{"queueId":"q","messageId":"u2"},{"queueId":"other","messageId":"u3"}]
+          }]
+        }
+        """#
+        let state = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
+        var active = try #require(state.controls.first?.active)
+        let thread = try #require(asThreads(state).first)
+        #expect(asThreadState(thread, state).label == "本轮正在处理 · 1 条排队中")
+        #expect(queuedTurnLabel(state.messages.last?.ts, nowMs: NOW) == "已排队 24 秒")
+        #expect(queuedTurnLabel("?", nowMs: NOW) == "消息排队中")
+        #expect(queuedTurnLabel(iso(NOW + 1_000), nowMs: NOW) == "消息排队中")
+        #expect(activeTurnHeadline(active).title == "正在并行调用 2 个工具")
+        #expect(activeTurnHeadline(active, stopping: true).title == "正在停止本轮…")
+        #expect(activeTurnHeadline(active).detail == "list_tasks · other")
+        #expect(activeTurnMeta(active, nowMs: NOW).heartbeat == "最长已运行 1 分 20 秒")
+        #expect(activeTurnMeta(active, nowMs: NOW).steps.isEmpty)
+        #expect(active.progressText == "正在核对")
+        active.partial = "新进展"
+        #expect(active.progressText == "新进展")
+        active.runningTools.removeLast()
+        active.phase = "tool"
+        #expect(activeTurnHeadline(active).title == "正在查看最近任务")
+        #expect(activeTurnMeta(active, nowMs: NOW).heartbeat == "工具已运行 10 秒")
+        #expect(activeTurnMeta(active, nowMs: NOW).steps.isEmpty)
+        active.waiting = true
+        #expect(activeTurnHeadline(active).title == "本轮等待你决定")
+        #expect(activeTurnMeta(active, nowMs: NOW).heartbeat.isEmpty)
+        active.waiting = false
+        active.runningTools = []
+        active.phase = "thinking"
+        #expect(activeTurnHeadline(active).title == "本轮正在处理")
+        #expect(activeTurnMeta(active, nowMs: NOW).steps == "已完成 3 步")
+        #expect(activeTurnMeta(active, nowMs: NOW).heartbeat == "已 1 分 30 秒 无新事件")
+        #expect(activeTurnMeta(active, nowMs: NOW).heartbeatQuiet)
+        active.lastEventAt = iso(NOW - 15_000)
+        #expect(activeTurnMeta(active, nowMs: NOW).heartbeat == "已 15 秒 无新事件")
+        #expect(!activeTurnMeta(active, nowMs: NOW).heartbeatQuiet)
+    }
+
+    @Test func 单执行会话保留派发前对话_兼容旧服务() throws {
+        let raw = #"{"assistantThread":{"threadId":"u","history":[{"role":"user","text":"查","ts":"a"},{"role":"assistant","text":"明白","ts":"b"}]}}"#
+        let detail = try JSONDecoder().decode(WorkItemDetailResponse.self, from: Data(raw.utf8))
+        #expect(detail.assistantThread?.history.map(\.text) == ["查", "明白"])
+        let legacy = #"{"assistantThread":{"threadId":"u"}}"#
+        let old = try JSONDecoder().decode(WorkItemDetailResponse.self, from: Data(legacy.utf8))
+        #expect(old.assistantThread?.history == [])
+    }
+
     @Test func 主对话实时进度控制_双视图直派角色与归档联动守卫() throws {
         let raw = #"""
         {

@@ -74,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.DisposableEffect
@@ -264,6 +265,25 @@ private fun ConversationComposer(
     val roleId = target.removePrefix("role:")
     val isAssistant = target == "assistant"
 
+    // 新建和已有话题的默认引擎可能不同。只展示服务端给出的默认值，发送仍然只传手选的覆盖。
+    var state by remember(client, target) { mutableStateOf<StateSnapshot?>(null) }
+    var role by remember(client, target) { mutableStateOf<RoleDetailFull?>(null) }
+    if (threadKey == null) {
+        Poller(key = client to target) {
+            state = runCatching { client.state() }.getOrNull()
+            60_000L
+        }
+        if (!isAssistant && state != null && state?.activeEngine?.provider.isNullOrBlank()) {
+            LaunchedEffect(client, roleId) { role = runCatching { client.roleDetail(roleId).role }.getOrNull() }
+        }
+    }
+    val defaultEngine = when {
+        threadKey != null -> replyEngine
+        isAssistant -> state?.assistantEngine
+        else -> state?.roleDefault(role)
+    }
+    val fast = rememberCodexFast(client)
+    val displayedEngine = newEngine ?: defaultEngine
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(ImageEncoder.MAX_IMAGES),
     ) { uris ->
@@ -332,6 +352,7 @@ private fun ConversationComposer(
     }
 
     fun send() {
+        if (client.codexFast.state.value.blocksSend(displayedEngine?.provider)) return
         val text = input.trim()
         val imgs = pendingImages.map { it.second }
         val sc = uploadScope?.takeIf { pendingUploads.isNotEmpty() }
@@ -383,23 +404,6 @@ private fun ConversationComposer(
             } finally { sending = false }
         }
     }
-    // 新建和已有话题的默认引擎可能不同。只展示服务端给出的默认值，发送仍然只传手选的覆盖。
-    var state by remember(client, target) { mutableStateOf<StateSnapshot?>(null) }
-    var role by remember(client, target) { mutableStateOf<RoleDetailFull?>(null) }
-    if (threadKey == null) {
-        Poller(key = client to target) {
-            state = runCatching { client.state() }.getOrNull()
-            60_000L
-        }
-        if (!isAssistant && state != null && state?.activeEngine?.provider.isNullOrBlank()) {
-            LaunchedEffect(client, roleId) { role = runCatching { client.roleDetail(roleId).role }.getOrNull() }
-        }
-    }
-    val defaultEngine = when {
-        threadKey != null -> replyEngine
-        isAssistant -> state?.assistantEngine
-        else -> state?.roleDefault(role)
-    }
     val quota = rememberQuota(client, newEngine ?: defaultEngine, timezone ?: state?.timezone)
     Column(Modifier.glassBar()) {
         Row(
@@ -409,15 +413,17 @@ private fun ConversationComposer(
             Box(Modifier.weight(1f)) {
                 DraftEnginePicker(client, newEngine, defaultLabel = defaultEngine?.pickerLabel) { newEngine = it }
             }
-            if (quota != null) QuotaButton(quota, Modifier.weight(1.65f, fill = false))
+            if (displayedEngine?.provider == "codex") CodexFastButton(client, fast, displayedEngine.model, !sending) { snackbar.showSnackbar(it) }
+            else if (quota != null) QuotaButton(quota, Modifier.weight(1.65f, fill = false))
         }
+        if (displayedEngine?.provider == "codex" && quota != null) QuotaButton(quota, Modifier.padding(horizontal = 12.dp))
         OwnwardComposer(
             input = input,
             onInput = { input = it; if (it.isNotEmpty()) onEditing() },
             pendingImages = pendingImages,
             onRemoveImage = { uri -> if (!sending) pendingImages = pendingImages.filterNot { it.first == uri } },
             onPickImages = { onEditing(); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-            canSend = !sending && !processingAttachment && !(quoteDraft != null && quoteBlocked),
+            canSend = !sending && !processingAttachment && !(quoteDraft != null && quoteBlocked) && !fast.blocksSend(displayedEngine?.provider),
             quoteDraft = quoteDraft,
             onClearQuote = onClearQuote,
             busy = sending || processingAttachment,
@@ -450,6 +456,7 @@ fun AssistantScreen(
     onHandoff: (String) -> Unit,
     onNewChat: (String) -> Unit,
 ) {
+    val fast by client.codexFast.state.collectAsState()
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
@@ -582,7 +589,10 @@ fun AssistantScreen(
     }
 
     val answer: suspend (String, String, List<AskUserPick>) -> Boolean = { askId, text, picks ->
-        val r = try { client.assistantAnswer(text, askId, picks, AskMutationIds.take(askId), thread?.key) }
+        val r = try {
+            check(!client.codexFast.state.value.blocksSend(st?.replyEngine?.provider)) { tr("正在保存 Fast 设置，请稍候", "Saving Fast settings; please wait") }
+            client.assistantAnswer(text, askId, picks, AskMutationIds.take(askId), thread?.key)
+        }
             catch (e: Exception) { if (e is CancellationException) throw e; AssistantResult(false, e.message ?: "") }
         if (r.ok) AskMutationIds.done(askId)
         if (r.ok && r.msg != ASK_ALREADY_ANSWERED) arm(r.id)
@@ -679,7 +689,7 @@ fun AssistantScreen(
                 items(decisions.size, key = { "request-" + decisions[it].id }) { i ->
                     BoardDecision(approvalCenter, decisions[i])
                 }
-                if (controls.isNotEmpty()) item("control") { ThreadControls(client, controls, snackbar) { refresh() } }
+                if (controls.isNotEmpty()) item("control") { ThreadControls(client, snapshot, controls, snackbar) { refresh() } }
                 if (consults.isNotEmpty()) item("consult") {
                     Box(Modifier.padding(horizontal = 16.dp)) { ConsultCard(consults) }
                 }
@@ -689,11 +699,14 @@ fun AssistantScreen(
                 }
                 items(thread.turns.size, key = { "turn-" + thread.turns[thread.turns.lastIndex - it].key }) { i ->
                     val idx = thread.turns.lastIndex - i
-                    AssistantTurn(client, thread.turns[idx], idx, assistantName, snapshot, work.orEmpty(), !archived, answer,
+                    AssistantTurn(client, thread.turns[idx], idx, assistantName, snapshot, work.orEmpty(), !archived && !fast.blocksSend(snapshot.replyEngine?.provider), answer,
                         onOpenTask = onOpenTask,
                         onChoose = { askId, roleId -> post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched"), askId) },
                         onResend = { message ->
-                            post({ client.assistantSend(message.text, "m-" + java.util.UUID.randomUUID(), resendOf = message.id, threadId = thread.key) },
+                            post({
+                                check(!client.codexFast.state.value.blocksSend(st?.replyEngine?.provider)) { tr("正在保存 Fast 设置，请稍候", "Saving Fast settings; please wait") }
+                                client.assistantSend(message.text, "m-" + java.util.UUID.randomUUID(), resendOf = message.id, threadId = thread.key)
+                            },
                                 tr("已重发", "Resent"))
                         },
                         onSelfDispatch = onSelfDispatch,
@@ -713,6 +726,7 @@ fun AssistantScreen(
 @Composable
 internal fun ThreadControls(
     client: OwnwardClient,
+    state: AssistantState?,
     controls: List<AssistantTurnControl>,
     snackbar: SnackbarHostState,
     refresh: suspend () -> Unit,
@@ -749,7 +763,7 @@ internal fun ThreadControls(
     }
 
 
-    AssistantTurnControlsSection(controls, stoppingTargets, busyControlTargets,
+    AssistantTurnControlsSection(state, controls, stoppingTargets, busyControlTargets,
         onStop = { runControl("stop", it) },
         onWithdraw = { runControl("withdraw", it) },
         onResolve = { runControl("resolve", it, "MARK_UNKNOWN_OUTCOME") },
@@ -955,6 +969,7 @@ private fun AsDispatchRow(d: ai.ownward.app.data.AssistantDispatch, work: List<W
 
 @Composable
 private fun AssistantTurnControlsSection(
+    state: AssistantState?,
     controls: List<AssistantTurnControl>,
     stoppingTargets: Set<String>,
     busyTargets: Set<String>,
@@ -1014,9 +1029,9 @@ private fun AssistantTurnControlsSection(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (!active.partial.isNullOrBlank()) {
+                        active.progressText?.let { progress ->
                             Text(
-                                active.partial.trim(),
+                                progress,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 3,
@@ -1049,14 +1064,20 @@ private fun AssistantTurnControlsSection(
                             }
                         }
                     }
+                    if (ctrl.active != null && ctrl.queued.isNotEmpty() && state?.breaker == null && ctrl.stalled == null) {
+                        Text(tr("本轮结束后自动依次处理", "Processed in order after this turn"),
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     ctrl.queued.forEach { q ->
+                        val message = state?.messages?.firstOrNull { it.id == q.messageId && it.role == "user" }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                tr("排队中 · 等待上一轮结束", "Queued · waiting for current turn"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(queuedTurnLabel(message?.ts, nowMs), style = MaterialTheme.typography.bodySmall)
+                                message?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { preview ->
+                                    Text(preview.take(80), style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                             if (q.queueId.isNotEmpty()) {
                                 TextButton(
                                     enabled = q.queueId !in busyTargets,

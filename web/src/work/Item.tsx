@@ -35,7 +35,7 @@ import { ItemMenu } from "./gaps.tsx";
 import { composeTarget, roleColor, whoName } from "./list-model.ts";
 import { ReportCard } from "./ReportCard.tsx";
 import { RunningCard } from "./RunningCard.tsx";
-import { AssistantThreadBar, Collaboration } from "./Collaboration.tsx";
+import { AssistantHistory, AssistantThreadBar, Collaboration } from "./Collaboration.tsx";
 import { chatScrollMemory } from "./scroll-memory.ts";
 // 面板（四页 + diff 解析 + 过程视图）按需拆 chunk，不进首屏（W6 五块合并后 main.js 237KB 超预算时拆的）。
 // 面板的 CSS 在 styles.ts（chunk 里 import 的 CSS 不会被加载）；选中一件事就预取，≥1440 默认开也不会白一下
@@ -334,7 +334,9 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
         {target.kind !== "session"
           ? <div class="nx-main nx-scroll"><div class="nx-main-col"><ConclusionView item={item} data={d?.data || null} loading={!!d?.loading} error={d?.error || ""} /></div></div>
           : !model || !dev ? <div class="nx-main nx-scroll"><div class="nx-main-col"><div class="nx-state" data-state={sv?.error || d?.error ? "error" : "loading"}>{sv?.error || d?.error || t("正在载入会话…")}</div></div></div>
-          : <ChatView model={model} dev={dev} agent={agent} item={item} task={task} sessionId={sessionId} activeTurn={panel === "process" ? r.turn ?? latestKey : null} error={sv?.error || ""} head={headCard} memory={chatScrollMemory} />}
+          : <ChatView model={model} dev={dev} agent={agent} item={item} task={task} sessionId={sessionId} activeTurn={panel === "process" ? r.turn ?? latestKey : null} error={sv?.error || ""} head={<>{headCard}
+              {target.kind === "session" && !thread && <AssistantHistory origin={d?.data?.assistantThread} agent={agent} />}
+            </>} memory={chatScrollMemory} />}
         {target.kind === "session" && <Dock sessionId={sessionId} />}
         {/* key：换一件事就是一个新输入框，跨会话复用同一个 DOM 会把 A 发送失败退回的草稿塞进 B（评审 H1） */}
         <Composer key={item.id} item={item} target={target} dev={dev}

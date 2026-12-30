@@ -132,15 +132,23 @@ fun visibleTurnControls(st: AssistantState?): List<AssistantTurnControl> {
     return raw.filter { it.active != null || it.queued.isNotEmpty() || it.stalled != null }
 }
 
-/** 这一块现在什么状态：正在安排 > 没处理完 > 等你选角色 > ask_user 卡等你回答 > 派出去等批准 > 在跑 > 结论 */
+internal val AsThread.turnIds: Set<String>
+    get() = if (turns.isEmpty()) setOf(key) else turns.map { it.key }.toSet()
+
+/** 这一块现在什么状态：控制态 > 正在安排 > 没处理完 > 等你选角色 > ask_user 卡等你回答 > 派出去等批准 > 在跑 > 结论 */
 fun asThreadState(g: AsThread, st: AssistantState, task: TaskLookup = { "" }): AsState {
     val resolved = st.resolvedAsks.toSet()
-    val memberIds = if (g.turns.isNotEmpty()) g.turns.map { it.key }.toSet() else setOf(g.key)
-    val activeControlMatch = visibleTurnControls(st).any { c ->
-        val mid = c.active?.messageId
-        (mid != null && mid in memberIds) || c.queued.any { it.messageId in memberIds }
+    val controls = chatControls(st, g)
+    if (controls.any { it.active?.waiting == true }) return AsState("ask", tr("本轮等待你决定", "Waiting for your decision"))
+    if (controls.any { it.active != null }) {
+        val count = controls.sumOf { it.queued.size }
+        return AsState("run", if (count > 0) tr("本轮正在处理 · $count 条排队中", "Processing this turn · $count queued")
+            else tr("本轮正在处理", "Processing this turn"))
     }
-    if (memberIds.any { it in st.busy } || activeControlMatch) {
+    if (controls.any { it.stalled != null }) return AsState("bad", tr("有一轮卡在等待结果", "Turn stalled waiting for result"))
+    if (controls.any { it.queued.isNotEmpty() }) return AsState("run", tr("消息排队中", "Message queued"))
+    val memberIds = g.turnIds
+    if (memberIds.any { it in st.busy }) {
         return if (st.breaker != null) AsState("bad", tr("后台 AI 已暂停", "Background AI paused"))
         else AsState("run", tr("正在安排", "Arranging"))
     }
@@ -754,19 +762,36 @@ fun stepRowVerb(step: AssistantTurnStep): String = when (step.tool) {
     else -> if (step.tool.startsWith("shift_")) tr("定时任务", "Shift") else step.tool
 }
 
+fun queuedTurnLabel(ts: String?, nowMs: Long): String {
+    val queuedMs = isoMsOrNull(ts)?.takeIf { nowMs - it >= 1_000 } ?: return tr("消息排队中", "Message queued")
+    val elapsed = elapsedText(nowMs - queuedMs)
+    return tr("已排队 $elapsed", "Queued for $elapsed")
+}
+
+val AssistantActiveTurn.progressText: String?
+    get() = partial?.trim()?.takeIf { it.isNotEmpty() } ?: lastProgress?.trim()?.takeIf { it.isNotEmpty() }
+
 data class ActiveTurnHeadline(val title: String, val detail: String? = null)
 
 fun activeTurnHeadline(active: AssistantActiveTurn, stopping: Boolean = false): ActiveTurnHeadline {
     if (stopping) return ActiveTurnHeadline(tr("正在停止本轮…", "Stopping this turn…"))
     if (active.waiting) return ActiveTurnHeadline(tr("本轮等待你决定", "Waiting for your decision"))
-    val ct = active.currentTool
-    if (active.phase == "tool" && ct != null && ct.tool.isNotEmpty()) {
-        val d = ct.detail?.trim()?.takeIf { it.isNotEmpty() }
-        return ActiveTurnHeadline(toolHeadlineLabel(ct.tool), d)
+    val running = active.runningTools
+    if (running.size > 1) {
+        val count = running.size
+        return ActiveTurnHeadline(
+            tr("正在并行调用 $count 个工具", "Calling $count tools in parallel"),
+            running.map { it.tool }.distinct().joinToString(" · "),
+        )
+    }
+    val current = active.currentTool?.takeIf { active.phase == "tool" }
+    val tool = running.firstOrNull()?.tool ?: current?.tool
+    if (!tool.isNullOrEmpty()) {
+        val detail = current?.takeIf { it.tool == tool }?.detail?.trim()?.takeIf { it.isNotEmpty() }
+        return ActiveTurnHeadline(toolHeadlineLabel(tool), detail)
     }
     return when (active.phase) {
         "responding" -> ActiveTurnHeadline(tr("正在生成回复…", "Writing reply…"))
-        "thinking" -> ActiveTurnHeadline(tr("正在深度思考…", "Thinking deeply…"))
         else -> ActiveTurnHeadline(tr("本轮正在处理", "Processing this turn"))
     }
 }
@@ -790,7 +815,8 @@ fun activeTurnMeta(active: AssistantActiveTurn, nowMs: Long = System.currentTime
         } else ""
     } else ""
     val count = active.stepCount ?: 0
-    val steps = if (count > 0) {
+    // Codex 在工具完成后才计数，不能将上一步的序号标到在途调用上。
+    val steps = if (count > 0 && active.runningTools.isEmpty()) {
         if (active.phase == "tool") tr("第 $count 步", "Step $count") else tr("已完成 $count 步", "$count steps")
     } else ""
     val errCount = active.errorCount ?: 0
@@ -799,18 +825,19 @@ fun activeTurnMeta(active: AssistantActiveTurn, nowMs: Long = System.currentTime
     var heartbeat = ""
     var heartbeatQuiet = false
     if (!active.waiting) {
+        val start = active.runningTools.mapNotNull { isoMsOrNull(it.startedAt) }.minOrNull()
         val lastMs = isoMsOrNull(active.lastEventAt)
-        if (lastMs != null) {
+        if (start != null) {
+            val txt = elapsedText(nowMs - start)
+            heartbeat = if (active.runningTools.size > 1) tr("最长已运行 $txt", "Longest running for $txt")
+                else tr("工具已运行 $txt", "Tool running for $txt")
+        } else if (active.runningTools.isEmpty() && lastMs != null) {
             val gapMs = maxOf(0L, nowMs - lastMs)
             when {
-                active.phase == "thinking" && gapMs >= 15_000L -> {
-                    val txt = elapsedText(gapMs)
-                    heartbeat = tr("等待模型返回已 $txt", "Waiting on model $txt")
-                }
-                gapMs >= 60_000L -> {
+                gapMs >= 15_000L -> {
                     val txt = elapsedText(gapMs)
                     heartbeat = tr("已 $txt 无新事件", "No events for $txt")
-                    heartbeatQuiet = true
+                    heartbeatQuiet = gapMs >= 60_000L
                 }
                 gapMs >= 5_000L -> {
                     val txt = elapsedText(gapMs)

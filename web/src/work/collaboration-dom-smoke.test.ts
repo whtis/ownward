@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import type { AssistantThreadOrigin, CollaborationView } from "../types.ts";
 import { useDomHarness } from "../../test/dom-harness.ts";
 
+let AssistantHistory: typeof import("./Collaboration.tsx").AssistantHistory;
 let AssistantThreadBar: typeof import("./Collaboration.tsx").AssistantThreadBar;
 let Collaboration: typeof import("./Collaboration.tsx").Collaboration;
 const { h, render, act } = useDomHarness({
   url: "http://127.0.0.1:4517/?tab=work&item=root",
   setup: async () => {
-    ({ AssistantThreadBar, Collaboration } = await import("./Collaboration.tsx"));
+    ({ AssistantHistory, AssistantThreadBar, Collaboration } = await import("./Collaboration.tsx"));
   },
 });
 const view: CollaborationView = { rootTaskId: "root", lastAt: 1, running: 0, reported: 0, needsAttention: 1, truncated: false, nodes: [
@@ -93,4 +94,20 @@ test("AssistantThreadBar：在子任务详情展示「← 协调会话」事卡�
   await act(() => parentBtn.click());
   expect(new URLSearchParams(location.search).get("item")).toBe("as:mxkjlpvh-kze7h");
   await act(() => render(null, root)); root.remove();
+});
+
+test("接手前文保持对话顺序，只显示文字，不激活历史操作或引用", async () => {
+  const root = document.createElement("div");
+  const origin: AssistantThreadOrigin = { id: "as:a", threadId: "a", title: "", headline: "", siblings: [], history: [
+    { role: "user", text: "先讨论", ts: "2026-12-29T03:00:00Z" },
+    { role: "assistant", text: "<img src=x>按需派发", ts: "2026-12-29T03:01:00Z" },
+    { role: "user", text: "动手", ts: "2026-12-29T03:02:00Z" },
+  ] };
+  await act(() => render(h(AssistantHistory, { origin, agent: "项目负责人" }), root));
+  expect([...root.querySelectorAll(".nx-msg-text")].map(e => e.textContent)).toEqual(["先讨论", "<img src=x>按需派发", "动手"]);
+  expect(root.querySelector(".nx-divider")?.textContent).toContain("由 项目负责人 接手");
+  expect(root.querySelector(".nx-msg-text img,button,a,[data-mi]")).toBeNull();
+  await act(() => render(h(AssistantHistory, { origin: null, agent: "项目负责人" }), root));
+  expect(root.innerHTML).toBe("");
+  await act(() => render(null, root));
 });

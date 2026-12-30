@@ -1,3 +1,4 @@
+import { codexEffortArgs, type EffortFlag } from "./effort.ts";
 import { workflowStartFields } from "../../agent-tools.ts";
 import { isAbsolute } from "path";
 import { codexHomeDir, codexServiceTier, type CodexServiceTier } from "../../codex-catalog.ts";
@@ -90,11 +91,11 @@ export function withCodexOptions(options: CodexOptions, patch: CodexSetOptionsIn
 }
 export function parseCodexNewSession(input: string): void { const v = JSON.parse(input); if (!plain(v) || Object.keys(v).length) throw new Error("new-session input 必须为空对象"); }
 
-export function buildCodexArgs(command: readonly string[], options: CodexOptions, prompt: string, imagePaths: readonly string[], nativeRef?: string, extraConfigArgs: readonly string[] = [], noShell = false): string[] {
+export function buildCodexArgs(command: readonly string[], options: CodexOptions, prompt: string, imagePaths: readonly string[], nativeRef?: string, extraConfigArgs: readonly string[] = [], noShell = false, effortFlag: EffortFlag = "--effort"): string[] {
   // sandbox/add-dir 属于 exec 父命令；放到 `resume` 后会被 resume parser 拒绝。
   const args = [...command, "exec"];
   if (options.model) args.push("--model", options.model);
-  if (options.effort) args.push("--config", `model_reasoning_effort=${JSON.stringify(options.effort)}`);
+  args.push(...codexEffortArgs(options.effort, effortFlag));
   if (extraConfigArgs.length) args.push(...extraConfigArgs);
   if (noShell) {
     // 主助手只靠 Ownward MCP 编排（由 agent-tools 显式预批 mcp_servers.ownward）。

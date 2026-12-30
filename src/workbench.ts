@@ -1,6 +1,9 @@
 // 工作台 API 分发入口与共享 HTTP 工具（由 server.ts 在 Host+Origin 校验与远程令牌鉴权之后调用）。
 import { existsSync } from "fs";
 import { join } from "path";
+import { draftModelResponse, supportsDraftPage } from "./draft-model-page.ts";
+import { forkGuideResponse, modelCapabilitiesResponse, quotaGuideResponse } from "./shared-info-pages.ts";
+import { isLabEnabled } from "./labs.ts";
 import { chooseActionOption } from "./action-choice.ts";
 import { routeApprovals } from "./approvals/routes.ts";
 import { routeAssistant } from "./assistant/routes.ts";
@@ -219,14 +222,48 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if (p === "/api/usage" && url.searchParams.get("provider") === "agy") {
     if (req.method !== "GET") return json({ ok: false }, 405);
     const { agyUsage } = await import("./agy-usage.ts");
-    const response = json({ ok: true, agy: await agyUsage(cfg.providers?.agy) });
+    const agy = await agyUsage(cfg.providers?.agy);
+    const sharedInfo = isLabEnabled("sharedInfoPages");
+    const response = json({ ok: true, agy, ...(sharedInfo ? { quotaGuidePage: "v1" } : {}) });
     response.headers.set("Cache-Control", "no-store");
     return response;
   }
-  if (p === "/api/usage") return json({ ok: true, ...(await (await import("./provider-usage.ts")).providersUsage()) });
+  if (p === "/api/usage") {
+    const usage = await (await import("./provider-usage.ts")).providersUsage();
+    const sharedInfo = isLabEnabled("sharedInfoPages");
+    return json({ ok: true, ...usage, ...(sharedInfo ? { quotaGuidePage: "v1" } : {}) });
+  }
   if (p === "/api/providers/catalog") {
     const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
-    return json(await (await import("./provider-catalog.ts")).providerCatalog({ force }));
+    const catalog = await (await import("./provider-catalog.ts")).providerCatalog({ force });
+    const pilot = isLabEnabled("draftModelPage") && supportsDraftPage(catalog);
+    const sharedInfo = isLabEnabled("sharedInfoPages");
+    const response = json({
+      ...catalog,
+      ...(pilot ? { draftModelPage: "v1" } : {}),
+      ...(sharedInfo ? { sharedInfoPages: { modelCapabilities: "v1", quotaGuide: "v1", forkGuide: "v1" } } : {}),
+    });
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
+  if (p === "/api/providers/draft-model-page") {
+    return draftModelResponse(req, () => isLabEnabled("draftModelPage"),
+      async () => (await import("./provider-catalog.ts")).providerCatalog());
+  }
+  if (p === "/api/providers/quota-guide-page") {
+    return quotaGuideResponse(req, () => isLabEnabled("sharedInfoPages"), {
+      readUsage: async () => (await import("./provider-usage.ts")).providersUsage(),
+      readAgy: async () => (await import("./agy-usage.ts")).agyUsage(cfg.providers?.agy),
+      timezone: () => cfg.timezone || "Asia/Shanghai",
+    });
+  }
+  if (p === "/api/providers/model-capabilities-page") {
+    return modelCapabilitiesResponse(req, () => isLabEnabled("sharedInfoPages"),
+      async () => (await import("./provider-catalog.ts")).providerCatalog());
+  }
+  if (p === "/api/providers/fork-guide-page") {
+    return forkGuideResponse(req, () => isLabEnabled("sharedInfoPages"),
+      () => ({ codexForkEnabled: cfg.providers?.codex?.fork === true }));
   }
 
   for (const route of DOMAIN_ROUTES) {

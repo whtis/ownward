@@ -452,6 +452,7 @@ test("主助手就地操作指定轮次与熔断，恢复后保留输入草稿",
     await act(() => render(h(AssistantView, { itemId: "as:u1" }), root));
     await act(async () => { await refreshAssistant(); });
     expect(root.textContent).toContain("登录认证失效");
+    expect(root.querySelector(".nx-as-queue-hint")).toBeNull();
     expect(root.querySelector(".nx-live-line")).toBeNull();
     expect(button("停止本轮")).toBeUndefined();
     const input = root.querySelector("textarea")!;
@@ -901,6 +902,41 @@ test("主助手进行中展示实时动作、计时、出错计数、流式预�
     await until(() => notice.querySelector(".nx-as-turn-partial"));
     expect(notice.textContent).toContain("正在生成回复…");
     expect(notice.querySelector(".nx-as-turn-partial")?.textContent).toContain("本机与工具链");
+
+    // 暂时没有新正文，工具仍在运行。上一条进度保留在当前话题，追问可独立撤回。
+    CUR = {
+      messages: [
+        ...CUR.messages,
+        { id: "extra", role: "user", threadId: "u-live", text: "补充一条", ts: iso(74) },
+        { id: "more", role: "user", threadId: "u-live", text: "顺便看看", ts: iso(15) },
+        { id: "other", role: "user", text: "另一个话题", ts: iso(10) },
+      ],
+      control: {
+        active: {
+          ...CUR.control!.active!,
+          partial: undefined,
+          lastProgress: "我先看一下最近的工具记录。",
+          phase: "thinking",
+          runningTools: [{ tool: "clawd_sessions", startedAt: iso(12) }],
+        },
+        queued: [{ queueId: "q1", messageId: "extra" }, { queueId: "q2", messageId: "more" }, { queueId: "q3", messageId: "other" }],
+      },
+    };
+    await act(async () => { await refreshAssistant(); await sleep(30); });
+    await until(() => root.querySelector('[data-kind="queued-turn"]'));
+    expect(root.querySelector(".nx-as-focus-block + .nx-as-notices")?.contains(notice)).toBe(true);
+    expect(notice.dataset.phase).toBe("tool");
+    expect(notice.textContent).toContain("正在调用 clawd_sessions");
+    expect(notice.textContent).toContain("工具已运行");
+    expect(notice.querySelector(".nx-as-turn-partial")?.textContent).toBe("我先看一下最近的工具记录。");
+    expect(root.querySelector(".nx-as-queue-hint")?.textContent).toBe("本轮结束后自动依次处理");
+    const queued = root.querySelectorAll('[data-kind="queued-turn"]');
+    expect(queued).toHaveLength(2);
+    expect(queued[0]?.textContent).toContain("已排队 1 分");
+    expect(queued[1]?.textContent).toContain("顺便看看");
+    expect(queued[1]?.querySelector("button")?.textContent).toBe("撤回排队消息");
+    expect(root.querySelector(".nx-as-st")?.textContent).toBe("本轮正在处理 · 2 条排队中");
+    expect((root.querySelector("textarea") as HTMLTextAreaElement).disabled).toBe(false);
   } finally { render(null, root); root.remove(); CUR = ST; }
 });
 

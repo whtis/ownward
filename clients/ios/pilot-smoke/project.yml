@@ -1,0 +1,22 @@
+name: Pilot
+options:
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  PilotTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests]
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        PRODUCT_BUNDLE_IDENTIFIER: ai.ownward.pilottests
+schemes:
+  Pilot:
+    build:
+      targets:
+        PilotTests: [test]
+    test:
+      targets: [PilotTests]

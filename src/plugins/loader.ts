@@ -23,6 +23,7 @@ import {
 import { homedir } from "os";
 import { basename, join, resolve } from "path";
 import { pathToFileURL } from "url";
+import { panelEntry, reconcileLocalPanels, revokePanel } from "./local-panels.ts";
 import { isStrictlyWithin } from "../path-within.ts";
 import { AGENT_SESSION_KINDS, registerAgentTool, type AgentSessionKind, type AgentToolDef } from "../agent-tool-registry.ts";
 import { BRAND_FAVICON_LINK_TAG } from "../brand-icon.ts";
@@ -108,6 +109,7 @@ export interface PluginManifest {
   toolKinds?: AgentSessionKind[];
   notifySource?: string;
   webUrl?: string;
+  localPanel?: { id: string; title: string; platform?: string; file: string };
 }
 
 export interface PluginRoleSummary {
@@ -368,6 +370,23 @@ function parsePluginManifest(entryName: string, rawInput: any, pluginDir: string
   if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || !raw.name.trim()) {
     throw new Error("缺少 name 字段");
   }
+  // 私有面板走独立入口，不挂通用 HTTP、工具、技能或排班。
+  if (raw.localPanel) {
+    const { id, title, platform } = raw.localPanel;
+    if (format !== "ownward" || id !== entryName || typeof title !== "string" || !title.trim()
+      || typeof raw.version !== "string" || !raw.version.trim()
+      || (platform !== undefined && typeof platform !== "string"))
+      throw new Error("本机面板清单或安装目录名称无效");
+    const view = validateCustomViewInput({
+      id, name: title, shortName: raw.name, description: raw.description, kind: "iframe",
+      iframeUrl: `/api/plugins/${id}/local-panel/`,
+    }, "plugin", id);
+    return {
+      id, name: raw.name.trim(), version: raw.version, entry: "index.js",
+      description: view.description, enabled: raw.enabled !== false, manifestFormat: format,
+      localPanel: { id, title: view.name, platform, file: locatePluginManifest(pluginDir)!.file }, views: [{ ...view, localOnly: true }],
+    };
+  }
   const larkPrefixes = Array.isArray(raw.larkPrefixes)
     ? raw.larkPrefixes.filter((x: unknown): x is string => typeof x === "string" && !!x.trim())
     : undefined;
@@ -589,12 +608,23 @@ function registerStdioToolsForPlugin(
 
 export async function loadPlugins(opts: { root?: string; force?: boolean; discoverStdio?: boolean } = {}): Promise<PluginInstance[]> {
   const root = resolve(opts.root ?? defaultPluginsRoot());
+  // 刷新、软链接入和开关可能同时发生。串行提交清单，避免重复启动插件实例。
+  while (loading) await loading.catch(() => {});
   if (!opts.force && loadedPlugins && loadedRoot === root) {
     return [...loadedPlugins.values()];
   }
+  loading = scanPlugins(root, opts.discoverStdio);
+  try { return await loading; }
+  finally { loading = undefined; }
+}
+
+let loading: Promise<PluginInstance[]> | undefined;
+
+async function scanPlugins(root: string, discoverStdio?: boolean): Promise<PluginInstance[]> {
   clearPluginRemoteMcpApps();
   const map = new Map<string, PluginInstance>();
   if (!existsSync(root)) {
+    await reconcileLocalPanels(root, map);
     loadedPlugins = map;
     loadedRoot = root;
     return [];
@@ -643,6 +673,12 @@ export async function loadPlugins(opts: { root?: string; force?: boolean; discov
       continue;
     }
 
+    if (manifest.localPanel) {
+      if (cfg.prerelease?.enabled || (manifest.localPanel.platform && manifest.localPanel.platform !== process.platform)) continue;
+      map.set(entryName, { manifest, dir, realDir, isSymlink, displayDir, toolNames: [],
+        state: manifest.enabled === false ? "disabled" : "ready" });
+      continue;
+    }
     const skillMarkdown = readSkillMarkdown(realDir, entryName);
 
     if (manifest.enabled === false) {
@@ -682,7 +718,7 @@ export async function loadPlugins(opts: { root?: string; force?: boolean; discov
         const client = getOrCreateStdioClient(clientKey, stdioSpec, manifest.toolPolicy);
         const cacheKey = `${manifest.id}:${manifest.version}:${stdioSpec.name}`;
         let declared: McpToolSchema[] | undefined = manifest.mcpTools ?? toolsCache[cacheKey];
-        if (!declared && opts.discoverStdio) {
+        if (!declared && discoverStdio) {
           declared = await client.listTools();
           writeMcpToolsCache(root, cacheKey, declared);
         } else if (!declared && process.env.OWNWARD_TEST !== "1") {
@@ -748,6 +784,7 @@ export async function loadPlugins(opts: { root?: string; force?: boolean; discov
     }
   }
 
+  await reconcileLocalPanels(root, map);
   loadedPlugins = map;
   loadedRoot = root;
   return [...map.values()];
@@ -1063,6 +1100,19 @@ export async function handlePluginLarkIntake(
 }
 
 /** 切换插件启停状态（写入外置 `.plugins-state.json`，绝不污染插件源码目录）。 */
+function isLocalPanelDir(dir: string) {
+  const file = locatePluginManifest(dir)?.file;
+  if (!file) return false;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    return !!(raw.localPanel || raw.extensions?.["ai.ownward"]?.localPanel);
+  } catch { return true; }
+}
+
+function linkId(targetDir: string, id?: string) {
+  return (id?.trim() || basename(targetDir)).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
 export async function togglePlugin(id: string, enabled: boolean, opts: { root?: string } = {}): Promise<PluginInstance[]> {
   if (!PLUGIN_ID_RE.test(id)) throw new Error(`插件 ID 不合法：${id}`);
   const root = resolve(opts.root ?? defaultPluginsRoot());
@@ -1071,6 +1121,7 @@ export async function togglePlugin(id: string, enabled: boolean, opts: { root?: 
   let realDir = pluginDir;
   try { realDir = realpathSync(pluginDir); } catch { throw new Error(`插件链接已失效：${id}`); }
   if (!locatePluginManifest(realDir)) throw new Error(`目录不是有效的插件包：${id}`);
+  if (!enabled && isLocalPanelDir(realDir)) revokePanel(root, id);
   writePluginEnabledState(root, id, Boolean(enabled));
   return await loadPlugins({ root, force: true });
 }
@@ -1084,13 +1135,21 @@ export async function linkPlugin(
   if (!locatePluginManifest(targetDir)) {
     throw new Error(`目录缺少插件清单（ownward.plugin.json / plugin.json / .claude-plugin / .codex-plugin / .mcp.json）：${targetDir}`);
   }
-  const inferredId = (opts.id?.trim() || basename(targetDir)).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  const inferredId = linkId(targetDir, opts.id);
   if (!PLUGIN_ID_RE.test(inferredId)) {
     throw new Error(`插件 ID 不合法：${inferredId}`);
   }
   const root = resolve(opts.root ?? defaultPluginsRoot());
   if (!existsSync(root)) mkdirSync(root, { recursive: true });
   const linkPath = join(root, inferredId);
+  if (isLocalPanelDir(targetDir)) {
+    const located = locatePluginManifest(targetDir)!;
+    const raw = JSON.parse(readFileSync(located.file, "utf8"));
+    const meta = parsePluginManifest(inferredId, raw, targetDir, located.format);
+    panelEntry(targetDir);
+    if (meta.localPanel?.id !== inferredId) throw new Error("请使用插件原始目录名接入本机面板");
+    if (meta.localPanel.platform && meta.localPanel.platform !== process.platform) throw new Error("此插件不支持当前系统");
+  }
   if (existsSync(linkPath)) {
     const st = lstatSync(linkPath);
     if (st.isSymbolicLink()) {
@@ -1101,6 +1160,7 @@ export async function linkPlugin(
       throw new Error(`目标位置已存在非符号链接目录 ${linkPath}（如需替换请传 --replace）`);
     }
   }
+  if (isLocalPanelDir(targetDir)) revokePanel(root, inferredId);
   symlinkSync(targetDir, linkPath, process.platform === "win32" ? "junction" : "dir");
   await loadPlugins({ root, force: true, discoverStdio: true });
   return { id: inferredId, linkPath, targetDir };
@@ -1113,6 +1173,7 @@ export async function unlinkPlugin(id: string, opts: { root?: string; force?: bo
   if (!existsSync(linkPath)) return false;
   const st = lstatSync(linkPath);
   if (st.isSymbolicLink()) {
+    if (isLocalPanelDir(linkPath)) revokePanel(root, id);
     removeDirLinkSafe(linkPath);
   } else if (opts.force) {
     rmSync(linkPath, { recursive: true, force: true });
@@ -1123,11 +1184,11 @@ export async function unlinkPlugin(id: string, opts: { root?: string; force?: bo
   return true;
 }
 
-function serializePluginList(list: PluginInstance[], root: string) {
+function serializePluginList(list: PluginInstance[], root: string, local?: boolean) {
   return {
     ok: true,
     pluginsRoot: shortHome(resolve(root)),
-    plugins: list.map((x) => ({
+    plugins: list.filter(x => !x.manifest.localPanel || local).map((x) => ({
       id: x.manifest.id,
       name: x.manifest.name,
       version: x.manifest.version,
@@ -1145,6 +1206,7 @@ function serializePluginList(list: PluginInstance[], root: string) {
       hasSkill: Boolean(x.skillMarkdown),
       shiftsCount: x.manifest.shifts?.length ?? 0,
       monitorsCount: x.manifest.monitors?.length ?? 0,
+      ...(x.manifest.localPanel ? { panelTitle: x.manifest.localPanel.title } : {}),
       ...(x.manifest.webUrl ? { webUrl: x.manifest.webUrl } : {}),
     })),
   };
@@ -1214,16 +1276,17 @@ ${BRAND_FAVICON_LINK_TAG}
 export async function routePlugins(
   req: Request,
   url: URL,
-  opts: { root?: string; dataRoot?: string; fetchImpl?: typeof fetch } = {},
+  opts: { root?: string; dataRoot?: string; fetchImpl?: typeof fetch; local?: boolean } = {},
 ): Promise<Response | null> {
   const p = url.pathname;
   const root = opts.root ?? defaultPluginsRoot();
   const dataRoot = opts.dataRoot ?? DATA;
+  const denied = () => Response.json({ ok: false, msg: "请在本机工作台管理本机插件" }, { status: 403 });
   const collectPluginViews = async (): Promise<CustomViewSpec[]> => {
     const list = await loadPlugins({ root });
     const out: CustomViewSpec[] = [];
     for (const plg of list) {
-      if (plg.state !== "ready" || !plg.manifest.views?.length) continue;
+      if (plg.state !== "ready" || !plg.manifest.views?.length || (plg.manifest.localPanel && !opts.local)) continue;
       out.push(...plg.manifest.views);
     }
     return out;
@@ -1231,7 +1294,7 @@ export async function routePlugins(
 
   if (req.method === "GET" && p === "/api/plugins") {
     const list = await loadPlugins({ root, force: url.searchParams.get("refresh") === "1" });
-    return new Response(JSON.stringify(serializePluginList(list, root)), { headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify(serializePluginList(list, root, opts.local)), { headers: { "Content-Type": "application/json" } });
   }
 
   if (req.method === "POST" && p === "/api/plugins/link") {
@@ -1239,13 +1302,16 @@ export async function routePlugins(
       const body = await req.json().catch(() => ({})) as { targetDir?: unknown; id?: unknown; replace?: unknown };
       const targetDir = typeof body.targetDir === "string" ? body.targetDir.trim() : "";
       if (!targetDir) return new Response(JSON.stringify({ ok: false, msg: "缺少本地插件目录路径 targetDir" }), { status: 400, headers: { "Content-Type": "application/json" } });
-      const linked = await linkPlugin(targetDir, {
+      const target = realpathSync(resolve(targetDir.startsWith("~/") ? join(homedir(), targetDir.slice(2)) : targetDir));
+      const id = linkId(target, typeof body.id === "string" ? body.id : undefined);
+      if (!opts.local && (isLocalPanelDir(target) || (PLUGIN_ID_RE.test(id) && isLocalPanelDir(join(root, id))))) return denied();
+      const linked = await linkPlugin(target, {
         root,
         ...(typeof body.id === "string" && body.id.trim() ? { id: body.id.trim() } : {}),
         replace: body.replace === true,
       });
       const list = await loadPlugins({ root, force: true });
-      return new Response(JSON.stringify({ ...serializePluginList(list, root), linked }), { headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ ...serializePluginList(list, root, opts.local), linked }), { headers: { "Content-Type": "application/json" } });
     } catch (e) {
       return new Response(JSON.stringify({ ok: false, msg: e instanceof Error ? e.message : String(e) }), { status: 400, headers: { "Content-Type": "application/json" } });
     }
@@ -1256,9 +1322,10 @@ export async function routePlugins(
       const body = await req.json().catch(() => ({})) as { id?: unknown };
       const id = typeof body.id === "string" ? body.id.trim() : "";
       if (!id) return new Response(JSON.stringify({ ok: false, msg: "缺少插件 id" }), { status: 400, headers: { "Content-Type": "application/json" } });
+      if (!opts.local && PLUGIN_ID_RE.test(id) && isLocalPanelDir(join(root, id))) return denied();
       const ok = await unlinkPlugin(id, { root });
       const list = await loadPlugins({ root, force: true });
-      return new Response(JSON.stringify({ ...serializePluginList(list, root), removed: ok }), { status: ok ? 200 : 404, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ ...serializePluginList(list, root, opts.local), removed: ok }), { status: ok ? 200 : 404, headers: { "Content-Type": "application/json" } });
     } catch (e) {
       return new Response(JSON.stringify({ ok: false, msg: e instanceof Error ? e.message : String(e) }), { status: 400, headers: { "Content-Type": "application/json" } });
     }
@@ -1451,8 +1518,9 @@ export async function routePlugins(
       if (typeof body.enabled !== "boolean") {
         return new Response(JSON.stringify({ ok: false, message: "缺少布尔字段 enabled" }), { status: 400, headers: { "Content-Type": "application/json" } });
       }
+      if (!opts.local && isLocalPanelDir(join(root, toggleMatch[1]!))) return denied();
       const list = await togglePlugin(toggleMatch[1]!, body.enabled, { root });
-      return new Response(JSON.stringify(serializePluginList(list, root)), { headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify(serializePluginList(list, root, opts.local)), { headers: { "Content-Type": "application/json" } });
     } catch (e) {
       return new Response(JSON.stringify({ ok: false, message: e instanceof Error ? e.message : String(e) }), { status: 400, headers: { "Content-Type": "application/json" } });
     }

@@ -130,6 +130,16 @@ enum AchaiMenuIcon {
 
 // MARK: - 集成在 Ownward.app 内的阿柴桌宠总控
 
+struct PetBellGate {
+    private var nextRing: TimeInterval = 0
+
+    mutating func admit(visible: Bool, demo: Bool, now: TimeInterval) -> Bool {
+        guard visible, !demo, now >= nextRing else { return false }
+        nextRing = now + 3
+        return true
+    }
+}
+
 @MainActor
 final class OwnwardPetManager: NSObject {
     private static let enabledKey = "achaiPetEnabled"
@@ -141,6 +151,7 @@ final class OwnwardPetManager: NSObject {
     private var hotKey: GlobalHotKey?
 
     private var snapshot = OwnwardSnapshot()
+    private var bellGate = PetBellGate()
     private var demoState: PetState? = nil
     private var currentSize: PetSize = PetSize.saved
 
@@ -198,9 +209,14 @@ final class OwnwardPetManager: NSObject {
             self?.togglePetEnabled()
         }
 
-        client.onSnapshot = { [weak self] snap in
-            self?.snapshot = snap
-            self?.syncUI()
+        client.onSnapshot = { [weak self] snap, ring in
+            guard let self else { return }
+            self.snapshot = snap
+            self.syncUI()
+            if ring && self.bellGate.admit(visible: self.petController.isPetVisible, demo: self.demoState != nil,
+                                           now: ProcessInfo.processInfo.systemUptime) {
+                self.petController.petView.playBell()
+            }
         }
         client.onFeedData = { [weak self] data in
             self?.onFeedData?(data)
@@ -236,6 +252,7 @@ final class OwnwardPetManager: NSObject {
     }
 
     func reconnectForConnectionChange() {
+        bellGate = PetBellGate()
         client.reconnectForConnectionChange()
         syncUI()
     }
@@ -397,11 +414,11 @@ final class OwnwardPetManager: NSObject {
         demoMenu.addItem(.separator())
 
         let demoLabels: [(PetState, String)] = [
-            (.idle, "演示：空闲（idle · 呼吸打盹）"),
-            (.running, "演示：在跑（running · 轻快办理）"),
-            (.waiting, "演示：等你拍板（waiting · 暖琥珀轻跳）"),
-            (.review, "演示：有结果未读（review · 蓝点点头）"),
-            (.failed, "演示：出错（failed · 红标轻摇）")
+            (.idle, "演示：空闲（idle · 呼吸眨眼）"),
+            (.running, "演示：在跑（running · 低头扫视）"),
+            (.waiting, "演示：等你拍板（waiting · 按铃等你）"),
+            (.review, "演示：有结果未读（review · 按铃提醒）"),
+            (.failed, "演示：出错（failed · 垂耳轻摇）")
         ]
         for (st, title) in demoLabels {
             let item = NSMenuItem(title: title, action: #selector(selectDemoState(_:)), keyEquivalent: "")
@@ -460,21 +477,24 @@ final class OwnwardPetManager: NSObject {
     }
 
     @objc private func selectLiveMode() {
-        demoState = nil
-        syncUI()
+        showDemo(nil)
     }
 
     @objc private func selectDemoState(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let st = PetState(rawValue: raw) else { return }
-        demoState = st
-        syncUI()
+        showDemo(st)
     }
 
     private func cycleDemoState() {
         let order: [PetState?] = [nil, .idle, .running, .waiting, .review, .failed]
         let idx = order.firstIndex(where: { $0 == demoState }) ?? 0
-        demoState = order[(idx + 1) % order.count]
+        showDemo(order[(idx + 1) % order.count])
+    }
+
+    private func showDemo(_ state: PetState?) {
+        demoState = state
         syncUI()
+        petController.petView.previewAction(state)
     }
 
     @objc private func openWorkbench() {

@@ -1,8 +1,8 @@
 #ifndef AppVersion
-  #define AppVersion "4.14.0"
+  #define AppVersion "4.15.0"
 #endif
 #ifndef AppBuild
-  #define AppBuild "202612291"
+  #define AppBuild "202612301"
 #endif
 #ifndef StageDir
   #define StageDir "dist\stage"
@@ -47,6 +47,7 @@ Name: "autostart"; Description: "Start Ownward in system tray when Windows logs 
 [Files]
 Source: "{#StageDir}\Ownward.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\ownward-updater-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\BUILD-INFO.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\resources\*"; DestDir: "{app}\resources"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -82,22 +83,27 @@ end;
 
 procedure StopExistingOwnwardInAppDir();
 var
-  ExistingExe: String;
+  AppDirEscaped: String;
   PsCmd: String;
   ResultCode: Integer;
 begin
-  ExistingExe := ExpandConstant('{app}\Ownward.exe');
-  if FileExists(ExistingExe) then
-  begin
-    Exec(ExistingExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(800);
-  end;
-  // Path-scoped cleanup: ONLY stop Ownward.exe / bun.exe whose ExecutablePath starts with the install directory
+  if not DirExists(ExpandConstant('{app}')) then
+    Exit;
+  // Avoid invoking old Ownward.exe --quit (v4.10.0-v4.12.0 launches a full GUI if idle or spawns extra bun.exe / updater-helper).
+  // Use single-quoted PowerShell with zero inner double quotes to stop path-scoped processes under {app} and wait until exited.
+  AppDirEscaped := ExpandConstant('{app}');
+  StringChangeEx(AppDirEscaped, '''', '''''', True);
   PsCmd :=
-    '$app = [IO.Path]::GetFullPath(''' + ExpandConstant('{app}') + ''').TrimEnd(''\'') + ''\''; ' +
-    'Get-CimInstance Win32_Process -Filter "Name=''Ownward.exe'' OR Name=''bun.exe''" -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($app, [StringComparison]::OrdinalIgnoreCase) } | ' +
-    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
+    '$app = [IO.Path]::GetFullPath(''' + AppDirEscaped + ''').TrimEnd(''\'') + ''\''; ' +
+    'for ($round = 0; $round -lt 25; $round++) { ' +
+    '  $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ' +
+    '    $_.ExecutablePath -and $_.ExecutablePath.StartsWith($app, [StringComparison]::OrdinalIgnoreCase) ' +
+    '  }); ' +
+    '  if ($procs.Count -eq 0) { break }; ' +
+    '  $ordered = @($procs | Where-Object { $_.Name -ieq ''Ownward.exe'' }) + @($procs | Where-Object { $_.Name -ine ''Ownward.exe'' }); ' +
+    '  foreach ($p in $ordered) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
+    '  Start-Sleep -Milliseconds 200 ' +
+    '}';
   Exec('powershell.exe', '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + PsCmd + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

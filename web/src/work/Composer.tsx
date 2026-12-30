@@ -24,6 +24,8 @@ import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
 import { threadTierLabel } from "../new/codex-tier.ts";
+import { CodexFastToggle } from "../new/CodexFastToggle.tsx";
+import { codexFastSaving } from "../new/codex-fast.ts";
 import { caps, modelDisplayName, refreshCatalog } from "../new/catalog.ts";
 import { addUploads, clearUploads, isImageFile, kb, removeUpload, uploadsFor, type Upload } from "../new/uploads.ts";
 import { control, interrupt, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
@@ -204,6 +206,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
 
   const send = async () => {
     const el = ref.current; if (!el || sending || busy || breaker) return;
+    if (codexTarget && codexFastSaving.value) { toast(t("正在保存 Fast 设置，请稍候")); return; }
     if (up.uploading.value > 0) { toast(t("文件还在上传，请稍候"), "bad"); return; }
     const snapshot = el.value, text = snapshot.trim();
     const curFiles = up.files.value;
@@ -305,6 +308,8 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
   }, [pop]);
   // 预览默认值只用于显示，发送时仍只传本人显式选择的 engine。
   const ae = engine || defaultEngine || daemonState.value?.assistantEngine || {};
+  // 分叉在首条消息发送时取默认档位；session 输入也必须等这次保存完成。
+  const codexTarget = (target.kind === "session" ? dev?.backend || dev?.providerId : ae.provider) === "codex";
   const quota = target.kind === "assistant" ? ae : target.kind === "session" && dev && !dev.quotaUnavailable && !dev.stale
     ? { provider: dev.providerId || dev.backend, model: dev.model } : null;
   const ctx = dev && target.kind === "session" ? ctxInfo(dev) : null;
@@ -312,7 +317,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
   const mode = approvalMode ? modeLabel(approvalMode) : "";
   const sendButton = (
     <button type="button" class="nx-btn sm primary nx-send" aria-keyshortcuts="Enter"
-      disabled={!usable || sending || busy || !!breaker || uploading > 0} onClick={() => void send()}>
+      disabled={!usable || sending || busy || !!breaker || uploading > 0 || (codexTarget && codexFastSaving.value)} onClick={() => void send()}>
       {t(running ? "排队" : "发送")}
       <kbd>{startPage ? <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M17 4v5a3 3 0 0 1-3 3H3m5-5-5 5 5 5" /></svg> : "⏎"}</kbd>
     </button>
@@ -424,6 +429,7 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
                 )}
                 {pop === "relay" && <LazyHandoff sessionId={sessionId} dev={dev} onClose={() => setPop("")} />}
               </span>
+              {p === "codex" && <CodexFastToggle model={dev.model} disabled={sending} />}
               {mode && (
                 <span class="nx-pop-anchor" ref={approvalPopRef}>
                   <button type="button" class="nx-chip" data-mode={approvalMode || undefined} aria-expanded={pop === "approval"} title={t("切换当前会话的审批档位")} onClick={() => setPop(pop === "approval" ? "" : "approval")}>
@@ -447,23 +453,18 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
             const label = p
               ? [ENGINE_SHORT[p] || p, mName, ae.effort].filter(Boolean).join(" · ")
               : (mName || emptyEngineLabel || t("跟随角色"));
-            const fast = p === "codex" && c.codexTier?.effective === "priority" && c.codexFast?.[ae.model || c.caps.codex?.defaultModel || ""] === true;
-            const fullLabel = fast ? label + " · " + t("默认 Fast") : label;
             const hint = t("选择本次发送的模型与思考深度");
             return (
+              <span class="nx-composer-models">
               <span class="nx-pop-anchor">
                 <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" data-override={engine ? "true" : undefined}
-                  disabled={sending} title={startPage ? fullLabel + "\n" + hint : hint} aria-label={startPage ? fullLabel : undefined}
+                  disabled={sending} title={startPage ? label + "\n" + hint : hint} aria-label={startPage ? label : undefined}
                   aria-haspopup="dialog" aria-expanded={pop === "draft"} onClick={() => setPop(pop === "draft" ? "" : "draft")}>
                   {startPage ? <>
                     <span class="nx-start-model">{mName || ENGINE_SHORT[p] || p || label}</span>
                     {ae.effort && <span class="nx-start-effort">{ae.effort}</span>}
-                    {fast && <span class="nx-start-fast">
-                      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m11.5 2-8 9h6l-1 7 8-10h-6z" /></svg>Fast
-                    </span>}
                   </> : <>
                     <span>{label}</span>
-                    {fast && <b class="nx-tier-badge">{t("默认 Fast")}</b>}
                     <span class="nx-eng-chev" aria-hidden="true">▾</span>
                   </>}
                 </button>
@@ -480,6 +481,8 @@ export function Composer({ item, target, dev, onSend, placeholder: ph, busy, abo
                     }}
                   />
                 )}
+              </span>
+              {p === "codex" && <CodexFastToggle model={ae.model} disabled={sending} />}
               </span>
             );
           })()}

@@ -1,73 +1,84 @@
 import Cocoa
+import QuartzCore
 
-// MARK: - 渲染协议（预留 Codex Pets Sprite Sheet 扩展位）
+struct PetClip {
+    let frames: [CGImage]
+    let fps: Double
 
-protocol PetRenderer {
-    var manifest: PetManifest { get }
-    /// 是否使用 GPU CALayer 合成动画（true = 零 CPU 定时器唤醒）
-    var usesGPUAnimations: Bool { get }
-    /// 预烘焙的静态主图（供 GPU CALayer 直接挂载）
-    var bakedSpriteImage: CGImage? { get }
-    /// 预烘焙图相对主体的四周留白比例
-    var bakedPadRatio: CGFloat { get }
-
-    func preferredFPS(for state: PetState) -> Double
-    func spriteFrame(for state: PetState, elapsed: TimeInterval) -> CGImage?
-    func hitTest(point: NSPoint, in rect: NSRect, hasBadge: Bool) -> Bool
-    func characterRect(in bounds: NSRect) -> NSRect
-    func badgeCenter(in bounds: NSRect) -> NSPoint
+    func animation(looping: Bool) -> CAKeyframeAnimation {
+        let animation = CAKeyframeAnimation(keyPath: "contents")
+        animation.calculationMode = .discrete
+        animation.values = frames
+        animation.duration = Double(frames.count) / fps
+        if looping { animation.repeatCount = .infinity }
+        return animation
+    }
 }
 
 enum PetRendererFactory {
     static func make() -> PetRenderer {
-        let dirs: [URL] = [
-            PetConfig.customPetDir,
-            Bundle.main.resourceURL
-        ].compactMap { $0 }
-
-        for dir in dirs {
-            if let manifest = PetManifest.load(from: dir) {
-                if manifest.mode == "spritesheet",
-                   let sheet = manifest.spritesheet,
-                   let img = NSImage(contentsOf: dir.appendingPathComponent(sheet.image)) {
-                    return SpriteSheetPetRenderer(manifest: manifest, sheetImage: img, sheet: sheet)
-                }
-                let assetName = manifest.asset ?? "achai-cutout.png"
-                if let img = NSImage(contentsOf: dir.appendingPathComponent(assetName)) {
-                    return CutoutPetRenderer(manifest: manifest, image: img)
-                }
+        for dir in [PetConfig.customPetDir, Bundle.main.resourceURL].compactMap({ $0 }) {
+            if let manifest = PetManifest.load(from: dir),
+               let renderer = PetRenderer(manifest: manifest, directory: dir) {
+                return renderer
             }
         }
 
-        if let res = Bundle.main.resourceURL,
-           let img = NSImage(contentsOf: res.appendingPathComponent("achai-cutout.png")) {
-            return CutoutPetRenderer(manifest: .fallback(), image: img)
-        }
-        return CutoutPetRenderer(manifest: .fallback(), image: NSImage(size: NSSize(width: 256, height: 256)))
+        let dir = Bundle.main.resourceURL ?? Bundle.main.bundleURL
+        return PetRenderer(manifest: .fallback(), directory: dir) ?? PetRenderer()
     }
 }
 
-// MARK: - 主渲染器：预烘焙透明剪影阿柴（供 CALayer GPU 合成，零定时重绘）
-
-final class CutoutPetRenderer: PetRenderer {
-    let manifest: PetManifest
-    let usesGPUAnimations = true
+// 剪影可附带短动作。旧 --pet-dir 的 spritesheet 仍按状态整行循环。
+final class PetRenderer {
     let bakedSpriteImage: CGImage?
-    let bakedPadRatio: CGFloat = 24.0 / (320.0 - 48.0)
+    let bakedPadRatio: CGFloat
+    let loopsByState: Bool
+    private(set) var clips: [String: PetClip] = [:]
+    private var hitImage: CGImage?
+    private var alphaBitmap: NSBitmapImageRep?
 
-    private let alphaBitmap: NSBitmapImageRep?
+    fileprivate init() {
+        bakedSpriteImage = nil
+        bakedPadRatio = 0
+        loopsByState = false
+    }
 
-    init(manifest: PetManifest, image: NSImage) {
-        self.manifest = manifest
-        var rect = NSRect(origin: .zero, size: image.size)
-        let srcCG = image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-        if let cg = srcCG {
-            self.alphaBitmap = NSBitmapImageRep(cgImage: cg)
-            self.bakedSpriteImage = Self.bakeSprite(cg)
-        } else {
-            self.alphaBitmap = nil
-            self.bakedSpriteImage = nil
+    init?(manifest: PetManifest, directory: URL) {
+        func image(_ name: String) -> CGImage? {
+            guard let source = CGImageSourceCreateWithURL(directory.appendingPathComponent(name) as CFURL, nil)
+            else { return nil }
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
+
+        let still = image(manifest.asset ?? "achai-cutout.png")
+        let sheet = manifest.spritesheet
+        let atlas = sheet.flatMap { image($0.image) }
+        let loop = manifest.mode == "spritesheet" && atlas != nil
+        if let sheet, let atlas {
+            let w = sheet.frameWidth, h = sheet.frameHeight
+            for (name, spec) in sheet.rows {
+                let state = PetState(rawValue: name)
+                guard (loop ? state != nil : ["blink", "work", "bell", "droop"].contains(name)),
+                      w > 0, h > 0, spec.row >= 0, spec.row < atlas.height / h,
+                      spec.frames > 0, spec.frames <= min(120, atlas.width / w) else { continue }
+                let frames = (0..<spec.frames).compactMap { column -> CGImage? in
+                    let rect = CGRect(x: column * w, y: spec.row * h, width: w, height: h)
+                    guard let tile = atlas.cropping(to: rect) else { return nil }
+                    return loop ? tile : Self.bakeSprite(tile)
+                }
+                let order = spec.sequence ?? Array(frames.indices)
+                guard frames.count == spec.frames, !order.isEmpty, order.count <= 240,
+                      order.allSatisfy(frames.indices.contains) else { continue }
+                let fps = spec.fps ?? manifest.states?[name]?.fps ?? state?.defaultFPS ?? 12
+                clips[name] = PetClip(frames: order.map { frames[$0] }, fps: min(30, max(1, fps)))
+            }
+        }
+        let first = loop ? clips["idle"]?.frames.first ?? clips.values.first?.frames.first : nil
+        guard let base = first ?? still else { return nil }
+        loopsByState = first != nil
+        bakedPadRatio = loopsByState ? 0 : 24.0 / (320.0 - 48.0)
+        bakedSpriteImage = first ?? Self.bakeSprite(base)
     }
 
     private static func bakeSprite(_ src: CGImage) -> CGImage? {
@@ -110,15 +121,11 @@ final class CutoutPetRenderer: PetRenderer {
         return ctx.makeImage()
     }
 
-    func preferredFPS(for state: PetState) -> Double {
-        manifest.states?[state.rawValue]?.fps ?? state.defaultFPS
-    }
-
-    func spriteFrame(for state: PetState, elapsed: TimeInterval) -> CGImage? {
-        bakedSpriteImage
-    }
-
     func characterRect(in bounds: NSRect) -> NSRect {
+        if loopsByState {
+            let side = min(bounds.width, bounds.height) * 0.84
+            return NSRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
+        }
         let side = min(bounds.width * 0.80, bounds.height * 0.76)
         let x = (bounds.width - side) * 0.46
         let y = bounds.height * 0.10
@@ -127,79 +134,39 @@ final class CutoutPetRenderer: PetRenderer {
 
     func badgeCenter(in bounds: NSRect) -> NSPoint {
         let c = characterRect(in: bounds)
+        if loopsByState { return NSPoint(x: c.maxX - 8, y: c.maxY - 12) }
         return NSPoint(x: c.maxX - c.width * 0.06, y: c.maxY - c.height * 0.14)
     }
 
-    func hitTest(point: NSPoint, in rect: NSRect, hasBadge: Bool) -> Bool {
+    func hitTest(point: NSPoint, in rect: NSRect, hasBadge: Bool, sprite: CALayer? = nil) -> Bool {
         if hasBadge {
             let bc = badgeCenter(in: rect)
             let dx = point.x - bc.x, dy = point.y - bc.y
             if dx * dx + dy * dy <= 18 * 18 { return true }
         }
-        let c = characterRect(in: rect)
-        guard c.contains(point) else { return false }
-
-        guard let bmp = alphaBitmap, bmp.pixelsWide > 0, bmp.pixelsHigh > 0 else {
-            return true
+        // 抬起的爪子会越出静态轮廓。只在命中检测时读当前帧，复用最近一次的位图。
+        var image = bakedSpriteImage
+        if let contents = sprite?.contents, CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+            image = (contents as! CGImage)
         }
-        let nx = (point.x - c.minX) / c.width
-        let ny = 1.0 - (point.y - c.minY) / c.height
+        guard let image else { return false }
+        let base = characterRect(in: rect)
+        let pad = base.width * bakedPadRatio
+        let bounds = sprite?.bounds ?? base.insetBy(dx: -pad, dy: -pad)
+        let local = sprite.map { $0.convert(point, from: $0.superlayer) } ?? point
+        let scale = min(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
+        guard scale > 0 else { return false }
+        let nx = (local.x - bounds.midX) / (CGFloat(image.width) * scale) + 0.5
+        let ny = 0.5 - (local.y - bounds.midY) / (CGFloat(image.height) * scale)
+        guard (0..<1).contains(nx), (0..<1).contains(ny) else { return false }
+        if image !== hitImage {
+            hitImage = image
+            alphaBitmap = NSBitmapImageRep(cgImage: image)
+        }
+        guard let bmp = alphaBitmap else { return false }
         let px = max(0, min(bmp.pixelsWide - 1, Int(nx * CGFloat(bmp.pixelsWide))))
         let py = max(0, min(bmp.pixelsHigh - 1, Int(ny * CGFloat(bmp.pixelsHigh))))
-        if let color = bmp.colorAt(x: px, y: py), color.alphaComponent > 0.15 {
-            return true
-        }
-        return false
-    }
-}
-
-// MARK: - 预留扩展渲染器：Codex Pets 风格逐帧 Sprite Sheet
-
-final class SpriteSheetPetRenderer: PetRenderer {
-    let manifest: PetManifest
-    let usesGPUAnimations = false
-    let bakedSpriteImage: CGImage? = nil
-    let bakedPadRatio: CGFloat = 0
-
-    private let sheetCG: CGImage?
-    private let sheet: PetManifest.SpriteSheet
-
-    init(manifest: PetManifest, sheetImage: NSImage, sheet: PetManifest.SpriteSheet) {
-        self.manifest = manifest
-        self.sheet = sheet
-        var rect = NSRect(origin: .zero, size: sheetImage.size)
-        self.sheetCG = sheetImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-    }
-
-    func preferredFPS(for state: PetState) -> Double {
-        sheet.rows[state.rawValue]?.fps ?? manifest.states?[state.rawValue]?.fps ?? state.defaultFPS
-    }
-
-    func characterRect(in bounds: NSRect) -> NSRect {
-        let side = min(bounds.width * 0.84, bounds.height * 0.84)
-        return NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
-    }
-
-    func badgeCenter(in bounds: NSRect) -> NSPoint {
-        let c = characterRect(in: bounds)
-        return NSPoint(x: c.maxX - 8, y: c.maxY - 12)
-    }
-
-    func hitTest(point: NSPoint, in rect: NSRect, hasBadge: Bool) -> Bool {
-        rect.insetBy(dx: rect.width * 0.12, dy: rect.height * 0.10).contains(point)
-    }
-
-    func spriteFrame(for state: PetState, elapsed: TimeInterval) -> CGImage? {
-        guard let cg = sheetCG else { return nil }
-        let rowSpec = sheet.rows[state.rawValue] ?? sheet.rows["idle"] ?? PetManifest.SpriteRow(row: 0, frames: 1, fps: 8)
-        let fps = max(1, rowSpec.fps ?? preferredFPS(for: state))
-        let frameIndex = Int(elapsed * fps) % max(1, rowSpec.frames)
-        let srcRect = CGRect(
-            x: frameIndex * sheet.frameWidth,
-            y: rowSpec.row * sheet.frameHeight,
-            width: sheet.frameWidth,
-            height: sheet.frameHeight
-        )
-        return cg.cropping(to: srcRect)
+        // 剪影烘焙带有 34% 的投影，投影不吞点击。
+        return (bmp.colorAt(x: px, y: py)?.alphaComponent ?? 0) > (loopsByState ? 0.15 : 0.36)
     }
 }

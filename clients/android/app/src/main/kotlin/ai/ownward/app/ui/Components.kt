@@ -943,6 +943,7 @@ fun OwnwardComposer(
     onRemoveUpload: ((String) -> Unit)? = null,
     onPickFiles: (() -> Unit)? = null,
     quota: ComposerQuota? = null,
+    tools: (@Composable () -> Unit)? = null,
     quoteDraft: QuoteDraft? = null,
     onClearQuote: (() -> Unit)? = null,
 ) {
@@ -970,6 +971,7 @@ fun OwnwardComposer(
                 }
             }
         }
+        tools?.invoke()
         if (quota != null) QuotaButton(quota)
         QueuedStrip(queued, onCancelQueued)
         if (quoteDraft != null) {

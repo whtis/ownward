@@ -3,6 +3,9 @@ import { useNow } from "../calendar/store.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import type { AssistantThreadOrigin, AssistantThreadSibling, CollaborationView } from "../types.ts";
+import { assistantName } from "../state/assistant-name.ts";
+import { formatTime } from "../time.ts";
+import { Sq } from "./bits.tsx";
 import { approvalOneAtATime } from "../state.ts";
 import { pendingDecisions } from "../state/decisions.ts";
 import { workItems } from "../state/work.ts";
@@ -19,6 +22,28 @@ function siblingDotState(sib: AssistantThreadSibling): keyof typeof labels {
   if (sib.column === "running") return "running";
   if (sib.column === "needs-you") return sib.failed ? "failed" : "waiting";
   return sib.failed ? "failed" : "reported";
+}
+
+// 发起记录是只读文本，不挂引用、审批、附件或执行消息序号。
+export function AssistantHistory({ origin, agent }: { origin?: AssistantThreadOrigin | null; agent: string }) {
+  const rows = origin?.history;
+  if (!rows?.length) return null;
+  return <>
+    {rows.map((m, i) => {
+      const me = m.role === "user";
+      const name = me ? t("我") : assistantName();
+      return (
+        <div key={i} class="nx-msg" data-role={m.role} data-origin="">
+          <Sq name={name} me={me} assistant={!me} />
+          <div class={me ? "nx-cv-body nx-cv-mine" : "nx-cv-body"}>
+            <div class="nx-cv-who"><b>{name}</b><span class="mono">{formatTime(m.ts, "time")}</span></div>
+            <div class="nx-msg-text">{m.text}</div>
+          </div>
+        </div>
+      );
+    })}
+    <div class="nx-divider"><span>{t("由 {0} 接手", agent)}</span></div>
+  </>;
 }
 
 export function AssistantThreadBar({

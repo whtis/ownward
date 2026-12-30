@@ -403,10 +403,10 @@ export class ApprovalService {
     const phone = this.phone();
     if (!phone) return false;
     // 交付放行卡（deliver:*）：人不在工作台前时立即推送可点放行卡，在电脑前则留给 10 分钟提醒卡；
-    // 其他拍板（协作室 / 旧扩展等）仍等 10 分钟还没人理才补发提醒。
+    // 同事的工作操作立即请示本人。其他拍板（协作室 / 旧扩展等）仍等 10 分钟还没人理才补发提醒。
     if (d.kind === "signoff" && !reminder) {
       const isDelivery = String(d.actionId || "").startsWith("deliver:");
-      if (!isDelivery || await this.checkWorkbenchActive()) return false;
+      if (!d.actionId?.startsWith("lark-work:") && (!isDelivery || await this.checkWorkbenchActive())) return false;
     }
     let ok = false;
     try { ok = !!(await phone.send(d, { reminder })).ok; } catch (e) { log(`approval phone [${d.id}]: ${errName(e)}`); }
@@ -661,7 +661,9 @@ const larkPhone: PhoneNotifier = {
       resolveDecisionNotifyTarget(d, DATA),
       import("../../lark-bots.ts"),
     ]);
-    const bot = resolveBotForTask(d.taskId);
+    const work = d.actionId?.startsWith("lark-work:");
+    const bot = work ? (await import("../../lark-work.ts")).workCardTarget(d.actionId!) : resolveBotForTask(d.taskId);
+    if (work && !bot) return {ok:false};
     const opts = {
       reminder,
       decisionId: d.id,

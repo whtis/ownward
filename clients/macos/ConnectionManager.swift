@@ -58,6 +58,32 @@ struct SessionHandshake: Equatable, Sendable {
     let cookieCount: Int
 }
 
+// 握手与原生 API 都只访问用户输入的地址。重定向不携带凭据或请求体继续访问。
+final class HostRequestPolicy: NSObject, URLSessionTaskDelegate {
+    static let api: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: HostRequestPolicy(), delegateQueue: nil)
+    }()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private struct HostSession: Decodable {
+    let ok: Bool
+    let authenticated: Bool
+    let authRequired: Bool
+    let hostName: String?
+    let version: String?
+    let build: String?
+    let assistantName: String?
+}
+
 enum ConnectionError: LocalizedError, Equatable {
     case emptyURL
     case invalidURL(String)
@@ -266,6 +292,9 @@ enum ConnectionLogic {
         guard scheme == "http" || scheme == "https" else {
             return .failure(.invalidURL("仅支持 https:// 或局域网 http:// 地址"))
         }
+        guard (1...65535).contains(comps.port ?? 443) else {
+            return .failure(.invalidURL("服务器端口无效"))
+        }
         if comps.user != nil || comps.password != nil {
             return .failure(.invalidURL("请不要在 URL 中嵌入账号或令牌，令牌请填写在下方独立输入框"))
         }
@@ -294,8 +323,7 @@ enum ConnectionLogic {
         func port(_ x: URL) -> Int { x.port ?? (x.scheme?.lowercased() == "https" ? 443 : 80) }
         guard u.scheme?.lowercased() == base.scheme?.lowercased(), port(u) == port(base) else { return false }
         let a = (u.host ?? "").lowercased(), b = (base.host ?? "").lowercased()
-        if a == b { return true }
-        return isLoopbackHost(a) && isLoopbackHost(b)
+        return !a.isEmpty && a == b && u.user == nil && u.password == nil && base.user == nil && base.password == nil
     }
 
     /// 远程模式门禁：至少在本机已安装 Ownward（且未处于安装/启动进行中）之后，才允许连接远程主机；
@@ -502,6 +530,9 @@ final class ConnectionManager {
     }
     /// 当前远程会话 Cookie 是否已同步进对应的 WKWebsiteDataStore
     private var syncedCookieOrigins = Set<String>()
+    // 切换、清除或删除后，迟到的握手不能再改变当前连接。
+    private var connectionRevision: UInt64 = 0
+    private lazy var cliDataStore = WKWebsiteDataStore.nonPersistent()
 
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "ai.ownward.desktop.netpath")
@@ -596,8 +627,7 @@ final class ConnectionManager {
         let legacyToken = defaults.string(forKey: Keys.legacyToken)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if persistedMode == nil, let rawURL = legacyURL, !rawURL.isEmpty {
-            let clean = rawURL.hasSuffix("/") ? String(rawURL.dropLast()) : rawURL
-            if let u = URL(string: clean) {
+            if case .success(let u) = ConnectionLogic.normalizeServerURL(rawURL) {
                 if ConnectionLogic.isLocalDaemonURL(u, servicePort: servicePort) {
                     persistedMode = .local
                     defaults.set(ConnectionMode.local.rawValue, forKey: Keys.mode)
@@ -612,14 +642,14 @@ final class ConnectionManager {
             }
         }
 
-        if let tok = legacyToken, !tok.isEmpty {
-            let targetAccount = activeProfileId ?? profiles.first?.id
-            if let account = targetAccount {
-                if tokenStore.loadToken(for: account) == nil {
-                    try? tokenStore.saveToken(tok, for: account)
-                }
-                defaults.removeObject(forKey: Keys.legacyToken)
+        // 老版令牌只属于老版地址，不能猜测为当前设备或列表第一台的令牌。
+        if let tok = legacyToken, !tok.isEmpty,
+           let raw = legacyURL, case .success(let origin) = ConnectionLogic.normalizeServerURL(raw),
+           let account = profiles.first(where: { $0.url.map { ConnectionLogic.sameOrigin($0, origin) } == true })?.id {
+            if tokenStore.loadToken(for: account) == nil {
+                try? tokenStore.saveToken(tok, for: account)
             }
+            if tokenStore.loadToken(for: account) != nil { defaults.removeObject(forKey: Keys.legacyToken) }
         }
 
         // 校验 activeProfileId 一致性：远程模式下缺失指针时回补首项；指向已删除项时安全回落本机
@@ -772,7 +802,8 @@ final class ConnectionManager {
     }
 
     func currentToken() -> String? {
-        if let cliToken, !cliToken.isEmpty { return cliToken }
+        // CLI 指定的测试主机与用户选中的档案独立，不互借令牌。
+        if cliURL != nil { return cliToken }
         guard mode == .remote else { return nil }
         if let id = activeProfile?.id {
             return tokenStore.loadToken(for: id)
@@ -806,8 +837,18 @@ final class ConnectionManager {
         return WKWebsiteDataStore(forIdentifier: uuid)
     }
 
+    private func discardLoginStore(_ id: String) {
+        guard let uuid = UUID(uuidString: id) else { return }
+        // 先清登录信息。旧窗口关闭后 WebKit 才能释放档案目录。
+        let store = WKWebsiteDataStore(forIdentifier: uuid)
+        store.removeData(ofTypes: [WKWebsiteDataTypeCookies], modifiedSince: .distantPast) {
+            WKWebsiteDataStore.remove(forIdentifier: uuid) { _ in }
+        }
+    }
+
     func currentWebsiteDataStore() -> WKWebsiteDataStore {
         guard isRemote else { return .default() }
+        if cliURL != nil { return cliDataStore }
         return websiteDataStore(for: activeProfile?.id)
     }
 
@@ -826,17 +867,26 @@ final class ConnectionManager {
 
     // MARK: - 统一会话换取（POST /api/auth/session → HttpOnly Cookie 注入 WKWebView）
 
-    func authenticateAndSyncCookies(
+    private func authenticateAndSyncCookies(
         url: URL,
         token: String?,
         targetDataStore: WKWebsiteDataStore,
+        changingProfile: Bool = true,
         completion: @escaping @MainActor (Result<SessionHandshake, ConnectionError>) -> Void
     ) {
-        let endpoint = URL(string: url.absoluteString + "/api/auth/session") ?? url
+        guard case .success(let origin) = ConnectionLogic.normalizeServerURL(url.absoluteString),
+              ConnectionLogic.sameOrigin(origin, url) else {
+            completion(.failure(.invalidURL("请核对远程主机地址")))
+            return
+        }
+        if changingProfile { connectionRevision &+= 1 }
+        let revision = connectionRevision
+        let endpoint = origin.appendingPathComponent("api/auth/session")
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 15
+        config.urlCredentialStorage = nil
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
 
@@ -851,13 +901,16 @@ final class ConnectionManager {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let session = URLSession(configuration: config)
+        let session = URLSession(configuration: config, delegate: HostRequestPolicy(), delegateQueue: nil)
         session.dataTask(with: req) { [weak self] data, resp, err in
             defer { session.finishTasksAndInvalidate() }
             let storedCookies = config.httpCookieStorage?.cookies(for: endpoint) ?? []
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard self != nil else { return }
+                    guard self?.connectionRevision == revision else {
+                        completion(.failure(.network("连接已切换，请重试")))
+                        return
+                    }
                     if let err = err as NSError? {
                         if err.domain == NSURLErrorDomain && err.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
                             let isTs = ConnectionLogic.isTailscaleCGNATIPv4(url.host ?? "")
@@ -867,7 +920,7 @@ final class ConnectionManager {
                         completion(.failure(.network("无法连接服务器：\(err.localizedDescription)")))
                         return
                     }
-                    guard let http = resp as? HTTPURLResponse else {
+                    guard let http = resp as? HTTPURLResponse, http.url == endpoint else {
                         completion(.failure(.network("服务器未返回有效 HTTP 响应")))
                         return
                     }
@@ -888,18 +941,11 @@ final class ConnectionManager {
                         return
                     }
 
-                    var hostName = url.host ?? ""
-                    var version = ""
-                    var build = ""
-                    var assistantName = "Ownward"
-                    var authRequired = true
-                    if let data,
-                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                        if let h = obj["hostName"] as? String, !h.isEmpty { hostName = h }
-                        if let v = obj["version"] as? String { version = v }
-                        if let b = obj["build"] as? String { build = b }
-                        if let a = obj["assistantName"] as? String, !a.isEmpty { assistantName = a }
-                        if let ar = obj["authRequired"] as? Bool { authRequired = ar }
+                    guard http.statusCode == 200, http.mimeType == "application/json", let data,
+                          let reply = try? JSONDecoder().decode(HostSession.self, from: data),
+                          reply.ok, reply.authenticated else {
+                        completion(.failure(.incompatibleServer("主机未确认身份，请检查地址和服务版本")))
+                        return
                     }
 
                     // 优先取 CFNetwork 解析出的 Cookie；为空时回退按响应头解析
@@ -914,32 +960,57 @@ final class ConnectionManager {
                         cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: endpoint)
                     }
 
+                    // 仅向该设备的 WKWebView 导入主机自己签发的 HttpOnly 登录 Cookie。
+                    let host = (origin.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                    let loginNames: Set<String> = ["ownward_token", "ownward_ui_session"]
+                    cookies = reply.authRequired ? cookies.compactMap { cookie in
+                        guard loginNames.contains(cookie.name), cookie.isHTTPOnly,
+                              cookie.sameSitePolicy?.rawValue.lowercased() == "strict",
+                              cookie.domain.lowercased() == host, cookie.path == "/", !cookie.value.isEmpty,
+                              cookie.name != "ownward_token" || cookie.value == token else { return nil }
+                        // TLS 在反代终止时主机可能漏发 Secure。原生侧按配对地址收紧。
+                        if origin.scheme == "https", !cookie.isSecure, var props = cookie.properties {
+                            props[.secure] = "TRUE"
+                            return HTTPCookie(properties: props)
+                        }
+                        return cookie
+                    } : []
+                    if reply.authRequired && (cookies.count != 2 || Set(cookies.map(\.name)) != loginNames) {
+                        completion(.failure(.unauthorized("主机未签发完整的登录凭据，请重新配对")))
+                        return
+                    }
                     let handshake = SessionHandshake(
-                        hostName: hostName,
-                        version: version,
-                        build: build,
-                        assistantName: assistantName,
-                        authRequired: authRequired,
+                        hostName: reply.hostName.flatMap { $0.isEmpty ? nil : $0 } ?? origin.host ?? "",
+                        version: reply.version ?? "",
+                        build: reply.build ?? "",
+                        assistantName: reply.assistantName ?? "Ownward",
+                        authRequired: reply.authRequired,
                         cookieCount: cookies.count
                     )
 
-                    guard !cookies.isEmpty else {
-                        self?.syncedCookieOrigins.insert(url.absoluteString)
-                        completion(.success(handshake))
-                        return
-                    }
-
                     let cookieStore = targetDataStore.httpCookieStore
                     let group = DispatchGroup()
+                    if !reply.authRequired {
+                        group.enter()
+                        cookieStore.getAllCookies { [weak self] old in
+                            defer { group.leave() }
+                            guard self?.connectionRevision == revision else { return }
+                            for cookie in old where loginNames.contains(cookie.name) {
+                                group.enter()
+                                cookieStore.delete(cookie) { group.leave() }
+                            }
+                        }
+                    }
                     for cookie in cookies {
                         group.enter()
-                        cookieStore.setCookie(cookie) {
-                            group.leave()
-                        }
+                        cookieStore.setCookie(cookie) { group.leave() }
                     }
                     group.notify(queue: .main) {
                         MainActor.assumeIsolated {
-                            self?.syncedCookieOrigins.insert(url.absoluteString)
+                            guard self?.connectionRevision == revision else {
+                                completion(.failure(.network("连接已切换，请重试")))
+                                return
+                            }
                             completion(.success(handshake))
                         }
                     }
@@ -963,9 +1034,10 @@ final class ConnectionManager {
             return
         }
         let token = currentToken()
-        authenticateAndSyncCookies(url: targetURL, token: token, targetDataStore: dataStore) { [weak self] result in
+        authenticateAndSyncCookies(url: targetURL, token: token, targetDataStore: dataStore, changingProfile: false) { [weak self] result in
             switch result {
             case .success:
+                self?.syncedCookieOrigins.insert(targetURL.absoluteString)
                 self?.authState = .ok
                 completion(.success(()))
             case .failure(let err):
@@ -985,6 +1057,7 @@ final class ConnectionManager {
     // MARK: - 模式切换与凭据管理
 
     func chooseLocalMode() {
+        connectionRevision &+= 1
         localServiceController.cancelPendingStop()
         if publishGlobal {
             DesktopSetup.shared.resetForModeSwitch()
@@ -1018,6 +1091,12 @@ final class ConnectionManager {
         // 查找是否已有同地址 Profile：同地址重复添加时更新而非产生脏重复，留空时沿用钥匙串中已保存的令牌
         let existing = profiles.first(where: { $0.urlString.caseInsensitiveCompare(normalizedURL.absoluteString) == .orderedSame })
         let trimmedToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing, !trimmedToken.isEmpty, trimmedToken != tokenStore.loadToken(for: existing.id) {
+            let newName = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            updateProfile(id: existing.id, rawURL: rawURL, tokenInput: trimmedToken,
+                          name: newName.isEmpty ? existing.name : newName, activateAfterSave: true, completion: completion)
+            return
+        }
         let effectiveToken: String? = !trimmedToken.isEmpty ? trimmedToken : existing.flatMap { tokenStore.loadToken(for: $0.id) }
         let targetId = existing?.id ?? UUID().uuidString
         let store = websiteDataStore(for: targetId)
@@ -1026,6 +1105,7 @@ final class ConnectionManager {
             guard let self else { return }
             switch result {
             case .failure(let err):
+                if existing == nil { self.discardLoginStore(targetId) }
                 completion(.failure(err))
             case .success(let handshake):
                 let wasRemote = (self.mode == .remote)
@@ -1036,6 +1116,14 @@ final class ConnectionManager {
                     return handshake.hostName
                 }()
 
+                if let tok = effectiveToken, !tok.isEmpty {
+                    do { try self.tokenStore.saveToken(tok, for: targetId) }
+                    catch {
+                        if existing == nil { self.discardLoginStore(targetId) }
+                        completion(.failure(.network(error.localizedDescription)))
+                        return
+                    }
+                }
                 let profile: ServerProfile
                 if let idx = self.profiles.firstIndex(where: { $0.id == targetId }) {
                     self.profiles[idx].name = chosenName
@@ -1052,14 +1140,7 @@ final class ConnectionManager {
                     self.profiles.insert(profile, at: 0)
                 }
 
-                if let tok = effectiveToken, !tok.isEmpty {
-                    do {
-                        try self.tokenStore.saveToken(tok, for: profile.id)
-                    } catch {
-                        completion(.failure(.network(error.localizedDescription)))
-                        return
-                    }
-                }
+                self.syncedCookieOrigins.insert(normalizedURL.absoluteString)
                 self.defaults.removeObject(forKey: Keys.legacyToken)
                 self.saveProfiles()
                 self.activeProfileId = profile.id
@@ -1095,6 +1176,7 @@ final class ConnectionManager {
             return
         }
         if mode == .remote && activeProfileId == id && authState == .ok {
+            connectionRevision &+= 1
             completion(.success(target))
             return
         }
@@ -1127,6 +1209,7 @@ final class ConnectionManager {
                 self.profiles[idx].lastConnectedAt = Date().timeIntervalSince1970
                 let updated = self.profiles[idx]
 
+                self.syncedCookieOrigins.insert(normalizedURL.absoluteString)
                 self.saveProfiles()
                 self.activeProfileId = updated.id
                 self.persistedMode = .remote
@@ -1211,13 +1294,22 @@ final class ConnectionManager {
             return
         }
 
-        let effectiveToken: String? = !trimmedToken.isEmpty ? trimmedToken : tokenStore.loadToken(for: id)
-        let store = websiteDataStore(for: id)
+        // Cookie 不按端口隔离。换源要验证新令牌，且新建钥匙串账号和浏览器存储。
+        let sameHost = existing.url.map { ConnectionLogic.sameOrigin($0, normalizedURL) } == true
+        guard sameHost || !trimmedToken.isEmpty else {
+            completion(.failure(.invalidURL("更换主机地址需输入新主机令牌。免认证主机请作为新设备添加。")))
+            return
+        }
+        let saved = tokenStore.loadToken(for: id)
+        let effectiveToken = trimmedToken.isEmpty ? saved : trimmedToken
+        let targetId = sameHost && saved == effectiveToken ? id : UUID().uuidString
+        let store = websiteDataStore(for: targetId)
 
         authenticateAndSyncCookies(url: normalizedURL, token: effectiveToken, targetDataStore: store) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let err):
+                if targetId != id { self.discardLoginStore(targetId) }
                 completion(.failure(err))
             case .success(let handshake):
                 guard let idx = self.profiles.firstIndex(where: { $0.id == id }) else {
@@ -1225,32 +1317,35 @@ final class ConnectionManager {
                     return
                 }
                 let wasRemote = (self.mode == .remote)
-                let oldURL = self.profiles[idx].urlString
-                if oldURL.caseInsensitiveCompare(normalizedURL.absoluteString) != .orderedSame {
-                    self.syncedCookieOrigins.remove(oldURL)
-                }
-                let finalName = !trimmedName.isEmpty ? trimmedName : handshake.hostName
-                self.profiles[idx].name = finalName
-                self.profiles[idx].urlString = normalizedURL.absoluteString
-                if activateAfterSave || (self.mode == .remote && self.activeProfileId == id) {
-                    self.profiles[idx].lastConnectedAt = Date().timeIntervalSince1970
-                }
-                let updated = self.profiles[idx]
-
                 if let tok = effectiveToken, !tok.isEmpty {
-                    do {
-                        try self.tokenStore.saveToken(tok, for: id)
-                    } catch {
+                    do { try self.tokenStore.saveToken(tok, for: targetId) }
+                    catch {
+                        if targetId != id { self.discardLoginStore(targetId) }
                         completion(.failure(.network(error.localizedDescription)))
                         return
                     }
                 }
+                let activate = activateAfterSave || (wasRemote && self.activeProfileId == id)
+                let updated = ServerProfile(
+                    id: targetId,
+                    name: !trimmedName.isEmpty ? trimmedName : handshake.hostName,
+                    urlString: normalizedURL.absoluteString,
+                    lastConnectedAt: activate ? Date().timeIntervalSince1970 : (sameHost ? existing.lastConnectedAt : nil)
+                )
+                self.profiles[idx] = updated
                 self.saveProfiles()
-
-                if activateAfterSave || (self.mode == .remote && self.activeProfileId == id) {
-                    self.activeProfileId = id
+                self.syncedCookieOrigins.remove(existing.urlString)
+                self.syncedCookieOrigins.insert(updated.urlString)
+                if activate || self.activeProfileId == id {
+                    self.activeProfileId = targetId
+                    self.defaults.set(targetId, forKey: Keys.activeProfileId)
+                }
+                if targetId != id {
+                    self.tokenStore.deleteToken(for: id)
+                    self.discardLoginStore(id)
+                }
+                if activate {
                     self.persistedMode = .remote
-                    self.defaults.set(id, forKey: Keys.activeProfileId)
                     self.defaults.set(ConnectionMode.remote.rawValue, forKey: Keys.mode)
                     self.authState = .ok
                     if !wasRemote {
@@ -1274,6 +1369,7 @@ final class ConnectionManager {
             return
         }
         let wasActiveRemote = (mode == .remote && activeProfileId == id)
+        connectionRevision &+= 1
         let removed = profiles.remove(at: idx)
         tokenStore.deleteToken(for: id)
         syncedCookieOrigins.remove(removed.urlString)
@@ -1291,7 +1387,7 @@ final class ConnectionManager {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("\(body.count)", forHTTPHeaderField: "Content-Length")
-            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+            HostRequestPolicy.api.dataTask(with: req) { _, _, _ in }.resume()
         }
 
         if let uuid = UUID(uuidString: id) {
@@ -1312,6 +1408,8 @@ final class ConnectionManager {
             completion?()
             return
         }
+        connectionRevision &+= 1
+        let revision = connectionRevision
         let isActiveRemote = (mode == .remote && activeProfileId == profileId)
         let targetURL = profile.url
         let store = websiteDataStore(for: profile.id)
@@ -1325,7 +1423,7 @@ final class ConnectionManager {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("\(body.count)", forHTTPHeaderField: "Content-Length")
-            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+            HostRequestPolicy.api.dataTask(with: req) { _, _, _ in }.resume()
         }
 
         store.httpCookieStore.getAllCookies { [weak self] cookies in
@@ -1337,7 +1435,7 @@ final class ConnectionManager {
             group.notify(queue: .main) {
                 MainActor.assumeIsolated {
                     self?.refreshCachedSnapshot()
-                    if isActiveRemote {
+                    if isActiveRemote && self?.connectionRevision == revision {
                         self?.authState = .expired("已清除远程凭证，请重新输入访问令牌或切换至本机模式")
                     }
                     NotificationCenter.default.post(name: Self.stateChanged, object: self)

@@ -1,9 +1,9 @@
-# Ownward for Android 4.14.0
+# Ownward for Android 4.15.0
 
-Build 202612291.
+Build 202612301.
 
-- Select conversations to archive them, mark ordinary results as read, or prepare a comparison draft. Review and edit before sending. Pending requests stay open.
-- Manage shares from the row menu or select filtered results to archive, restore or delete together. Permanent deletion requires confirmation.
-- Quote selected chat text or preview a redacted share card.
+- Toggle Codex default Fast directly beside the model picker in Main chat, new drafts, role chats, and Codex tasks, and choose whether a forked Codex chat keeps its parent service tier.
+- Require fresh credentials when changing host addresses, isolate pairing storage, and prewarm WebView off the main thread for smoother first opens on low-memory devices.
+- Support opt-in host-served pages for draft Codex model comparison, quota guides, model capabilities, and session fork rules when enabled in Settings → Labs on the host.
 
-Use Ownward 4.14.0 or later on the host for batch management.
+Use Ownward 4.15.0 or later on the host for fork tier inheritance and shared guide pages.

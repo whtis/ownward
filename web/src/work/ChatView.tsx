@@ -12,7 +12,7 @@ import { t } from "../i18n.ts";
 import { formatImportError } from "../lazy.tsx";
 import { navigate } from "../router.ts";
 import { openTurn } from "../state/drawer.ts";
-import { segLimit, showEarlier } from "../state/session.ts";
+import { SEG_PAGE, segLimit, showEarlier } from "../state/session.ts";
 import { durationText, formatTime } from "../time.ts";
 import type { AssistantAskUser, DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { newTaskFrom, sendToSession } from "./actions.ts";
@@ -27,7 +27,19 @@ import type { ScrollMemory } from "./scroll-memory.ts";
 import { focusFor } from "../palette/focus.ts";
 import { useLocate } from "../palette/locate.ts";
 import { useSearchWindow } from "./search-window.ts";
-import { useLayoutEffect, useRef } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
+
+/** 长会话段落级窗口虚拟化：仅在真实视口（clientHeight > 0）且已展开段数 > VIRT_THRESHOLD 时启用；
+ *  首屏默认 SEG_PAGE=60 与 happy-dom 零高度环境保持全量直出，上翻展开数百轮时 DOM 恒定收敛在 ~34 段以内。 */
+const VIRT_THRESHOLD = 64;
+const VIRT_WIN = 34;
+const VIRT_OVERSCAN = 15;
+const VIRT_HYSTERESIS = 6;
+const VIRT_GAP = 14;      // .nx-main-col flex gap: 14px
+const VIRT_SEG_RULE = 15; // .nx-seg + .nx-seg / [data-continued="true"] 的 1px border-top + 14px padding-top
+const VIRT_DEFAULT_BASE_H = 220;
+
+type VirtWin = { key: string; active: boolean; start: number; end: number; pinnedBottom: boolean };
 
 const hhmm = (ts?: string) => formatTime(ts, "time");
 
@@ -187,25 +199,208 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
   const follow = useFollow(`${model.base}|${model.msgs.length}|${dev.turn}|${(dev.pending || []).length}|${dev.partial?.length || 0}|${receiptSig}`, resetKey, opened.current.done ? replyAnchor : undefined, "start", memory);
   const { ref, onScroll } = follow;
   const segs = model.segs, from = Math.max(0, segs.length - segLimit.value);
+  const activeSegs = segs.slice(from), activeCount = activeSegs.length;
   const prependAnchorRef = useRef<{ turn: number; top: number; prevFirst: number } | null>(null);
   const readAnchorRef = useRef<{ key: string; turn: number; top: number } | null>(null);
+  const snapToBottomRef = useRef(false);
+  const locatedFocusRef = useRef<unknown>(null);
+  const heightCacheRef = useRef<{ key: string; map: Map<number, number>; est: number; headTop: number }>({
+    key: resetKey,
+    map: new Map(),
+    est: VIRT_DEFAULT_BASE_H,
+    headTop: 80,
+  });
+  if (heightCacheRef.current.key !== resetKey) {
+    heightCacheRef.current = { key: resetKey, map: new Map(), est: VIRT_DEFAULT_BASE_H, headTop: 80 };
+  }
+  const cache = heightCacheRef.current;
+  const initWin = (key: string, count: number): VirtWin => ({
+    key,
+    active: false,
+    start: Math.max(0, count - VIRT_WIN),
+    end: count,
+    pinnedBottom: true,
+  });
+  const [virtWin, setVirtWin] = useState<VirtWin>(() => initWin(resetKey, activeCount));
+  const winRef = useRef<VirtWin>(virtWin);
+  if (winRef.current.key !== resetKey) winRef.current = initWin(resetKey, activeCount);
+  const curWin = virtWin.key === resetKey ? virtWin : winRef.current;
+
   const firstTurnKey = segs.length > from ? segs[from]!.start + model.base : -1;
+  const focus = focusFor(sessionId);
+  const match = useSearchWindow(focus, model, firstTurnKey);
+  const found = match.earlier || match.mi === undefined ? -1 : match.mi - model.base;
+  const hitIdx = found >= 0 ? activeSegs.findIndex((s) => s.main.includes(found) || s.process.includes(found)) : -1;
+  const pendingSearchLocate = !match.pending && hitIdx >= 0 && focus?.hit.field === "message" && Boolean(focus.query) && locatedFocusRef.current !== focus;
+
+  const segHeightAt = (localIdx: number): number => {
+    const s = activeSegs[localIdx];
+    const baseH = s ? (cache.map.get(s.start + model.base) ?? cache.est) : cache.est;
+    return baseH + (localIdx > 0 ? VIRT_SEG_RULE : 0);
+  };
+
+  const computeWindowForScroll = (scrollTop: number, vh: number) => {
+    const viewTop = Math.max(0, scrollTop), viewBottom = viewTop + vh;
+    let y = cache.headTop, firstVis = -1, lastVis = -1;
+    for (let i = 0; i < activeCount; i++) {
+      const h = segHeightAt(i);
+      if (firstVis < 0 && y + h >= viewTop) firstVis = i;
+      if (y <= viewBottom) lastVis = i;
+      else if (firstVis >= 0) break;
+      y += h + VIRT_GAP;
+    }
+    if (firstVis < 0) firstVis = Math.max(0, activeCount - 1);
+    if (lastVis < firstVis) lastVis = firstVis;
+    const visCount = lastVis - firstVis + 1;
+    const winLen = Math.min(activeCount, Math.max(VIRT_WIN, visCount + VIRT_OVERSCAN * 2));
+    let start = Math.max(0, firstVis - VIRT_OVERSCAN);
+    let end = start + winLen;
+    if (end > activeCount) {
+      end = activeCount;
+      start = Math.max(0, end - winLen);
+    }
+    return { start, end, firstVis, lastVis };
+  };
+
+  const viewportH = ref.current?.clientHeight || 0;
+  const canVirtualize = activeCount > VIRT_THRESHOLD && (viewportH > 0 || curWin.active);
+  let effStart = 0;
+  let effEnd = activeCount;
+  if (canVirtualize) {
+    const snap = prependAnchorRef.current;
+    if (snap && firstTurnKey >= 0 && firstTurnKey !== snap.prevFirst) {
+      const snapIdx = activeSegs.findIndex((s) => s.start + model.base === snap.turn);
+      effStart = 0;
+      effEnd = Math.min(activeCount, Math.max(VIRT_WIN, (snapIdx >= 0 ? snapIdx : SEG_PAGE) + 8));
+    } else if (pendingSearchLocate) {
+      effStart = Math.max(0, Math.min(activeCount - VIRT_WIN, hitIdx - (VIRT_WIN >> 1)));
+      effEnd = Math.min(activeCount, effStart + VIRT_WIN);
+    } else if (!curWin.active && ref.current && viewportH > 0) {
+      const init = computeWindowForScroll(ref.current.scrollTop, viewportH);
+      effStart = init.start;
+      effEnd = init.end;
+    } else if (curWin.pinnedBottom) {
+      effEnd = activeCount;
+      effStart = Math.max(0, activeCount - VIRT_WIN);
+    } else {
+      effStart = Math.max(0, Math.min(curWin.start, activeCount - VIRT_WIN));
+      effEnd = Math.min(activeCount, Math.max(curWin.end, effStart + VIRT_WIN));
+    }
+  }
+  const renderedRangeRef = useRef<{ start: number; end: number; virtualized: boolean }>({ start: 0, end: activeCount, virtualized: false });
+  renderedRangeRef.current = { start: effStart, end: effEnd, virtualized: canVirtualize };
+
+  let topPad = 0;
+  if (effStart > 0) {
+    topPad = (effStart - 1) * VIRT_GAP;
+    for (let i = 0; i < effStart; i++) topPad += segHeightAt(i);
+  }
+  let bottomPad = 0;
+  if (effEnd < activeCount) {
+    bottomPad = (activeCount - effEnd - 1) * VIRT_GAP;
+    for (let i = effEnd; i < activeCount; i++) bottomPad += segHeightAt(i);
+  }
+
+  const measureMountedHeights = (el: HTMLDivElement) => {
+    if (el.clientHeight <= 0) return;
+    const segEls = el.querySelectorAll<HTMLElement>(".nx-seg[data-turn]");
+    if (!segEls.length) return;
+    if (segEls[0]!.offsetHeight > 0) {
+      const topAnchor = el.querySelector<HTMLElement>('.nx-virt-pad[data-pos="top"]') || segEls[0]!;
+      const elRect = el.getBoundingClientRect();
+      const nextHeadTop = topAnchor.getBoundingClientRect().top - elRect.top + el.scrollTop;
+      if (Number.isFinite(nextHeadTop) && nextHeadTop >= 0) cache.headTop = nextHeadTop;
+    }
+    let cnt = 0;
+    for (let idx = 0; idx < segEls.length; idx++) {
+      const node = segEls[idx]!;
+      const h = node.offsetHeight;
+      if (h <= 0) continue;
+      const turn = Number(node.getAttribute("data-turn"));
+      if (!Number.isFinite(turn)) continue;
+      const hasRule = idx > 0 || node.hasAttribute("data-continued");
+      cache.map.set(turn, Math.max(1, h - (hasRule ? VIRT_SEG_RULE : 0)));
+      cnt++;
+    }
+    if (cnt > 0 && cache.map.size <= VIRT_THRESHOLD) {
+      let total = 0;
+      for (const v of cache.map.values()) total += v;
+      cache.est = Math.round(total / cache.map.size);
+    }
+  };
+
+  const syncWindow = (el: HTMLDivElement, force: boolean) => {
+    const vh = el.clientHeight;
+    if (vh <= 0 || activeCount <= VIRT_THRESHOLD) {
+      if (winRef.current.active) {
+        const next = initWin(resetKey, activeCount);
+        winRef.current = next;
+        setVirtWin(next);
+      }
+      return;
+    }
+    const gap = el.scrollHeight - el.scrollTop - vh;
+    const atBottomEdge = gap < 80;
+    const computed = computeWindowForScroll(el.scrollTop, vh);
+    const start = atBottomEdge ? Math.max(0, activeCount - VIRT_WIN) : el.scrollTop <= 4 ? 0 : computed.start;
+    const end = atBottomEdge ? activeCount : el.scrollTop <= 4 ? Math.min(activeCount, VIRT_WIN) : computed.end;
+    const firstVis = atBottomEdge ? Math.max(0, activeCount - 1) : computed.firstVis;
+    const lastVis = atBottomEdge ? Math.max(0, activeCount - 1) : computed.lastVis;
+    const pinnedBottom = atBottomEdge;
+    const cur = winRef.current;
+    const rendered = renderedRangeRef.current;
+    const domMismatch = !rendered.virtualized || rendered.start !== start || rendered.end !== end;
+    if (!domMismatch && cur.active && cur.key === resetKey && start === cur.start && end === cur.end && pinnedBottom === cur.pinnedBottom) {
+      return;
+    }
+    const needUpdate =
+      (force && domMismatch) ||
+      !cur.active ||
+      cur.key !== resetKey ||
+      (start === 0 && cur.start !== 0) ||
+      (end === activeCount && cur.end !== activeCount) ||
+      (pinnedBottom !== cur.pinnedBottom && (pinnedBottom || end < activeCount)) ||
+      (cur.start > 0 && firstVis < cur.start + 4) ||
+      (cur.end < activeCount && lastVis >= cur.end - 4) ||
+      Math.abs(start - cur.start) >= VIRT_HYSTERESIS ||
+      Math.abs(end - cur.end) >= VIRT_HYSTERESIS;
+    if (!pinnedBottom) snapToBottomRef.current = false;
+    if (needUpdate) {
+      if (pinnedBottom && rendered.end < activeCount) {
+        snapToBottomRef.current = true;
+      }
+      const next: VirtWin = { key: resetKey, active: true, start, end, pinnedBottom };
+      winRef.current = next;
+      setVirtWin(next);
+    }
+  };
+
   const measureTopSeg = (el: HTMLDivElement): { key: string; turn: number; top: number } | null => {
     if (el.scrollTop <= 12) return null;
-    const elTop = el.getBoundingClientRect().top;
+    const elRect = el.getBoundingClientRect();
+    const elTop = elRect.top, elBottom = elRect.bottom;
     for (const seg of el.querySelectorAll<HTMLElement>(".nx-seg[data-turn]")) {
       const r = seg.getBoundingClientRect();
-      if (r.height > 0 && r.bottom > elTop + 8) {
+      if (r.height > 0 && r.bottom > elTop + 8 && (elBottom <= elTop || r.top < elBottom)) {
         const turn = Number(seg.getAttribute("data-turn"));
         if (Number.isFinite(turn)) return { key: resetKey, turn, top: r.top - elTop };
       }
     }
     return null;
   };
+  const prevLayoutRef = useRef<{ key: string; activeCount: number }>({ key: resetKey, activeCount });
   // 顶部插入更早历史或顶部进行中卡高度变化时，主动补偿 scrollTop（兼容无 CSS overflow-anchor 的 iOS Safari；Chrome 若已原生锚定则 delta≈0 自动跳过）
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    measureMountedHeights(el);
+    if (snapToBottomRef.current && effEnd === activeCount) {
+      snapToBottomRef.current = false;
+      follow.toBottom();
+      readAnchorRef.current = measureTopSeg(el);
+      prevLayoutRef.current = { key: resetKey, activeCount };
+      return;
+    }
     const snap = prependAnchorRef.current;
     if (snap && firstTurnKey >= 0 && firstTurnKey !== snap.prevFirst) {
       prependAnchorRef.current = null;
@@ -215,6 +410,8 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
         if (Math.abs(delta) >= 1) el.scrollTop = Math.max(0, el.scrollTop + delta);
       }
       readAnchorRef.current = measureTopSeg(el);
+      prevLayoutRef.current = { key: resetKey, activeCount };
+      syncWindow(el, true);
       return;
     }
     const anchor = readAnchorRef.current;
@@ -229,23 +426,35 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
       }
     }
     readAnchorRef.current = measureTopSeg(el);
-  }, [resetKey, firstTurnKey, from, model.base, model.msgs.length, dev.partial?.length || 0, dev.turn]);
-  const focus = focusFor(sessionId);
-  const match = useSearchWindow(focus, model, firstTurnKey);
+    const layoutChanged = prevLayoutRef.current.key !== resetKey || prevLayoutRef.current.activeCount !== activeCount;
+    prevLayoutRef.current = { key: resetKey, activeCount };
+    if (pendingSearchLocate) return;
+    syncWindow(el, layoutChanged && !winRef.current.active);
+  }, [resetKey, firstTurnKey, from, activeCount, effStart, effEnd, model.base, model.msgs.length, dev.partial?.length || 0, dev.turn]);
   useLocate(ref, focus, !match.pending, (target) => {
+    locatedFocusRef.current = focus;
+    if (canVirtualize) {
+      const next: VirtWin = { key: resetKey, active: true, start: effStart, end: effEnd, pinnedBottom: effEnd === activeCount };
+      winRef.current = next;
+      setVirtWin(next);
+    }
     follow.locate(target);
     readAnchorRef.current = ref.current ? measureTopSeg(ref.current) : null;
   });
   const loadEarlierWithAnchor = () => {
     const el = ref.current;
     if (el && firstTurnKey >= 0) {
-      const firstSeg = el.querySelector<HTMLElement>(`.nx-seg[data-turn="${firstTurnKey}"]`);
-      if (firstSeg) {
-        prependAnchorRef.current = {
-          turn: firstTurnKey,
-          top: firstSeg.getBoundingClientRect().top - el.getBoundingClientRect().top,
-          prevFirst: firstTurnKey,
-        };
+      const anchorSeg = el.querySelector<HTMLElement>(`.nx-seg[data-turn="${firstTurnKey}"]`)
+        || el.querySelector<HTMLElement>(".nx-seg[data-turn]");
+      if (anchorSeg) {
+        const turn = Number(anchorSeg.getAttribute("data-turn"));
+        if (Number.isFinite(turn)) {
+          prependAnchorRef.current = {
+            turn,
+            top: anchorSeg.getBoundingClientRect().top - el.getBoundingClientRect().top,
+            prevFirst: firstTurnKey,
+          };
+        }
       }
     }
     showEarlier(segs.length);
@@ -275,7 +484,35 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
     return { ...(retry ? { retry } : {}), ...(newTask ? { newTask: () => void newTask() } : {}) };
   };
   return (
-    <div class="nx-chat nx-main" ref={ref} onScroll={() => { onScroll(); readAnchorRef.current = ref.current ? measureTopSeg(ref.current) : null; }} data-follow=""><div class="nx-chat-col nx-main-col">
+    <div
+      class="nx-chat nx-main"
+      ref={ref}
+      onScroll={() => {
+        onScroll();
+        const el = ref.current;
+        if (el) {
+          readAnchorRef.current = measureTopSeg(el);
+          syncWindow(el, false);
+        }
+      }}
+      data-follow=""
+    ><div
+      class="nx-chat-col nx-main-col"
+      onClickCapture={(e) => {
+        if (!canVirtualize || effEnd >= activeCount) return;
+        if (!(e.target as HTMLElement | null)?.closest?.(".nx-report-full")) return;
+        const next: VirtWin = { key: resetKey, active: true, start: Math.max(0, activeCount - VIRT_WIN), end: activeCount, pinnedBottom: true };
+        winRef.current = next;
+        setVirtWin(next);
+        requestAnimationFrame(() => {
+          const el = ref.current;
+          if (!el) return;
+          const target = replyAnchor(el);
+          if (target && !target.classList.contains("nx-report")) follow.locate(target);
+          else follow.toBottom();
+        });
+      }}
+    >
       {head}
       {match.pending && <div class="nx-more" role="status">{t("正在载入命中消息…")}</div>}
       {match.earlier && <>
@@ -291,26 +528,27 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
         <div class="nx-more"><button type="button" class="nx-btn sm ghost" onClick={loadEarlierWithAnchor}>{from ? t("显示更早的 {0} 段", from) : t("载入更早的消息")}</button></div>
       )}
       {!segs.length && <div class="nx-state">{t("这件事还没有对话")}</div>}
-      {segs.slice(from).map((s, j) => {
-        const k = from + j, key = s.start + model.base;
+      {effStart > 0 && <div class="nx-virt-pad" key="virt-top" data-pos="top" style={{ height: `${topPad}px` }} aria-hidden="true" />}
+      {activeSegs.slice(effStart, effEnd).map((s, idx) => {
+        const j = effStart + idx, k = from + j, key = s.start + model.base;
+        const continued = effStart > 0 && idx === 0;
         const fail = s.errors ? failOf(s) : {};
         // 过程里的中间答复默认折起，搜索选中时在原轮次显出这一条。
-        const found = match.earlier || match.mi === undefined ? -1 : match.mi - model.base;
         const main = s.process.includes(found) ? [...s.main, found].sort((a, b) => a - b) : s.main;
         const visibleMain = dockHandlingQuestion && k === segs.length - 1
-          ? main.filter((i, idx) => !(idx === main.length - 1 && model.msgs[i]?.role === "tool" && (model.msgs[i]?.name === "AskUserQuestion" || model.msgs[i]?.name === "ask_question")))
+          ? main.filter((i, mIdx) => !(mIdx === main.length - 1 && model.msgs[i]?.role === "tool" && (model.msgs[i]?.name === "AskUserQuestion" || model.msgs[i]?.name === "ask_question")))
           : main;
         const { beforeProc, afterProc } = splitMainForProc(visibleMain, model.msgs);
         return (
-          <div class="nx-seg" key={key} data-turn={key}>
-            {beforeProc.map((i, idx) => (
+          <div class="nx-seg" key={key} data-turn={key} data-continued={continued ? "true" : undefined}>
+            {beforeProc.map((i, bIdx) => (
               <MainMsg
                 key={i + model.base}
                 mi={i + model.base}
                 selected={i === found}
                 localIdx={i}
                 msgs={model.msgs}
-                prevRole={idx > 0 ? model.msgs[beforeProc[idx - 1]!]?.role : undefined}
+                prevRole={bIdx > 0 ? model.msgs[beforeProc[bIdx - 1]!]?.role : undefined}
                 m={model.msgs[i]!}
                 agent={agent}
                 color={color}
@@ -340,6 +578,7 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
           </div>
         );
       })}
+      {effEnd < activeCount && <div class="nx-virt-pad" key="virt-bottom" data-pos="bottom" style={{ height: `${bottomPad}px` }} aria-hidden="true" />}
     </div><JumpLatest f={follow} />
       <SelectionShare key={resetKey} scroll={ref} context={() => ({
         project: item?.who?.project || task?.project || "",

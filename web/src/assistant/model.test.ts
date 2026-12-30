@@ -58,6 +58,21 @@ describe("asThreads（旧 web/tasks.js）", () => {
     expect(askKeyOf("as:u4")).toBe("u4");
     expect(askKeyOf("20261104-abcd")).toBe("");
   });
+
+  test("同一话题的消息排队数只包含本卡追问，不覆盖待审批状态", () => {
+    const st: AssistantState = {
+      messages: [m("first", "user", NOW), m("later", "user", NOW + 1000, { threadId: "first" }), m("another", "user", NOW + 2000)],
+      control: {
+        active: { commandId: "cmd", messageId: "first", waiting: false },
+        queued: [{ queueId: "a", messageId: "later" }, { queueId: "b", messageId: "another" }],
+      },
+    };
+    const [first, another] = asThreads(st);
+    expect(asThreadState(first, st)).toEqual({ key: "run", label: "本轮正在处理 · {0} 条排队中", queuedCount: 1 });
+    expect(asThreadState(another, st)).toEqual({ key: "run", label: "消息排队中" });
+    st.control!.active!.waiting = true;
+    expect(asThreadState(first, st)).toEqual({ key: "ask", label: "本轮等待你决定" });
+  });
 });
 
 test("role proposal states remain actionable until confirmed; preparing and unknown stay explicit", () => {

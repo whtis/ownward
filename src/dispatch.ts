@@ -167,6 +167,8 @@ export interface WorkOptions {
   confirmedScope?: import("./paths.ts").Scope;
   /** Set by first-party task entry points before any extension stamping or Runner submission. */
   ordinary?: boolean;
+  /** 第三方原文不得隐式创建 PR 订阅。 */
+  externalRequest?: boolean;
   bg?: boolean;
   codex?: boolean;   // 旧调用方布尔开关；新调用方用 provider 字段，provider 优先
   provider?: "claude" | "codex" | "codebuddy" | "agy" | "pi";
@@ -233,6 +235,10 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     codexFallbackModel: cfg.llm?.codexModel,
   });
   const provider = resolved.providerId;
+  if (opts.externalRequest && (provider !== "codex" || !opts.bg || opts.permission !== "safe" ||
+      opts.confirmedScope !== "work" || bound.role || opts.extraDirs?.length)) {
+    throw new Error("外部工作请求只能使用独立工作区和安全权限");
+  }
   if (opts.dispatchQueueId && provider === "pi") {
     throw new Error("pi 无法限制工作区权限，请更换引擎后重新加入");
   }
@@ -319,7 +325,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
   if (opts.comparison && (startHead !== opts.comparison.base || cwd === dir || !branch)) {
     throw new Error("工作树基线不一致，未启动引擎");
   }
-  const prKeys = wf ? [] : (await import("./pr-watch.ts")).prKeysInText(task);
+  const prKeys = wf || opts.externalRequest ? [] : (await import("./pr-watch.ts")).prKeysInText(task);
   const t: WorkTask = {
     id, project, projectDir: dir, cwd, branch, task, mode, kind: opts.kind,
     model, effort, startHead, gitIdentity,
@@ -401,7 +407,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
   // 任务在 Runner submit 前已 durable 登记；这里不能再用旧快照整对象回写，
   // 否则极快的 terminal event 可能刚投影出的 endedAt/exitCode 会被覆盖。
   log(`work dispatched: [${t.id}] ${project} (${mode}${branch ? ", " + branch : ""})${t.roleId ? ` · 角色 ${t.roleId}${bound.created ? "（新建）" : ""}` : ""}`);
-  if (!wf) titleFor(id, task).catch(() => {});   // 异步补精炼标题，不阻塞派发
+  if (!wf && !opts.externalRequest) titleFor(id, task).catch(() => {});   // 异步补精炼标题，不阻塞派发
   return t;
 }
 
@@ -624,7 +630,7 @@ export function dispatchEngine(engine?: { provider: NonNullable<WorkOptions["pro
   return engine && { provider: engine.provider, model: engine.model ?? "", effort: engine.effort ?? "" };
 }
 
-export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; dispatchQueueId?: string; shiftJobId?: string; shiftRunId?: string }): Promise<WorkTask> {
+export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; externalRequest?: boolean; dispatchQueueId?: string; shiftJobId?: string; shiftRunId?: string }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
@@ -633,7 +639,7 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy", "pi"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
-  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, dispatchQueueId: input.dispatchQueueId, shiftJobId: input.shiftJobId, shiftRunId: input.shiftRunId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
+  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, externalRequest: input.externalRequest, dispatchQueueId: input.dispatchQueueId, shiftJobId: input.shiftJobId, shiftRunId: input.shiftRunId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 function isCompactCommand(

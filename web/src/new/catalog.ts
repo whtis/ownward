@@ -18,6 +18,8 @@ export type Cap = {
   cliDefault?: { model?: string; effort?: string };
 };
 export type Caps = {
+  draftModelPage?: "v1";
+  sharedInfoPages?: { modelCapabilities?: "v1"; quotaGuide?: "v1"; forkGuide?: "v1" };
   codexTier?: CodexTierInfo;
   codexFast?: Record<string, boolean>;
   caps: Record<string, Cap>;
@@ -164,9 +166,20 @@ export function applyCatalog(catalog: any): Caps | null {
     ? codexRaw.source
     : (firstLiveSource || codexRaw?.source || "server");
 
+  const rawInfo = catalog.sharedInfoPages && typeof catalog.sharedInfoPages === "object" ? catalog.sharedInfoPages : null;
+  const sharedInfoPages = rawInfo && (rawInfo.modelCapabilities === "v1" || rawInfo.quotaGuide === "v1" || rawInfo.forkGuide === "v1")
+    ? {
+      ...(rawInfo.modelCapabilities === "v1" ? { modelCapabilities: "v1" as const } : {}),
+      ...(rawInfo.quotaGuide === "v1" ? { quotaGuide: "v1" as const } : {}),
+      ...(rawInfo.forkGuide === "v1" ? { forkGuide: "v1" as const } : {}),
+    }
+    : undefined;
+
   return {
     caps,
     codexFast,
+    ...(catalog.draftModelPage === "v1" ? { draftModelPage: "v1" as const } : {}),
+    ...(sharedInfoPages ? { sharedInfoPages } : {}),
     ...(info && (info.source === "cli" || info.source === "ownward") ? {
       codexTier: { preference: tier(info.preference) ?? "auto", cli: tier(info.cli), effective: tier(info.effective), source: info.source },
     } : {}),
@@ -307,15 +320,22 @@ export function defaultProvider(c: Caps, d: { provider?: unknown; codex?: unknow
 
 export const caps = signal<Caps>(BUILTIN);
 let inflight: Promise<boolean> | null = null;
+let catalogRevision = 0;
+/** 已保存的明确默认档位立即回显，保存前的目录请求不得覆盖它。 */
+export function updateCodexTier(preference: CodexTier): void {
+  catalogRevision++;
+  inflight = null;
+  caps.value = { ...caps.value, codexTier: { preference, effective: preference, cli: caps.value.codexTier?.cli ?? null, source: "ownward" } };
+}
 /** 拉一次服务端目录；force=true 时通知服务端重跑各家 CLI 探测。变了返回 true */
 export function refreshCatalog(force = false): Promise<boolean> {
-  if (force) {
-    return getJSON("/api/providers/catalog?refresh=1").then((raw) => {
-      const n = applyCatalog(raw);
-      if (n) caps.value = n;
-      return !!n;
-    }, () => false);
-  }
-  inflight ||= getJSON("/api/providers/catalog").then((raw) => { const n = applyCatalog(raw); if (n) caps.value = n; return !!n; }, () => false).finally(() => { inflight = null; });
-  return inflight;
+  if (!force && inflight) return inflight;
+  const revision = ++catalogRevision;
+  const request = getJSON(force ? "/api/providers/catalog?refresh=1" : "/api/providers/catalog").then((raw) => {
+    const n = applyCatalog(raw);
+    if (n && revision === catalogRevision) caps.value = n;
+    return !!n;
+  }, () => false).finally(() => { if (inflight === request) inflight = null; });
+  inflight = request;
+  return request;
 }

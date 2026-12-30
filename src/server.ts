@@ -29,6 +29,7 @@ import { routeSkills } from "./skills/routes.ts";
 import { routeShifts } from "./shift/routes.ts";
 import { routeReportDrafts } from "./report-drafts.ts";
 import { routeLocalFiles } from "./local-files.ts";
+import { localPanelRoute, routeLocalPanel } from "./plugins/local-panels.ts";
 import { routePlugins } from "./plugins/loader.ts";
 import { routePortfolio } from "./portfolio/index.ts";
 import { highRiskMode, type HighRiskMode } from "./approval.ts";
@@ -518,7 +519,7 @@ function todayHumanWrite(path: string) {
  *  评审第 2 条：本机请求不带 Origin 以前一律放行，agent 能 curl 这些接口自己批自己 */
 export function isHumanOnlyRoute(method: string, path: string): boolean {
   if (method !== "POST") return false;
-  return path === "/api/shares/organize" || path === "/api/workflows" || path === "/api/boss" || path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
+  return path === "/api/shares/organize" || path === "/api/workflows" || localPanelRoute.test(path) || path.startsWith("/api/decisions/") || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
     || path === "/api/approvals/revoke" || path === "/api/approvals/revoke-many"
     || /^\/api\/work\/items\/.+\/note$/.test(path) || path === "/api/actions/choose" || path === "/api/assistant/control"
     || path === "/api/assistant/role-proposal" || path === "/api/local-files/open" || path === "/api/local-files/reveal"
@@ -1235,16 +1236,17 @@ location.replace(next.href);
         return routeLibraryFiles(req, url, DATA);
       }
 
-      // 求职记录只能从本机签发的工作台页面读写。Bearer、反向代理、分享页都不获得这项能力。
-      if (p === "/api/boss") {
-        if (req.method !== "POST" || !isLocal || !isTrustedLocalDirectRequest(req, server.requestIP(req)?.address || "", port)
-          || issuedHumanDenial(req, false) || req.headers.has("authorization"))
-          return json({ error: "请在本机重新打开工作台", errorCode: "HUMAN_ONLY" }, 403);
-        if (cfg.prerelease?.enabled) return json({ error: "预发布环境不接入个人求职数据" }, 403);
+      // 本机面板的静态页和操作都要求同源、直连且会话由当前 daemon 签发。
+      const localPluginAccess = p.startsWith("/api/plugins") && !cfg.prerelease?.enabled && isLocal
+        && isTrustedLocalDirectRequest(req, server.requestIP(req)?.address || "", port)
+        && !req.headers.has("authorization") && ownsBrowserSession(req)
+        && (req.method === "GET" ? req.headers.get("sec-fetch-site") === "same-origin" : !issuedHumanDenial(req, false));
+      const panel = localPanelRoute.exec(p);
+      if (panel) {
+        if (!localPluginAccess) return json({ error: "请在本机重新打开工作台", errorCode: "HUMAN_ONLY" }, 403);
         if (Number(req.headers.get("content-length")) > 32768) return json({ error: "请求过大" }, 413);
-        server.timeout?.(req, 0);
-        const { routeBoss } = await import("./boss/runtime.ts");
-        return routeBoss(req, browserControlSession(req)!);
+        // 请求体读完再放开空闲超时，避免逐条核查进展时 HTTP 提前断开。
+        return routeLocalPanel(req, panel[1], panel[2], browserControlSession(req)!, () => server.timeout?.(req, 0));
       }
 
       if (isHumanOnlyRoute(req.method, p)) {
@@ -1578,7 +1580,7 @@ location.replace(next.href);
         const report = await scanGitHygiene();
         return json({ ok: true, report, schedule: gitHygieneScheduleInfo() });
       }
-      const pluginsResponse = await routePlugins(req, url);
+      const pluginsResponse = await routePlugins(req, url, { local: localPluginAccess });
       if (pluginsResponse) return pluginsResponse;
       const portfolioResponse = await routePortfolio(req, url);
       if (portfolioResponse) return portfolioResponse;

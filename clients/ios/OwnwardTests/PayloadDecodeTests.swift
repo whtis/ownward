@@ -8,7 +8,7 @@ import Testing
 // 用 App 里真在用的模型解，断言关键字段真的解出来、不是默认值。服务端改了字段名 / 类型 → 重拍样例 → 这里红。
 // 目录：环境变量 OWNWARD_PAYLOADS 优先；否则按本文件真实路径（解掉 SwiftPM 临时包的软链）回推 ios/OwnwardTests → 仓库根。
 
-private enum Payload {
+enum Payload {
     static var dir: URL {
         if let p = ProcessInfo.processInfo.environment["OWNWARD_PAYLOADS"], !p.isEmpty { return URL(fileURLWithPath: p) }
         let base = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath()

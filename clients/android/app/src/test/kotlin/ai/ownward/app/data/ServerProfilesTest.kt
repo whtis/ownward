@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ServerProfilesTest {
@@ -16,6 +17,38 @@ class ServerProfilesTest {
         assertTrue(ServerProfilesLogic.sameUrl("https://Host.Example.com/", "https://host.example.com"))
         assertEquals("mac-studio.ts.net", ServerProfilesLogic.hostDisplay("https://mac-studio.ts.net"))
         assertEquals("192.168.1.20:4517", ServerProfilesLogic.hostDisplay("http://192.168.1.20:4517"))
+    }
+
+    @Test
+    fun editingRequiresExplicitCredentialsBeforeProbeAndBeforeSave() {
+        val (state, device) = ServerProfilesLogic.addOrUpdate(
+            ServerRegistrySnapshot(), "https://host.example/Team", "old",
+        )
+        val id = device.id
+        val same = "HTTPS://HOST.EXAMPLE/Team/"
+        assertEquals("old", ServerProfilesLogic.editToken(state, id, same, null))
+        assertEquals("old", ServerProfilesLogic.update(state, id, same, null, "renamed").first.tokenFor(id))
+        assertTrue(state.activeConfig.paired)
+        for (url in listOf("https://other.example", "http://host.example/Team", "https://host.example:8443/Team",
+            "https://host.example/team", "https://host.example")) {
+            assertThrows(ServerProfileException.ReconnectRequired::class.java) {
+                ServerProfilesLogic.editToken(state, id, url, null)
+            }
+            assertThrows(ServerProfileException.ReconnectRequired::class.java) {
+                ServerProfilesLogic.update(state, id, url, null, "")
+            }
+            assertEquals("new", ServerProfilesLogic.editToken(state, id, url, " new "))
+            val changed = ServerProfilesLogic.update(state, id, url, "new", "").first
+            assertEquals("new", changed.tokenFor(id))
+            assertFalse(changed.activeConfig.paired)
+            assertTrue(ServerProfilesLogic.activate(changed, id).first.activeConfig.paired)
+            val cleared = ServerProfilesLogic.update(state, id, url, "", "").first
+            assertFalse(cleared.hasSavedToken(id))
+            assertEquals("", ServerProfilesLogic.editToken(cleared, id, same, null))
+        }
+        for (url in listOf("https://user@host", "https://host:0", "https://host:65536", "https://host#x", "https://host?x")) {
+            assertNull(ServerProfilesLogic.normalizeUrl(url))
+        }
     }
 
     @Test

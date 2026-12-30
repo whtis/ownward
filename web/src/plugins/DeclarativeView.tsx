@@ -154,6 +154,7 @@ export interface CustomViewSpec {
   kind: "declarative" | "iframe" | "sources";
   origin: "seed" | "plugin" | "user";
   pluginId?: string;
+  localOnly?: boolean;
   enabled: boolean;
   pinned: boolean;
   iframeUrl?: string;

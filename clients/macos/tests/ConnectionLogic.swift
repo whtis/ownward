@@ -17,8 +17,12 @@ private func assertTrue(_ cond: Bool, _ msg: String) {
 
 private final class MockTokenStore: TokenStore {
     var tokens: [String: String] = [:]
+    var failWrites = false
     func loadToken(for account: String) -> String? { tokens[account] }
-    func saveToken(_ token: String, for account: String) throws { tokens[account] = token }
+    func saveToken(_ token: String, for account: String) throws {
+        if failWrites { throw ConnectionError.network("mock keychain unavailable") }
+        tokens[account] = token
+    }
     func deleteToken(for account: String) { tokens.removeValue(forKey: account) }
 }
 
@@ -34,6 +38,12 @@ private final class MockLocalServiceController: LocalServiceControlling, @unchec
 @main
 struct ConnectionLogicTests {
     @MainActor static func main() {
+        let origin = URL(string: "https://localhost")!
+        assertTrue(ConnectionLogic.sameOrigin(origin, URL(string: "https://LOCALHOST:443/app")!), "default https port")
+        for other in ["http://localhost:443", "https://localhost:444", "https://127.0.0.1", "https://user@localhost"] {
+            assertTrue(!ConnectionLogic.sameOrigin(origin, URL(string: other)!), "nonmatching origin refused")
+        }
+
         // 1. URL 归一化与严格 ATS 校验
         switch ConnectionLogic.normalizeServerURL("ownward.tailnet.ts.net") {
         case .success(let u):
@@ -201,6 +211,14 @@ struct ConnectionLogicTests {
         assertEq(mgrUninstalled.profiles.count, 1, "legacy remote profile still migrated and preserved")
         assertTrue(defaultsUninstalled.string(forKey: "token") == nil, "plaintext token removed even when not installed locally")
         assertEq(storeUninstalled.tokens.count, 1, "legacy token saved in TokenStore")
+
+        let cliWithoutToken = ConnectionManager(
+            defaults: defaultsUninstalled, tokenStore: storeUninstalled, servicePort: 4517,
+            cliURLString: "https://different.example", cliToken: nil, isSnapshot: false,
+            publishGlobal: false, localInstallationCheck: { false }, localSetupInProgressCheck: { false },
+            localServiceController: svcUninstalled
+        )
+        assertEq(cliWithoutToken.currentToken(), nil, "CLI cannot borrow stored credentials from another host")
 
         var blockedError: ConnectionError?
         mgrUninstalled.connectRemote(rawURL: "https://mac-studio.tailnet.ts.net", tokenInput: "secret-tok-abc", label: nil) { res in
@@ -413,12 +431,84 @@ struct ConnectionLogicTests {
                 assertEq(mgr.mode, .remote, "deleting inactive device keeps remote mode")
                 assertEq(mgr.activeProfile?.id, profileA.id, "deleting inactive device keeps A connected")
 
-                // 删除当前活跃设备 A：安全断开并回落本机模式，不偷偷切到列表里其余旧设备
+                assertTrue(Config.isWorkbench(Config.url("/?tab=work")), "workbench bridge available")
+                assertTrue(!Config.isWorkbench(Config.url("/share/link/test")), "no bridge on shared content")
+                assertTrue(!Config.isWorkbench(URL(string: mockURLB)!), "no bridge on another port")
+
+                // 同 IP 换端口也必须重新配对。拒绝跳转、伪登录页、错误握手与不可用的钥匙串。
+                func rejectEdit(_ token: String, switchLocal: Bool = false) {
+                    awaitAsync { done in
+                        mgr.updateProfile(id: profileA.id, rawURL: mockURLB, tokenInput: token, name: "B") { res in
+                            if case .success = res { fail("unexpectedly accepted host change") }
+                            done()
+                        }
+                        if switchLocal { mgr.chooseLocalMode() }
+                    }
+                    assertEq(mgr.profile(id: profileA.id)?.urlString, profileA.urlString, "failed edit keeps original host")
+                    assertEq(store.tokens[profileA.id], "valid-test-token", "original token intact")
+                    assertEq(mgr.mode, switchLocal ? .local : .remote, "failed edit cannot override subsequent mode")
+                }
+                for token in ["", "redirect", "html", "invalid", "missing", "partial", "exposed"] { rejectEdit(token) }
+                store.failWrites = true
+                rejectEdit("token-host-b")
+                awaitAsync { done in
+                    mgr.connectRemote(rawURL: profileA.urlString, tokenInput: "rotated", label: nil) { result in
+                        if case .success = result { fail("failed token rotation cannot replace current login") }
+                        done()
+                    }
+                }
+                assertEq(mgr.activeProfile?.id, profileA.id, "failed rotation retains previous account")
+                assertEq(mgr.currentToken(), "valid-test-token", "old keychain entry survives failed rotation")
+                awaitAsync { done in
+                    mgr.currentWebsiteDataStore().httpCookieStore.getAllCookies { cookies in
+                        let login = cookies.first { $0.name == "ownward_token" }
+                        assertEq(login?.value, "valid-test-token", "failed rotation does not overwrite the active cookie")
+                        done()
+                    }
+                }
+                store.failWrites = false
+                let pet = OwnwardClient()
+                pet.onAuthFailure = { _ in fail("late failure cannot invalidate a new endpoint") }
+                awaitAsync { done in
+                    pet.sendToAssistant("fixture-only") { result in
+                        guard case .failure(let error) = result, error.localizedDescription.contains("主机已切换") else {
+                            fail("unexpected result for old endpoint")
+                        }
+                        done()
+                    }
+                    mgr.chooseLocalMode()
+                }
+                awaitAsync { done in
+                    mgr.switchToProfile(id: profileA.id) { res in
+                        if case .failure = res { fail("switch to A after delayed reply failed") }
+                        done()
+                    }
+                }
+                rejectEdit("token-host-b", switchLocal: true)
+                awaitAsync { done in
+                    mgr.switchToProfile(id: profileA.id) { res in
+                        if case .failure(let e) = res { fail("switch to A failed: \(e)") }
+                        done()
+                    }
+                }
+                awaitAsync { done in
+                    mgr.updateProfile(id: profileA.id, rawURL: mockURLB, tokenInput: "token-host-b", name: "B") { res in
+                        if case .failure(let e) = res { fail("edit A to B failed: \(e)") }
+                        done()
+                    }
+                }
+                guard let edited = mgr.activeProfile else { fail("missing new host") }
+                assertTrue(edited.id != profileA.id, "different origin requires fresh cookie store")
+                assertEq(edited.urlString, mockURLB, "new endpoint active")
+                assertEq(mgr.currentToken(), "token-host-b", "new credential active")
+                assertTrue(store.tokens[profileA.id] == nil, "retired credential removed")
+
+                // 删除当前活跃设备：安全断开并回落本机模式，不偷偷切到列表里其余旧设备
                 let cancelBeforeDelA = svc.cancelCount
                 awaitAsync { done in
-                    mgr.deleteProfile(id: profileA.id) { done() }
+                    mgr.deleteProfile(id: edited.id) { done() }
                 }
-                assertTrue(mgr.savedToken(for: profileA.id) == nil, "deleted active device token removed")
+                assertTrue(mgr.savedToken(for: edited.id) == nil, "deleted active device token removed")
                 assertEq(mgr.mode, .local, "deleting active remote device falls back to local mode")
                 assertTrue(mgr.activeProfile == nil, "deleting active device clears activeProfileId")
                 assertEq(svc.cancelCount, cancelBeforeDelA + 1, "fallback to local cancels pending local service stop")

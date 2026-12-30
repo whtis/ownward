@@ -214,7 +214,9 @@ export function AboutSection() {
     }
     if (phase === "ready") {
       return autoSwapReady
-        ? t("v{0} 已在后台校验就绪，可重启更新或退出时自动安装", available?.versionName || "")
+        ? (isWindowsClient
+            ? t("v{0} 已在后台校验就绪，可点「重启并更新」或从系统托盘退出时自动安装", available?.versionName || "")
+            : t("v{0} 已在后台校验就绪，可重启更新或退出时自动安装", available?.versionName || ""))
         : (isWindowsClient
             ? t("安装包已通过校验并打开，请按安装向导完成更新后重启")
             : t("安装包已通过校验并打开，请拖入「应用程序」替换后重启"));
@@ -225,7 +227,7 @@ export function AboutSection() {
         : t("可更新至 v{0}", available.versionName);
     }
     if (phase === "upToDate") return t("已是最新版本");
-    if (phase === "failed") return t("检查未完成");
+    if (phase === "failed") return t("更新未完成");
     if (isWindowsClient) {
       return isRemote ? t("检查本机 Windows 桌面客户端更新（不影响远端主机服务）") : t("检查最新 Windows 桌面版本");
     }

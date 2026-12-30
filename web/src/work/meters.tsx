@@ -4,6 +4,7 @@
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
+import { trustedHostOrigin } from "../new/trusted-host.ts";
 import { t } from "../i18n.ts";
 import { formatTime } from "../time.ts";
 import type { DevMessages, UsageResponse, UsageWindow } from "../types.ts";
@@ -46,13 +47,16 @@ function unavailable(u: UsageResponse | null | undefined, provider: string) {
   }
 }
 
-type Reading = { provider: string; windows: UsageWindow[]; updated: string; status: string; nonDefaultAccount?: boolean };
+type Reading = { provider: string; windows: UsageWindow[]; updated: string; status: string; nonDefaultAccount?: boolean; canGuide?: boolean };
 function useReading(provider: string): Reading {
   const data = useQuota(provider);
   const windows = quotaWindows(data, provider);
   const source = hasAccountQuota(provider) ? data?.[provider] : data?.agy;
-  return { provider, windows, updated: formatTime(source?.fetchedAt, "short"), status: windows.length ? "" : unavailable(data, provider),
-    nonDefaultAccount: provider === "codex" && data?.codex?.nonDefaultAccount };
+  return {
+    provider, windows, updated: formatTime(source?.fetchedAt, "short"), status: windows.length ? "" : unavailable(data, provider),
+    nonDefaultAccount: provider === "codex" && data?.codex?.nonDefaultAccount,
+    canGuide: data?.quotaGuidePage === "v1" && trustedHostOrigin(),
+  };
 }
 
 function Details({ reading: { windows, updated, status } }: { reading: Reading }) {
@@ -81,6 +85,16 @@ export function UsagePill({ provider }: { provider: string }) {
 
 function QuotaPopup({ anchor, reading, close }: { anchor: HTMLButtonElement; reading: Reading; close: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
+  const placeRef = useRef<() => void>(() => {});
+  const [showGuide, setShowGuide] = useState(false);
+  const [InfoView, setInfoView] = useState<typeof import("../new/HostInfoPage.tsx").HostInfoPage | null>(null);
+  useEffect(() => {
+    let alive = true;
+    if (showGuide && !InfoView) {
+      void import("../new/HostInfoPage.tsx").then((m) => { if (alive) setInfoView(() => m.HostInfoPage); });
+    }
+    return () => { alive = false; };
+  }, [showGuide, InfoView]);
   useLayoutEffect(() => {
     const el = ref.current!;
     const place = () => {
@@ -89,6 +103,7 @@ function QuotaPopup({ anchor, reading, close }: { anchor: HTMLButtonElement; rea
       el.style.left = Math.max(10, Math.min(rect.left, window.innerWidth - el.offsetWidth - 10)) + "px";
       el.style.top = Math.max(10, above >= 10 ? above : Math.min(rect.bottom + 6, window.innerHeight - el.offsetHeight - 10)) + "px";
     };
+    placeRef.current = place;
     place();
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
     observer?.observe(el);
@@ -100,13 +115,19 @@ function QuotaPopup({ anchor, reading, close }: { anchor: HTMLButtonElement; rea
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [anchor]);
+  }, [anchor, showGuide, InfoView]);
   useEffect(() => {
     const away = (e: Event) => {
       if (!ref.current?.contains(e.target as Node) && !anchor.contains(e.target as Node)) close();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); anchor.focus({ preventScroll: true }); }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (showGuide) { setShowGuide(false); return; }
+        close();
+        anchor.focus({ preventScroll: true });
+      }
     };
     document.addEventListener("pointerdown", away);
     document.addEventListener("focusin", away);
@@ -116,11 +137,32 @@ function QuotaPopup({ anchor, reading, close }: { anchor: HTMLButtonElement; rea
       document.removeEventListener("focusin", away);
       document.removeEventListener("keydown", key, true);
     };
-  }, [anchor, close]);
+  }, [anchor, close, showGuide]);
   const heading = ENGINE_SHORT[reading.provider] + " · " + t(reading.provider === "agy" ? "模型组额度" : "账号额度");
   return createPortal(<div ref={ref} class="nx-quota-pop" data-overlay="true" role="region" aria-label={heading}>
     <strong>{heading}</strong>
-    <Details reading={reading} />
+    {showGuide && reading.canGuide ? (
+      InfoView
+        ? <InfoView
+          kind="quota-guide"
+          provider={reading.provider}
+          title={t("额度说明")}
+          backLabel={t("返回额度概览")}
+          onBack={() => setShowGuide(false)}
+          onLayout={() => placeRef.current()}
+        />
+        : <>
+          <button type="button" class="nx-btn" data-act="quota-guide-back" style={{ minHeight: 44 }} onClick={() => setShowGuide(false)}>{t("返回额度概览")}</button>
+          <p role="status">{t("正在读取详情页…")}</p>
+        </>
+    ) : <>
+      <Details reading={reading} />
+      {reading.canGuide && (
+        <button type="button" class="nx-btn sm ghost" data-act="quota-guide" style={{ minHeight: 44, marginTop: "6px" }} onClick={() => setShowGuide(true)}>
+          {t("额度说明")}
+        </button>
+      )}
+    </>}
   </div>, document.body);
 }
 

@@ -5,7 +5,7 @@
 //   3) 在对应入口 / 路由 / 工具处调用 isLabEnabled("<id>") 或声明 AgentToolDef.lab。
 import { cfg } from "./util.ts";
 
-export type LabFeatureId = "rooms";
+export type LabFeatureId = "rooms" | "draftModelPage" | "sharedInfoPages";
 
 export interface LabExperimentMeta {
   id: LabFeatureId;
@@ -23,6 +23,22 @@ export const LAB_EXPERIMENTS: readonly LabExperimentMeta[] = [
     title: "协作室",
     desc: "多角色协作室（需求 → 研发 → 独立 QA 验收 → 一键交付）。",
     closedHint: "关闭后常规界面不展示协作室入口，主助手也不再自动新建或升级协作室；已有协作室记录会保留，重新开启后可继续。",
+    defaultEnabled: false,
+  },
+  {
+    id: "draftModelPage",
+    pointer: "/labs/draftModelPage",
+    title: "草稿模型对比",
+    desc: "在新会话的 Codex 模型列表里试用主机提供的对比页，查看 Fast 支持和思考深度。",
+    closedHint: "关闭后仍可用原列表选择模型，不影响草稿或默认设置。",
+    defaultEnabled: false,
+  },
+  {
+    id: "sharedInfoPages",
+    pointer: "/labs/sharedInfoPages",
+    title: "共享只读详情页",
+    desc: "在额度与模型选择器里试用主机提供的只读「额度说明」与「模型能力详情」页。",
+    closedHint: "关闭后不展示入口并立即撤回接口，原有额度读数与模型列表不受影响。",
     defaultEnabled: false,
   },
 ] as const;

@@ -52,23 +52,23 @@ test("旧书签直达模型和分叉，读 CLI Fast，修改只产生一项，�
   } finally { render(null, root); store.discardDraft(); }
 });
 
-test("会话菜单把实际档位和默认 Fast 分开，旧线程不推断，菜单可直达", async () => {
+test("会话菜单把实际档位和默认 Fast 开关分开，旧线程不推断", async () => {
   const { EngineTuplePicker } = await import("../EngineTuplePicker.tsx");
-  const { route } = await import("../router.ts");
   const view = (codexServiceTier?: "default" | "priority", model = "sol") => h(EngineTuplePicker, {
     anchor: null, mode: "session", ariaLabel: "测试", codexServiceTier,
     value: { provider: "codex", model, effort: "low" }, onApply() {}, onClose() {},
   });
   const root = await mount(view("default"));
   try {
-    await until(() => root.querySelector(".nx-etp-tier")?.textContent?.includes("默认加速 · Fast"));
+    await until(() => root.querySelector('.nx-etp-tier [role="switch"]')?.getAttribute("aria-checked") === "true");
     expect(root.textContent).toContain("本会话档位 · 标准");
+    expect(root.textContent).toContain("用于新会话和分叉，已有会话保留原档位");
     await act(async () => { render(view(), root); });
     expect(root.textContent).toContain("本会话档位 · 未知");
     await act(async () => { render(view("priority", "luna"), root); await sleep(30); });
     await until(() => root.textContent?.includes("已选 Fast，当前模型不支持"));
-    root.querySelector<HTMLButtonElement>('[data-act="open-codex-tier"]')!.click();
-    expect(route.value.field).toBe(tier);
+    expect(root.querySelector('[data-act="open-codex-tier"]')).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(false);
   } finally { render(null, root); }
 });
 

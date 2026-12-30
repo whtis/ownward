@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { daemonState } from "../state.ts";
-import { LAB_EXPERIMENTS, type LabExperimentDef } from "../state/labs.ts";
+import type { LabId } from "../state/labs.ts";
 import { refreshPending } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
@@ -12,6 +12,42 @@ import { valueAt } from "./control-model.ts";
 import { applyControlSnapshot, draft, frozen, loadControl, loadErr, schema, snap } from "./control-store.ts";
 import { rawPost } from "./net.ts";
 import type { SettingsSnapshot } from "./types.ts";
+
+interface LabExperimentDef {
+  id: LabId;
+  pointer: `/labs/${LabId}`;
+  title: string;
+  desc: string;
+  closedHint: string;
+  openItem?: string;
+  openLabel?: string;
+}
+
+const LAB_EXPERIMENTS: readonly LabExperimentDef[] = [
+  {
+    id: "rooms",
+    pointer: "/labs/rooms",
+    title: "协作室",
+    desc: "多角色协作室（需求 → 研发 → 独立 QA 验收 → 一键交付），在同一视图里完成跨角色接力与交付。",
+    closedHint: "关闭后常规界面不展示协作室入口，主助手也不会自动新建或升级协作室；已有协作室记录会保留，重新开启后可继续。",
+    openItem: "new:room",
+    openLabel: "打开协作室",
+  },
+  {
+    id: "draftModelPage",
+    pointer: "/labs/draftModelPage",
+    title: "草稿模型对比",
+    desc: "在新会话的 Codex 模型列表里试用主机提供的对比页，查看 Fast 支持和思考深度。",
+    closedHint: "关闭后仍可用原列表选择模型，不影响草稿或默认设置。",
+  },
+  {
+    id: "sharedInfoPages",
+    pointer: "/labs/sharedInfoPages",
+    title: "共享只读详情页",
+    desc: "在额度与模型选择器里试用主机提供的只读「额度说明」与「模型能力详情」页。",
+    closedHint: "关闭后不展示入口并立即撤回接口，原有额度读数与模型列表不受影响。",
+  },
+] as const;
 
 export function LabsSection() {
   const [savingId, setSavingId] = useState<string | null>(null);

@@ -113,13 +113,14 @@ export function PluginsPage() {
   const loadViews = async () => {
     const r = await rawGet<ViewsPayload>("/api/plugins/views");
     if (r.ok && r.body) {
-      setViews(Array.isArray(r.body.views) ? r.body.views : []);
+      setViews(Array.isArray(r.body.views) ? r.body.views.filter(v => !v.localOnly || !isRemoteSession()) : []);
       if (Array.isArray(r.body.pinned)) applyPinnedViews(r.body.pinned);
     }
   };
 
   const refreshAll = async () => {
-    await Promise.all([loadApps(), loadPlugins(true), loadViews()]);
+    await Promise.all([loadApps(), loadPlugins(true)]);
+    await loadViews();
   };
 
   useEffect(() => {
@@ -241,15 +242,17 @@ export function PluginsPage() {
       });
     }
     void loadViews();
+    const updated = r.body?.plugins?.find(x => x.id === p.id);
+    if (updated?.state === "error") { toast(updated.error || t("插件操作失败"), "bad"); return; }
     toast(nextEnabled ? t("已启用插件 {0}", p.name) : t("已停用插件 {0}", p.name));
   };
 
   const submitLinkPlugin = async () => {
     if (!linkDir.trim()) return;
     setPluginBusy("link");
-    const r = await rawPost<PluginListPayload & { msg?: string }>("/api/plugins/link", {
+    const r = await rawPost<PluginListPayload & { msg?: string; linked?: { id: string } }>("/api/plugins/link", {
       targetDir: linkDir.trim(),
-      replace: true,
+      replace: false,
     });
     setPluginBusy("");
     if (!r.ok) {
@@ -266,6 +269,8 @@ export function PluginsPage() {
     setLinkingPlugin(false);
     setLinkDir("");
     void loadViews();
+    const linked = r.body?.plugins?.find(x => x.id === r.body?.linked?.id);
+    if (linked?.state === "error") { toast(linked.error || t("接入插件失败"), "bad"); return; }
     toast(t("本地插件已接入"));
   };
 
@@ -411,6 +416,7 @@ export function PluginsPage() {
   };
 
   const rowKeyOpen = (e: KeyboardEvent, kind: "channel" | "app" | "plugin", id: string) => {
+    if (e.currentTarget !== e.target) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       openInspector(kind, id);
@@ -887,6 +893,8 @@ export function PluginsPage() {
                       {filteredPlugins.map((p) => {
                         const isOn = p.enabled && p.state !== "disabled";
                         const tone = p.state === "ready" ? "ok" : p.state === "error" ? "bad" : "idle";
+                        const panel = p.panelTitle && p.state === "ready" && !isRemoteSession()
+                          ? views.find(v => v.localOnly && v.pluginId === p.id && v.id === p.id) : undefined;
                         const selected = inspKey?.kind === "plugin" && inspKey.id === p.id;
                         const specs: string[] = [];
                         if (p.tools.length > 0) specs.push(t("{0} 个 MCP 工具", p.tools.length));
@@ -934,6 +942,9 @@ export function PluginsPage() {
                             </div>
 
                             <div class="nx-plg-row-acts" onClick={(e) => e.stopPropagation()}>
+                              {panel && (
+                                <button class="nx-btn sm ghost" type="button" onClick={() => go(panel.id)}>{t(p.panelTitle!)}</button>
+                              )}
                               {safeUrl(p.webUrl) && (
                                 <a class="nx-btn sm ghost" href={safeUrl(p.webUrl)} target="_blank" rel="noopener noreferrer">
                                   <span>{t("打开面板")}</span>
@@ -1055,7 +1066,7 @@ export function PluginsPage() {
                           <PinIcon />
                           <span>{v.pinned ? t("取消固定") : t("固定到左侧栏")}</span>
                         </button>
-                        <details class="more nx-plg-more">
+                        {!v.localOnly && <details class="more nx-plg-more">
                           <summary aria-label={t("更多操作")}>⋯</summary>
                           <div class="menu">
                             {v.kind !== "sources" && (
@@ -1070,7 +1081,7 @@ export function PluginsPage() {
                               {v.origin === "user" ? t("删除") : t("重置默认")}
                             </button>
                           </div>
-                        </details>
+                        </details>}
                       </div>
                     </article>
                   );
@@ -1094,13 +1105,13 @@ export function PluginsPage() {
                   <h1 id="nx-plg-title">{t(activeView.name)}</h1>
                 </div>
                 <div class="nx-plg-view-head-r">
-                  {activeView.kind === "iframe" && safeUrl(activeView.iframeUrl) && (
+                  {activeView.kind === "iframe" && !activeView.localOnly && safeUrl(activeView.iframeUrl) && (
                     <a class="nx-btn sm ghost" href={safeUrl(activeView.iframeUrl)} target="_blank" rel="noopener noreferrer">
                       <span>{t("新窗口打开")}</span>
                       <ExternalIcon />
                     </a>
                   )}
-                  {activeView.kind !== "sources" && (
+                  {activeView.kind !== "sources" && !activeView.localOnly && (
                     <button type="button" class="nx-btn sm ghost" onClick={() => setEditingView(activeView)}>
                       {t("编辑定义")}
                     </button>

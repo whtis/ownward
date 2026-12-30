@@ -68,6 +68,7 @@ struct QuotaSnapshot: Equatable {
     let provider: String
     private(set) var usage: ProviderUsage?
     let failed: Bool
+    let quotaGuidePage: String?
 
     var nextReset: Date? {
         usage?.windows.compactMap { $0.resetsAt.flatMap(parseISODate) }.min()
@@ -82,6 +83,7 @@ struct QuotaSnapshot: Equatable {
         self.provider = provider
         failed = response == nil || response?.ok == false
         usage = failed ? nil : response?.usage(for: provider)
+        quotaGuidePage = failed ? nil : response?.quotaGuidePage
     }
 }
 
@@ -91,6 +93,7 @@ struct QuotaReport {
     let usage: ProviderUsage?
     let windows: [UsageWindow]
     let message: String?
+    let canShowGuide: Bool
 
     init?(engine: ActiveEngineSpec?, snapshot: QuotaSnapshot?, verifiedSession: Bool = false, now: Date = Date()) {
         guard let engine, engine.supportsQuota else { return nil }
@@ -103,6 +106,7 @@ struct QuotaReport {
         let valid = agy && value?.status != "ok" ? [] : (value?.windows ?? []).filter { $0.validQuotaWindow(agy: agy, now: now) }
         usage = value
         windows = valid
+        canShowGuide = current?.quotaGuidePage == "v1"
         if current == nil { message = tr("加载中…", "Loading…") }
         else if current?.failed == true { message = tr("额度刷新失败", "Quota refresh failed") }
         else if valid.isEmpty { message = agy ? agyUsageLabel(value, now: now) : tr("暂无额度数据", "No quota data") }
@@ -175,7 +179,7 @@ struct LiveQuotaButton: View {
     @State private var snapshot: QuotaSnapshot?
 
     var body: some View {
-        QuotaButton(engine: engine, snapshot: snapshot, timezone: timezone, verifiedSession: verifiedSession)
+        QuotaButton(engine: engine, snapshot: snapshot, timezone: timezone, verifiedSession: verifiedSession, client: client)
             .watchQuota(client: client, engine: engine, snapshot: $snapshot)
     }
 }
@@ -185,7 +189,10 @@ struct QuotaButton: View {
     let snapshot: QuotaSnapshot?
     let timezone: String?
     let verifiedSession: Bool
+    var client: OwnwardClient? = nil
+    @Environment(AppSettings.self) private var settings
     @State private var showDetail = false
+    @State private var showGuide = false
 
     var body: some View {
         if let report = QuotaReport(engine: engine, snapshot: snapshot, verifiedSession: verifiedSession) {
@@ -230,11 +237,31 @@ struct QuotaButton: View {
                                 Text(tr("服务端读取于 \(time)", "Last checked by server at \(time)"))
                             }
                         }
+                        if report.canShowGuide, let activeClient = client ?? settings.client, settings.canUseDraftPage(activeClient) {
+                            Section {
+                                Button {
+                                    showGuide = true
+                                } label: {
+                                    Label(tr("额度说明", "Quota guide"), systemImage: "info.circle")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
                     }
                     .navigationTitle(report.title).navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button(tr("完成", "Done")) { showDetail = false }
+                        }
+                    }
+                    .sheet(isPresented: $showGuide) {
+                        if let activeClient = client ?? settings.client {
+                            HostInfoSheet(
+                                client: activeClient,
+                                kind: .quotaGuide,
+                                provider: report.engine.provider,
+                                title: tr("额度说明", "Quota guide")
+                            )
                         }
                     }
                 }
@@ -258,11 +285,15 @@ struct DraftEngineBar: View {
     let timezone: String?
 
     var body: some View {
-        HStack(spacing: 8) {
-            DraftEnginePicker(client: client, selection: $selection, defaultLabel: defaultEngine?.pickerLabel)
-                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                DraftEnginePicker(client: client, selection: $selection, defaultLabel: defaultEngine?.pickerLabel)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                CodexFastButton(client: client, engine: selection ?? defaultEngine)
+                Spacer(minLength: 0)
+            }
             LiveQuotaButton(client: client, engine: selection ?? defaultEngine, timezone: timezone)
+            CodexFastMessage(client: client)
         }
         .padding(.horizontal, 16)
     }

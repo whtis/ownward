@@ -7,6 +7,7 @@ export interface LocalPluginEntry {
   version: string;
   description: string;
   displayDir?: string;
+  panelTitle?: string;
   isSymlink?: boolean;
   manifestFormat?: string;
   enabled: boolean;

@@ -243,12 +243,21 @@ describe("listen=all remote authentication", () => {
       const cookie = shell.headers.get("set-cookie")?.split(";")[0];
       if (!cookie) throw new Error("dashboard did not replace old cookie");
       const browser = { ...fabricated, cookie };
-      const bossState = { action: "state" };
+      const { startLocalPanelHost } = await import(${JSON.stringify(join(import.meta.dir, "plugins/local-panels.ts"))});
+      const { loadPlugins } = await import(${JSON.stringify(join(import.meta.dir, "plugins/loader.ts"))});
+      const root = join(process.env.OWNWARD_DATA_ROOT, "plugins"), dir = join(root, "demo-panel");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "plugin.json"), JSON.stringify({ name: "Demo", version: "1", localPanel: { id: "demo-panel", title: "Demo" } }));
+      for (const n of ["index.html", "panel.css", "panel.js"]) writeFileSync(join(dir, n), "");
+      writeFileSync(join(dir, "index.js"), 'export function startLocalPanel(){return {command: async () => Response.json({ok:true}), stop() {}}}');
+      const stopPanels = startLocalPanelHost({ root, dataRoot: process.env.OWNWARD_DATA_ROOT, notify() {} });
+      await loadPlugins({ root, force: true });
+      const panelAction = "/api/plugins/demo-panel/local-panel/action";
       const resetBody = { action: "breaker-reset" };
       const result = {
-        boss: await Promise.all([browser, fabricated, {}, { authorization: "Bearer " + token },
+        panel: await Promise.all([browser, fabricated, {}, { authorization: "Bearer " + token },
           { ...browser, authorization: "Bearer " + token, "x-forwarded-for": "198.51.100.100" },
-          { ...browser, origin: "https://unrelated.invalid" }].map(h => call("/api/boss", h, bossState))),
+          { ...browser, origin: "https://unrelated.invalid" }].map(h => call(panelAction, h, { action: "state" }))),
         curlDecision: await call("/api/decisions/t1%3Ar1"),
         curlMode: await call("/api/dev/approval-mode"),
         curlAccess: await call("/api/dev/set-access"),
@@ -280,6 +289,7 @@ describe("listen=all remote authentication", () => {
       result.bearerReset = await call("/api/action", { authorization: "Bearer " + token }, contextual(next));
       result.curlAssistantControl = await call("/api/assistant/control");
       // 实际走 HTTP，不只检查路由谓词。处理器移到人工门之前、漏传门禁回调都会失败。
+      stopPanels();
       result.unguarded = [];
       for (const route of [
         "/api/approvals/revoke", "/api/approvals/revoke-many",
@@ -307,7 +317,7 @@ describe("listen=all remote authentication", () => {
       expect(exitCode, stderr).toBe(0);
       expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
         unguarded: [], draftPut: "403:HUMAN_ONLY", pageRevoke: "404", tokenRevoke: "400",
-        boss: ["200", ...Array(4).fill("403:HUMAN_ONLY"), "403"],
+        panel: ["200", ...Array(4).fill("403:HUMAN_ONLY"), "403"],
         curlDecision: "403:HUMAN_ONLY", curlMode: "403:HUMAN_ONLY", curlAccess: "403:HUMAN_ONLY", curlNote: "403:HUMAN_ONLY", curlChoose: "403:HUMAN_ONLY",
         curlOrigin: "403:HUMAN_ONLY", bearer: false, page: false, remote: false,
         curlBreakerReset: "403:HUMAN_ONLY", pageBreakerReset: false,

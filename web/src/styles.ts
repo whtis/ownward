@@ -22,7 +22,6 @@ import "./today/memory-review.css";
 import "./calendar/calendar.css";
 import "./settings/settings.css";
 import "./settings/structured.css";
-import "./settings/boss.css";
 import "./palette/palette.css";
 import "./notify/notify.css";
 import "./sources/sources.css";

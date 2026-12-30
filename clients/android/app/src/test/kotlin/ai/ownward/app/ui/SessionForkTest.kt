@@ -34,4 +34,16 @@ class SessionForkTest {
         assertEquals("此引擎不支持分叉", forkBlockReason(state.copy(providerId = "agy"), null))
         assertEquals("请先完成一轮对话", forkBlockReason(state.copy(lineage = listOf(SessionLineageEntry(current = true))), null))
     }
+
+    @Test fun inheritableCodexTierRequiresCodexProviderAndValidTier() {
+        val fast = AppJson.decodeFromString<AgentState>("""{"providerId":"codex","codexServiceTier":"priority","forkGuidePage":"v1"}""")
+        assertEquals("priority", fast.inheritableCodexTier)
+        assertEquals("v1", fast.forkGuidePage)
+        val std = AppJson.decodeFromString<AgentState>("""{"backend":"codex","codexServiceTier":"default"}""")
+        assertEquals("default", std.inheritableCodexTier)
+        val claude = AppJson.decodeFromString<AgentState>("""{"providerId":"claude","codexServiceTier":"priority"}""")
+        assertNull(claude.inheritableCodexTier)
+        val bad = AppJson.decodeFromString<AgentState>("""{"providerId":"codex","codexServiceTier":"fast"}""")
+        assertNull(bad.inheritableCodexTier)
+    }
 }

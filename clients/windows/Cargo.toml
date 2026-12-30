@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "ownward-windows"
-version = "4.14.0"
+version = "4.15.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -38,6 +38,9 @@ path = "src/bin/updater_helper.rs"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+url = "2"
+getrandom = "0.2"
+cookie = "0.18"
 ureq = { version = "2.10", features = ["json"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 png = { version = "0.17", optional = true }
@@ -51,7 +54,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security_Credentials",
   "Win32_Graphics_Dwm",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

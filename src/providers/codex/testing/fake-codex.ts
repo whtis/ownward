@@ -12,8 +12,17 @@ if (args.join(" ") === "debug models" && process.env.FAKE_CODEX_CATALOG) {
   process.exit(0);
 }
 if (args.shift() !== "exec") { console.error("fake argv: missing exec"); process.exit(92); }
+if (args.length === 1 && args[0] === "--help") {
+  const gate = process.env.FAKE_CODEX_HELP_GATE;
+  if (gate) {
+    await Bun.write(gate, "started");
+    while (!await Bun.file(gate + ".release").exists()) await Bun.sleep(5);
+  }
+  console.log("Usage: codex exec [OPTIONS]\n      --effort <LEVEL>");
+  process.exit(0);
+}
 let native = process.env.FAKE_CODEX_THREAD_ID || "019ffae9-ad07-7ef0-ab0a-761b9a426650", separator = -1, optionEnd = -1, fakePrompt = "";
-const valueFlags = new Set(["--web-search", "--model", "--service-tier", "--config", "--sandbox", "--add-dir", "--color"]), boolFlags = new Set(["--ignore-user-config", "--ignore-rules", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]);
+const valueFlags = new Set(["--web-search", "--model", "--effort", "--service-tier", "--config", "--sandbox", "--add-dir", "--color"]), boolFlags = new Set(["--ignore-user-config", "--ignore-rules", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]);
 for (let i = 0; i < args.length; i++) { const a = args[i]!; if (a === "resume" || a === "--") { optionEnd = i; break; } if (valueFlags.has(a)) { if (!args[++i]) process.exit(94); continue; } if (boolFlags.has(a) || a.startsWith("--image=")) continue; console.error(`fake argv: unknown ${a}`); process.exit(95); }
 if (optionEnd < 0) process.exit(96);
 if (args[optionEnd] === "resume") { separator = optionEnd + 1; if (args[separator] !== "--" || args.length !== optionEnd + 4) process.exit(96); native = args[optionEnd + 2] || ""; fakePrompt = args[optionEnd + 3] || ""; }
@@ -37,6 +46,15 @@ if (fakePrompt === "EOF") { send({ type: "thread.started", thread_id: native });
 // 真 codex 起进程到吐第一行要一两秒（读配置 / 鉴权）：SILENT_LONG 模拟这段静默，用户在这时点停
 if (fakePrompt === "SILENT_LONG") { await Bun.sleep(30_000); process.exit(0); }
 send({ type: "thread.started", thread_id: native }); send({ type: "turn.started" });
+if (fakePrompt.startsWith("MODEL_REFRESH_")) {
+  const stamp = fakePrompt === "MODEL_REFRESH_FAILED" ? "824334" : "429334";
+  process.stderr.write("2026-12-29T13:48:30." + stamp + "Z ERROR codex_models_manager::manager: failed to refresh available models: request timed out\r\n");
+  if (fakePrompt === "MODEL_REFRESH_FAILED") {
+    send({ type: "turn.failed", error: { message: "real failure" } });
+    process.exit(1);
+  }
+  if (fakePrompt === "MODEL_REFRESH_AUTH") process.stderr.write("Credentials have expired\n");
+}
 if (fakePrompt === "STDERR_RACE_FAILED") {
   process.stderr.write(stdinHint + "\r\nCredentials have expired: race without sleep\n");
   send({ type: "turn.failed", error: { message: "race" } });
@@ -63,16 +81,17 @@ if (fakePrompt === "CONFIG_WARNING" || fakePrompt === "CONFIG_WARNING_DIE") {
   if (fakePrompt === "CONFIG_WARNING_DIE") { await Bun.sleep(20); process.exit(143); }
   send({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }); process.exit(0);
 }
-// 2026-12-06 线上实录（20261206-ijqt）：Codex 工具调用中途被 rm -f 规则拒单，stderr 打印 Rust tracing 行，模型换办法完成整轮
-if (fakePrompt === "TOOL_REJECTED_STDERR_COMPLETED" || fakePrompt === "TOOL_REJECTED_STDERR_FAILED" || fakePrompt === "MISC_STDERR_COMPLETED") {
+// 20261230-dan0 的拒单行（命令已替换）：微秒含 429。stderr 先写，适配器在答复后、终态前才处理。
+if (fakePrompt.startsWith("TOOL_REJECTED_STDERR_") || fakePrompt === "MISC_STDERR_COMPLETED") {
   process.stderr.write(stdinHint + "\r\n");
-  if (fakePrompt === "MISC_STDERR_COMPLETED") {
-    process.stderr.write("2026-12-06T15:35:32.327447Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`rm -f a` rejected: rm -f style commands are not permitted. Use a safer approach\\\")\" }\n");
-    process.stderr.write("custom diagnostic warning from codex\n");
-  } else {
-    process.stderr.write("2026-12-06T15:35:32.327447Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`rm -f a` rejected: rm -f style commands are not permitted. Use a safer approach\\\")\" }\n");
+  const stamp = fakePrompt === "MISC_STDERR_COMPLETED" ? "2026-12-06T15:35:32.327447Z" : "2026-12-29T16:07:10.429671Z";
+  if (fakePrompt === "TOOL_REJECTED_STDERR_LONG") {
+    process.stderr.write(stamp + " ERROR codex_core::tools::router: error=exec_command failed: " + "x".repeat(128 * 1024));
+    process.stderr.write(" auth expired HTTP 429\nelapsed=429 ms\n");
   }
-  await Bun.sleep(30);
+  process.stderr.write(stamp + " ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`/bin/zsh -lc … ownward-vault-observation.XXXXXXXX …` rejected: rm -f style commands are not permitted. Use a safer approach\\\")\" }\n");
+  if (fakePrompt === "MISC_STDERR_COMPLETED") process.stderr.write("custom diagnostic warning from codex\n");
+  if (fakePrompt === "TOOL_REJECTED_STDERR_LIMIT") process.stderr.write("HTTP 429 Too Many Requests\n");
   send({ type: "item.completed", item: { id: "item_done", type: "agent_message", text: "调研已完成" } });
   if (fakePrompt === "TOOL_REJECTED_STDERR_FAILED") {
     send({ type: "turn.failed", error: { message: "boom" } });

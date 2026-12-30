@@ -268,6 +268,7 @@ struct AssistantView: View {
                 ComposerBar(
                     text: $reply, pendingImages: $images, pickerItems: $photos,
                     canSend: !store.sending, busy: store.sending,
+                    sendBlocked: client.codexFast.blocksSend((engine ?? st.replyEngine)?.provider),
                     quote: quote, onCancelQuote: { quote = nil },
                     placeholder: tr("回复主助手…", "Reply to assistant…"),
                     onSend: { Task { await send(thread.key) } },
@@ -279,6 +280,7 @@ struct AssistantView: View {
     }
 
     private func send(_ key: String) async {
+        guard !client.codexFast.blocksSend((engine ?? store.state?.replyEngine)?.provider) else { return }
         let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let thread = store.thread, thread.key == key, let state = store.state, canQuote(thread, state),
               uploading == 0, !text.isEmpty || !images.isEmpty || !uploads.isEmpty,
@@ -412,18 +414,16 @@ private struct AssistantTurnControlsCard: View {
                         HStack(alignment: .center, spacing: 8) {
                             StatusDot(color: active.waiting ? OW.warn : OW.success, size: 7)
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(head.title).font(.owLabel).foregroundStyle(OW.text).lineLimit(1)
-                                    if let d = head.detail, !d.isEmpty {
-                                        Text(d).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
-                                    }
+                                Text(head.title).font(.owLabel).foregroundStyle(OW.text).lineLimit(2)
+                                if let d = head.detail, !d.isEmpty {
+                                    Text(d).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                                 }
                                 if !metaParts.isEmpty || !meta.errors.isEmpty || !meta.context.isEmpty {
                                     HStack(spacing: 4) {
                                         Text(metaParts.joined(separator: " · "))
                                             .font(.owLabelS)
                                             .foregroundStyle(meta.heartbeatQuiet ? OW.warn : OW.textDim)
-                                            .lineLimit(1)
+                                            .lineLimit(2)
                                         if !meta.errors.isEmpty {
                                             Text("· " + meta.errors).font(.owLabelS).foregroundStyle(OW.danger)
                                         }
@@ -448,8 +448,8 @@ private struct AssistantTurnControlsCard: View {
                             .disabled(busy || stopping)
                         }
 
-                        if let partial = active.partial?.trimmingCharacters(in: .whitespacesAndNewlines), !partial.isEmpty {
-                            Text(partial)
+                        if let progress = active.progressText {
+                            Text(progress)
                                 .font(.owBodyS)
                                 .foregroundStyle(OW.text)
                                 .lineLimit(4)
@@ -508,11 +508,19 @@ private struct AssistantTurnControlsCard: View {
                 }
             }
 
+            if control.active != nil && !control.queued.isEmpty && state.breaker == nil && control.stalled == nil {
+                Text(tr("本轮结束后自动依次处理", "Processed in order after this turn"))
+                    .font(.owLabelS).foregroundStyle(OW.textDim)
+            }
             ForEach(control.queued) { q in
-                let preview = state.messages.first(where: { $0.id == q.messageId })?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let message = state.messages.first(where: { $0.id == q.messageId && $0.role == "user" })
+                let preview = message?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(tr("消息排队中", "Message queued")).font(.owLabel).foregroundStyle(OW.text)
+                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                            Text(queuedTurnLabel(message?.ts, nowMs: context.date.timeIntervalSince1970 * 1000))
+                                .font(.owLabel).foregroundStyle(OW.text)
+                        }
                         if !preview.isEmpty {
                             Text(String(preview.prefix(80))).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                         }

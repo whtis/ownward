@@ -145,7 +145,7 @@ describe("llmJson：claude -p 撞 5 小时限额 → 切 codex 并通知", () =>
     const fakeClaude = join(dir, "claude"), fakeCodex = join(dir, "codex"), codexCalls = join(dir, "codex-calls.jsonl"), claudeCalls = join(dir, "claude-calls.jsonl");
     // claude 用 fake-claude.ts 的 -p 失败模式；codex 写一个最小桩：把 JSON 写进 --output-last-message 指定的文件
     writeFileSync(fakeClaude, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "providers/claude-code/testing/fake-claude.ts")}" "$@"\n`); chmodSync(fakeClaude, 0o755);
-    writeFileSync(fakeCodex, `#!${process.execPath}\nimport {appendFileSync,writeFileSync} from "fs";const a=process.argv.slice(2);appendFileSync(${JSON.stringify(codexCalls)},JSON.stringify(a)+"\\n");writeFileSync(a[a.indexOf("--output-last-message")+1],JSON.stringify({title:"from-codex"}));\n`); chmodSync(fakeCodex, 0o755);
+    writeFileSync(fakeCodex, `#!${process.execPath}\nimport {appendFileSync,writeFileSync} from "fs";const a=process.argv.slice(2);if(a.join(" ")==="exec --help"){console.log("  -c, --config <key=value>");process.exit(0);}appendFileSync(${JSON.stringify(codexCalls)},JSON.stringify(a)+"\\n");writeFileSync(a[a.indexOf("--output-last-message")+1],JSON.stringify({title:"from-codex"}));\n`); chmodSync(fakeCodex, 0o755);
     const saved = { llm: structuredClone(cfg.llm), env: { ...process.env } };
     cfg.llm = { ...cfg.llm, engine: "claude", claudeBin: fakeClaude, codexBin: fakeCodex };
     cfg.llm.fallbackEngine = "codex"; delete cfg.llm.codexModel;
@@ -171,6 +171,8 @@ describe("llmJson：claude -p 撞 5 小时限额 → 切 codex 并通知", () =>
     const r = await runScenario({ stdout: PROD_5H_LIMIT + "\n" });
     expect(r.claude).toHaveLength(1);
     expect(r.codex).toHaveLength(1);
+    expect(r.codex[0]).toContain('model_reasoning_effort="medium"');
+    expect(r.codex[0]).not.toContain("--effort");
     expect(r.value).toEqual({ title: "from-codex" });
     expect(r.state.llmFailoverNotice).toMatchObject({ state: "fallback", primary: "claude", fallback: "codex", detail: "额度已耗尽" });
     expect(r.state.llmFailoverLastNotifiedAt).toBe("2026-11-04T15:00:00.000Z");
@@ -203,6 +205,7 @@ test("简化模式的单次模型和深度传到实际 CLI 参数", async () => 
   const bin = join(dir, "model"), previousLlm = cfg.llm, previousAgy = cfg.providers.agy;
   writeFileSync(bin, `#!${process.execPath}
 const args = process.argv.slice(2);
+if (args.join(" ") === "exec --help") { console.log("      --effort <LEVEL>"); process.exit(0); }
 const output = JSON.stringify({ args });
 const i = args.indexOf("--output-last-message");
 if (i >= 0) await Bun.write(args[i + 1], output);
@@ -215,9 +218,11 @@ else console.log(output);
       const result = await queryProviderJson(provider, "reply with JSON", { model: "selected-model", effort: "low" });
       const args: string[] = result.value.args;
       expect(args[args.indexOf(provider === "codex" ? "-m" : "--model") + 1]).toBe("selected-model");
-      if (provider === "codex") expect(args).toContain('model_reasoning_effort="low"');
-      else expect(args[args.indexOf("--effort") + 1]).toBe("low");
+      expect(args[args.indexOf("--effort") + 1]).toBe("low");
+      expect(args.join(" ")).not.toContain("model_reasoning_effort");
     }
+    const defaults = await queryProviderJson("codex", "reply with JSON", {});
+    expect(defaults.value.args[defaults.value.args.indexOf("--effort") + 1]).toBe("medium");
   } finally { cfg.llm = previousLlm; cfg.providers.agy = previousAgy; rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -247,6 +252,7 @@ test("llmJson 对非 Claude 主引擎也透传 opts.model，但自动换 CLI 时
   const previousDispatch = structuredClone(cfg.dispatch);
   writeFileSync(bin, `#!${process.execPath}
 const args = process.argv.slice(2);
+if (args.join(" ") === "exec --help") { console.log("      --effort <LEVEL>"); process.exit(0); }
 const output = JSON.stringify({ args });
 const i = args.indexOf("--output-last-message");
 if (i >= 0) await Bun.write(args[i + 1], output);

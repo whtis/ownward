@@ -18,6 +18,7 @@ import ai.ownward.app.data.ReadUploadResult
 import ai.ownward.app.data.SessionReceipt
 import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.data.UploadReader
+import ai.ownward.app.data.AssistantThreadOrigin
 import ai.ownward.app.data.WorkItemDetailLite
 import ai.ownward.app.ui.theme.ownwardColors
 import android.net.Uri
@@ -164,6 +165,8 @@ fun TaskDetailScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var phases by remember(taskId) { mutableStateOf(mapOf<String, CardPhase>()) }
     var localSignoffs by remember(taskId) { mutableStateOf<List<Decision>>(emptyList()) }
+    val fast = rememberCodexFast(client)
+    val fastProvider = state?.providerId?.ifBlank { null } ?: state?.backend
     val quota = rememberQuota(client, state?.quotaEngine()?.takeIf { error == null }, timezone, verifiedSession = true)
 
     // 统一抽屉（过程 / 改动 / 任务）+ 引擎三元组面板
@@ -543,6 +546,7 @@ fun TaskDetailScreen(
         quote: MessageQuote? = null,
         onConfirmed: (() -> Unit)? = null,
     ) {
+        if (client.codexFast.state.value.blocksSend(fastProvider)) return
         if (text.isBlank() && images.isEmpty() && fileNames.isEmpty()) return
         if (quote != null && (!canQuote || sending || !validQuoteReply(text))) return
         if (quote == null) {
@@ -585,6 +589,7 @@ fun TaskDetailScreen(
     }
 
     fun sendFromComposer() {
+        if (client.codexFast.state.value.blocksSend(fastProvider)) return
         val text = input.trim()
         val images = pendingImages.map { it.second }
         val files = pendingUploads.map { it.name }
@@ -1028,6 +1033,16 @@ fun TaskDetailScreen(
             } else {
                 OwnwardComposer(
                     quota = quota,
+                    tools = {
+                        if (fastProvider == "codex") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { showEngineSheet = true }, modifier = Modifier.weight(1f)) {
+                                Text(state?.model.orEmpty().ifBlank { "Codex" }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall)
+                                if (state?.codexServiceTier == "priority") Text(tr(" · 当前 Fast", " · Thread Fast"), style = MaterialTheme.typography.labelSmall)
+                            }
+                            CodexFastButton(client, fast, state?.model.orEmpty(), !sending) { snackbar.showSnackbar(it) }
+                        }
+                    },
                     input = input,
                     onInput = { input = it },
                     pendingImages = pendingImages,
@@ -1039,7 +1054,7 @@ fun TaskDetailScreen(
                     uploadingCount = uploadingCount,
                     onRemoveUpload = { if (!sending) removeUpload(it) },
                     onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                    canSend = if (quoteDraft != null) canQuote else !sending && state?.control == "ownward" && state?.operability != "read-only",
+                    canSend = !fast.blocksSend(fastProvider) && (if (quoteDraft != null) canQuote else !sending && state?.control == "ownward" && state?.operability != "read-only"),
                     quoteDraft = quoteDraft,
                     onClearQuote = { quoteDraft = null },
                     busy = sending,
@@ -1077,10 +1092,11 @@ fun TaskDetailScreen(
     ) { padding ->
         val allMsgs = state?.messages.orEmpty()
         val omitted = state?.omitted ?: 0
-        val readOnlyAsk = state?.control != "ownward" || state?.operability == "read-only" || dockHandlingQuestion
-        val submitAskHandler: (suspend (String) -> Boolean)? = remember(taskId, readOnlyAsk) {
+        val readOnlyAsk = state?.control != "ownward" || state?.operability == "read-only" || dockHandlingQuestion || fast.blocksSend(fastProvider)
+        val submitAskHandler: (suspend (String) -> Boolean)? = remember(client, taskId, readOnlyAsk, fastProvider) {
             if (readOnlyAsk) null else { text ->
                 try {
+                    check(!client.codexFast.state.value.blocksSend(fastProvider)) { tr("正在保存 Fast 设置，请稍候", "Saving Fast settings; please wait") }
                     client.devSend(taskId, text, emptyList())
                     etag = null
                     refresh(force = true)
@@ -1235,6 +1251,9 @@ fun TaskDetailScreen(
                         )
                     }
                 }
+                detail?.assistantThread?.takeIf { it.threadId.isNotBlank() && it.history.isNotEmpty() }?.let { origin ->
+                    item(key = "origin-" + origin.threadId) { AssistantOriginHistory(origin) }
+                }
             }
 
             // 悬浮「↓ 最新」胶囊：上翻阅读历史时轻轻出现，点一下回到最新
@@ -1269,7 +1288,7 @@ fun TaskDetailScreen(
         }
     }
 
-    if (showFork) ForkDialog(client, taskId, forkBlocked, onDismiss = { showFork = false }, onOpenTask = onOpenTask)
+    if (showFork) ForkDialog(client, taskId, forkBlocked, state = state, onDismiss = { showFork = false }, onOpenTask = onOpenTask)
 
     sheetTab?.let { activeTab ->
         SessionDrawerSheet(
@@ -1315,6 +1334,27 @@ fun TaskDetailScreen(
 }
 
 /* ---------------- 主流专用行组件 ---------------- */
+
+@Composable
+private fun AssistantOriginHistory(origin: AssistantThreadOrigin) {
+    var expanded by rememberSaveable(origin.threadId) { mutableStateOf(false) }
+    val count = origin.history.size
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text(if (expanded) tr("收起派发前的对话", "Hide earlier messages")
+                else tr("派发前的对话（$count 条）", "Before dispatch ($count)"))
+        }
+        if (expanded) {
+            origin.history.forEach { message ->
+                Text(if (message.role == "user") tr("我", "Me") else tr("主助手", "Assistant"),
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(message.text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 12.dp))
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun ProcEntryRow(summary: SegmentSummary, alert: TurnAlert? = null, onClick: () -> Unit) {

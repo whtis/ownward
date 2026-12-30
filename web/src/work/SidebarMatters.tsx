@@ -589,7 +589,7 @@ export function SidebarMatters({ onNavigate, scrollTopRef }: SidebarMattersProps
         <span class="nx-sb-right">
           {timeEl}
           <span class="nx-sb-matter-m" data-running="true">
-            {isRoom ? roomRunningLabel(it.room?.stage, t) : t("进行中")}
+            {isRoom ? roomRunningLabel(it.room?.stage, t) : it.queuedCount ? t("排队 {0}", it.queuedCount) : t("进行中")}
           </span>
         </span>
       );

@@ -2,10 +2,15 @@ package ai.ownward.app.ui
 
 import ai.ownward.app.data.AgentState
 import ai.ownward.app.data.ApiException
+import ai.ownward.app.data.HostInfoKind
 import ai.ownward.app.data.OwnwardClient
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -16,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -51,11 +57,17 @@ internal fun ForkDialog(
     client: OwnwardClient,
     taskId: String,
     blocked: String?,
+    state: AgentState? = null,
     onDismiss: () -> Unit,
     onOpenTask: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val inheritableTier = state?.inheritableCodexTier
+    val rawProvider = state?.providerId?.ifBlank { null } ?: state?.backend
+    val forkGuideProvider = rawProvider?.takeIf { it in HostInfoKind.FORK_GUIDE.allowedProviders }
+    val showForkGuide = state?.forkGuidePage == "v1" && client.allowsDraftModelPage
+    var inheritParentTier by remember(taskId, inheritableTier) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var created by remember { mutableStateOf<String?>(null) }
@@ -77,9 +89,10 @@ internal fun ForkDialog(
         busy = true
         autoOpen = true
         error = null
+        val selectedTier = if (inheritParentTier) inheritableTier else null
         scope.launch {
             try {
-                val id = client.devFork(taskId)
+                val id = client.devFork(taskId, selectedTier)
                 created = id
                 if (autoOpen && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) open(id)
             } catch (e: CancellationException) {
@@ -101,6 +114,44 @@ internal fun ForkDialog(
                     "新会话保留上下文，与原会话共用工作目录。两边的文件改动会彼此影响。草稿留在这里，分叉后不会自动发送消息。",
                     "The new chat keeps the context and shares the working directory. File changes affect both chats. Your draft stays here. No message will be sent.",
                 ))
+                if (created == null && inheritableTier != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp)
+                            .clickable(enabled = !busy) { inheritParentTier = !inheritParentTier },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = inheritParentTier,
+                            onCheckedChange = { inheritParentTier = it },
+                            enabled = !busy,
+                        )
+                        Column(Modifier.padding(start = 4.dp)) {
+                            Text(
+                                if (inheritableTier == "priority") tr("本次分叉沿用 Fast 档位", "Keep Fast tier for this fork")
+                                else tr("本次分叉沿用标准档位", "Keep Standard tier for this fork"),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                if (inheritParentTier && inheritableTier == "priority") tr("Fast 可能增加用量", "Fast may use more quota")
+                                else tr("未勾选时跟随新会话首轮的默认设置", "Unchecked follows default tier on first turn"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                if (created == null && showForkGuide) {
+                    HostInfoDialogButton(
+                        client = client,
+                        kind = HostInfoKind.FORK_GUIDE,
+                        provider = forkGuideProvider,
+                        tier = inheritableTier,
+                        buttonLabel = tr("分叉说明", "Fork guide"),
+                        dialogTitle = tr("会话分叉说明", "Session Fork Guide"),
+                    )
+                }
                 if (created == null) (error ?: blocked)?.let {
                     Text(it, modifier = Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.error)
                 }

@@ -404,15 +404,22 @@ export async function proposeRoleTool(c: ToolCaller, args: Record<string, unknow
   });
 }
 
+function continuableTask(t: WorkTask, now: number): boolean {
+  if (!isActivity(t) || t.uncertain || t.workflowAttemptId || t.verticalId || t.roomId || t.status === "done") return false;
+  if (t.status !== "running") {
+    const ended = Date.parse(t.endedAt || "");
+    if (t.exitCode !== 0 || !Number.isFinite(ended) || fmt(new Date(ended), "date") !== fmt(new Date(now), "date")) return false;
+  }
+  return !deps.archived(t) && hasAliveCwd(t);
+}
+
 export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unknown>): Promise<unknown> {
   caller(c);
   const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const rawRole = optStr(args.role);
   const zeroRole = !rawRole || rawRole === "none";
-  const role = zeroRole
-    ? { id: "none", name: "直派执行器", dir: optStr(args.dir) }
-    : await roleOf(rawRole);
-  if (optStr(args.dir)) role.dir = optStr(args.dir);
+  const role = zeroRole ? { id: "none", name: "直派执行器" } : await roleOf(rawRole);
+  const dispatchDir = optStr(args.dir) || role.dir;
   const { text, user } = await textFor(c, args.instruction, args.verbatim, "instruction");
   return serialRoute(user, () => serial(role.id, async () => {
     await guard(c);
@@ -423,11 +430,25 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
       const { readThread, resolveCurrentThreadRoot } = await import("./assistant.ts");
       threadId = resolveCurrentThreadRoot(readThread(root), rawThreadId, user?.id);
     }
-    const seen = readLedger(root).find((r) => sameRequest(r, org, "start", text, now, (x) => x.roleId === role.id));
+    const topic = threadId || user?.id;
+    const starts = readLedger(root).filter(r => r.kind === "start" && r.mainTaskId === org && r.roleId === role.id
+      && (r.threadId || r.userMsgId) === topic);
+    // 同一用户轮的重试才幂等。后续轮即便文字相同也可能换了附件、引用或执行范围。
+    const seen = starts.find(r => sameRequest(r, org, "start", text, now, x => !!x.taskId && x.userMsgId === user?.id && (x.dispatchDir ?? role.dir) === dispatchDir));
     if (seen?.taskId) return { task_id: seen.taskId, role: role.id, deduped: true, note: "10 分钟内给这个角色开过同样的任务，返回原任务。结论会直接显示给用户，不要轮询" };
+    // 即使用户补充时首轮派发卡还没投影，执行任务与台账也已经绑定。不能把开新任务
+    // 静默改成向旧工作区写入，必须让 follow_task 重新核对话题归属、附件与权限。
+    if (user && !zeroRole && !optStr(args.separate_reason) && starts.length) {
+      const ids = new Map(starts.filter(r => r.taskId && r.outcome !== "failed").map(r => [r.taskId, r.id]));
+      const linked = deps.tasks().filter(t => t.roleId === role.id && ids.has(t.id) &&
+        t.mainRequestId === ids.get(t.id) && continuableTask(t, now));
+      if (linked.length === 1) {
+        throw new MainError(`本话题该角色已有可续聊任务 ${linked[0]!.id}。同一事项请用 follow_task 追加，普通追问直接回答。确需独立并行、另开工作区或用户明确要求分开时才用 separate_reason 说明原因。尚未派发或追加。`);
+      }
+    }
     const userShareIds = extractShareTokensFromText(user?.text);
     const id = newRequestId();
-    appendLedger({ ev: "requested", id, roleId: role.id, mainTaskId: org, kind: "start", text, at: new Date().toISOString(), ...(user ? { userMsgId: user.id } : {}), ...(threadId ? { threadId } : {}), ...(userShareIds.length ? { shareIds: userShareIds } : {}) }, root);
+    appendLedger({ ev: "requested", id, roleId: role.id, mainTaskId: org, kind: "start", text, at: new Date().toISOString(), ...(dispatchDir ? { dispatchDir } : {}), ...(user ? { userMsgId: user.id } : {}), ...(threadId ? { threadId } : {}), ...(userShareIds.length ? { shareIds: userShareIds } : {}) }, root);
     let task: WorkTask;
     try {
       const images = await deps.images(user);
@@ -449,7 +470,7 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
           if (threadShares.length) dispatchPrompt = wrapShareContext(threadShares) + text;
         } catch { /* best-effort */ }
       }
-      task = await deps.dispatch({ dir: role.dir, prompt: dispatchPrompt, role: role.id, ...engine, ...(images.length ? { images } : {}), ...(uploads ? { uploadScope: uploads.scope } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
+      task = await deps.dispatch({ dir: dispatchDir, prompt: dispatchPrompt, role: role.id, ...engine, ...(images.length ? { images } : {}), ...(uploads ? { uploadScope: uploads.scope } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
     } catch (e) {
       const msg = `没派出去（${role.name}）：${String((e as Error)?.message || e).slice(0, 300)}`;
       // 工具报错它当场就知道了：台账同时记成已读，不在下一句话里再说一遍
@@ -504,7 +525,7 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
       if (t.mainRequestId && !ownerRoot && !source && !first) throw new MainError("无法确认原派发会话，不能追加任务。");
       if (ownerRoot && ownerRoot !== user?.id) threadId ??= ownerRoot;
     }
-    const seen = ledger.find((r) => sameRequest(r, org, "continue", text, now, (x) => x.taskId === t.id));
+    const seen = ledger.find((r) => sameRequest(r, org, "continue", text, now, (x) => x.taskId === t.id && x.userMsgId === user?.id));
     if (seen) return { task_id: t.id, deduped: true, note: "10 分钟内给这个任务发过同样的话，没有再发" };
     const userShareIds = extractShareTokensFromText(user?.text);
     const id = newRequestId(), mutationId = `main:${id}`, at = new Date().toISOString();
@@ -546,10 +567,10 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
 const ROOMS_LAB_ON_GUIDE = [
   "## 实验室能力（已开启：协作室）",
   "- 你可以使用站内多角色协作室工具（`open_room` / `list_rooms` / `upgrade_task_to_room`）：当事项需要多阶段对齐（产品 UI/交互/AC → 项目研发 → 独立 QA 验收 → 一键交付）或跨角色接力时，可调 `open_room` 开协作室，或在用户想给已有单任务补充产品/独立验收时调 `upgrade_task_to_room`。",
-  "- 简单单步任务仍直接使用 `dispatch_task` / `follow_task`。",
+  "- 问答和能用已授权只读工具解决的查询直接处理。需要执行角色时先续原任务。",
 ].join("\n");
 
-const ROOMS_LAB_OFF_GUIDE = "当前未开启「设置 → 实验室 → 协作室」：不要新建或升级协作室，所有任务统一使用常规任务工具（`dispatch_task` / `follow_task`）办理。";
+const ROOMS_LAB_OFF_GUIDE = "当前未开启「设置 → 实验室 → 协作室」：不要新建或升级协作室。确需执行角色时使用常规任务工具（`follow_task` / `dispatch_task`）。";
 
 /** 指令：prompts/assistant.md 全文 + 实验室状态指引 + 界面上的名字。读不到就抛：没有指令的主会话不该收话（调用方降级到老路径） */
 export function orgMainInstructions(
@@ -566,8 +587,8 @@ export function orgMainInstructions(
  *  在忙就不带：排队的话会合并成一帧，信封只能在开头；未读留到下一句 */
 async function recentCarryOverDigest(root: string): Promise<string> {
   try {
-    const { readThread, sharedConversationMessages } = await import("./assistant.ts");
-    const lines = sharedConversationMessages(readThread(root)).slice(-12);
+    const { readAssistantContext, sharedConversationMessages } = await import("./assistant.ts");
+    const lines = sharedConversationMessages(readAssistantContext(root)).slice(-12);
     const items: string[] = [];
     for (const m of lines) {
       if (m.divider) continue;
@@ -595,12 +616,12 @@ function cardHistoryLine(m: AssistantMsg): string {
 async function buildThreadHints(root: string, user: AssistantMsg | undefined, nativeRef: string | null, busy: boolean): Promise<{ inline: string; context: string; memberIds?: Set<string> }> {
   if (!user) return { inline: "", context: "" };
   if (user.isolated && !user.threadId) return {
-    inline: "【用户新建了独立会话。可查询其他事项，派活请用 dispatch_task，不要归入旧卡或追加到旧任务。】\n",
+    inline: "【用户新建了独立会话。问答和授权范围内的查询直接处理。不要归入旧卡或追加到旧任务。】\n",
     context: "", memberIds: new Set([user.id]),
   };
   try {
-    const { currentConversationSlice, filterRoutineShiftNotices, readThread, sharedConversationMessages, threadParents } = await import("./assistant.ts");
-    const all = readThread(root);
+    const { currentConversationSlice, filterRoutineShiftNotices, readAssistantContext, sharedConversationMessages, threadParents } = await import("./assistant.ts");
+    const all = readAssistantContext(root);
     if (!all.length) return { inline: "", context: "" };
     if (user.threadId) {
       const { rootOf } = threadParents(all);
@@ -636,13 +657,18 @@ async function buildThreadHints(root: string, user: AssistantMsg | undefined, na
         const task = taskById.get(tid);
         return task && task.status !== "running" && !hasAliveCwd(task) ? `${tid}（原工作目录已清理，需改用 dispatch_task 开新任务）` : tid;
       };
+      const reusable = taskIds.filter(id => {
+        const task = taskById.get(id);
+        return task && continuableTask(task, Date.now());
+      });
       const lines = [
         `【当前消息在续事项卡片 thread_id=${targetRoot}】`,
         ...(firstUser ? [`- 该卡首问：${firstUser}`] : firstNotice ? [`- 该卡主动提醒：${firstNotice}`] : []),
         ...(carryHistory
           ? ["该卡最近的对话（仅供上下文）：", ...members.filter((m) => m.text.trim()).slice(-10).map(cardHistoryLine)]
           : lastReply ? [`- 该卡最近回复：${lastReply}`] : []),
-        `- 已关联任务：${taskIds.length ? taskIds.map(formatLinkedTask).join("、") : "尚无（本轮若拍板开工请调 dispatch_task，会自动归入此卡）"}`,
+        `- 已关联任务：${taskIds.length ? taskIds.map(formatLinkedTask).join("、") : busy ? "发送时上一轮仍在处理，先看上一轮结果，避免重复派发" : "尚无"}`,
+        ...(reusable.length === 1 ? [`- 若需继续同一项执行，直接 follow_task 到 ${reusable[0]}；普通咨询就在此回答。`] : []),
         ...(shiftTaskIds.length ? [`- 关联定时执行任务：${shiftTaskIds.join("、")}`] : []),
         ...(threadShares.length ? [
           "- 已发布 HTML 分享（修改时默认复用原链接：原任务若仍活跃可 follow_task，否则直接 dispatch_task 并附上原 share_id 原地更新，保持权限与访问码不变；仅明确要求「另出一版 / 保留旧版」才新建）：",
@@ -720,7 +746,7 @@ export async function orgMainOutgoing(t: WorkTask, text: string, state: { native
 // ---- 登记（模块加载时；/mcp/agent 的 tools/list、tools/call 读注册表） ----
 const RO = { readOnlyHint: true };
 registerAgentTool({ name: "list_roles", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  description: "列出在岗的角色：id、名字、类型（project = 项目 Owner / 专家，lead = 职能负责人，origin=domain = 领域角色）、主项目、项目、目录、描述，以及每个角色当前在办的任务（id、标题、状态；查历史任务调 list_tasks）。派活、追加之前先调它，role 只能用这里的 id。",
+  description: "列出在岗角色的 id、名字、类型、项目、目录、描述和在办任务。需要确定执行角色时查询，role 只能用这里的 id。已知同一事项的 task_id 时直接 follow_task。",
   handler: (c) => listRolesTool(c) });
 registerAgentTool({ name: "list_tasks", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: { role: { type: "string", description: "只看这个角色的（list_roles 里的 id）；不填看全部" } }, additionalProperties: false },
   description: "列出最近的任务（在办和最近 7 天，新的在前）：task_id、标题、角色、项目、分支、状态（进行中 / 等用户批准 / 空闲 / 流水线状态…）、started_at 及最近轮次时间 last_turn_at / ended_at（可区分定时初轮与后续人工追问轮）。用户说「刚才那个」「那个任务」时先调它找 task_id。",
@@ -737,13 +763,14 @@ registerAgentTool({ name: "dispatch_task", kinds: ["org-main"],
     role: { type: "string", description: "接活的角色 id（list_roles 原样照抄；Day-1 尚无角色时可传 'none' 配合 dir 直接执行）" },
     dir: { type: "string", description: "可选：工作目录绝对路径（role='none' 开箱直跑或覆盖角色默认目录时使用）" },
     instruction: { type: "string", description: "写给角色的任务说明：背景、要做到什么、怎么算做完。对方看不到你们的对话。上限 16000 字" },
+    separate_reason: { type: "string", description: "同一话题同角色已有可续任务，确需独立并行、不同工作区或用户明确要求另开时才填具体理由。普通补充用 follow_task。" },
     verbatim: { type: "boolean", description: "true = 把用户这一轮的原话一字不改转过去（长材料用它，不要概括），instruction 可省略" },
     engine: { type: "string", enum: ["agy", "claude", "codex"], description: "可选：单次显式指定执行引擎（覆盖全局活跃档位与角色默认；未指定时自动跟随当前活跃引擎）" },
     model: { type: "string", description: "可选：单次显式指定模型（如 opus / sonnet / gemini-4-carbon / gpt-5.6-sol）" },
     effort: { type: "string", description: "可选：单次显式指定思考深度（low / medium / high / xhigh / max）" },
     thread_id: { type: "string", description: "可选：当用户这句话是在续【当前对话卡片】里某张已有卡片（如先讨论完方案、现在拍板说「修 / 可以开始改」）时，填入对应的 thread_id，使任务与结论归入原卡片；新事项不填" },
   }, additionalProperties: false },
-  description: "给一个角色派新任务：独立会话，git 仓库照常开 worktree；权限档跟派发默认值（bypass 且 allowFullAccess 开着就全放行，不逐条审批）。用户这一轮附的图会自动转过去。立刻返回 task_id。结论会直接显示给用户，用户下次说话时你也会知道，不要轮询、不要等。",
+  description: "仅在确需角色执行且无可续任务时开新任务。问答与已授权的只读查询直接完成，耗时长也不另派。同一事项用 follow_task。Git 仓库开 worktree，权限按派发默认值，用户本轮附图自动转交。立即返回 task_id，结论直接显示，请勿轮询。",
   handler: (c, a) => dispatchTaskTool(c, a) });
 registerAgentTool({ name: "follow_task", kinds: ["org-main"],
   inputSchema: { type: "object", properties: {

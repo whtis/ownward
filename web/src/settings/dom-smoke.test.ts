@@ -311,6 +311,32 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
     });
     expect(winDeskRoot.querySelector("#nx-set-about")?.textContent).toContain("按安装向导完成更新后重启");
     expect(winDeskRoot.querySelector("#nx-set-about")?.textContent).not.toContain("拖入「应用程序」");
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("ownward:desktop-update", {
+        detail: {
+          isDesktop: true,
+          platform: "windows",
+          phase: "ready",
+          autoSwapReady: true,
+          available: { versionName: "4.12.0", build: 202612261, downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.12.0/Ownward-Windows-x64-Setup.exe" },
+        },
+      }));
+      await sleep(10);
+    });
+    expect(winDeskRoot.querySelector("#nx-set-about")?.textContent).toContain("从系统托盘退出时自动安装");
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("ownward:desktop-update", {
+        detail: {
+          isDesktop: true,
+          platform: "windows",
+          phase: "failed",
+          error: "上次自动更新至 v4.12.0（构建 202612261）未能生效：安装目录被占用",
+        },
+      }));
+      await sleep(10);
+    });
+    expect(winDeskRoot.querySelector('[data-update-status="failed"]')?.textContent).toBe("更新未完成");
+    expect(winDeskRoot.querySelector("#nx-set-about .nx-set-issue")?.textContent).toContain("安装目录被占用");
     render(null, winDeskRoot);
   } finally {
     delete (window as any).__ownwardDesktop;

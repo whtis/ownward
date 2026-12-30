@@ -4,6 +4,7 @@ import { basename, isAbsolute, join } from "path";
 import { trackStartupSettings } from "../config/loaded-settings.ts";
 import { canReplyWithQuote, parseMessageQuote, withQuoteIds, QUOTE_MISMATCH, QUOTE_TEXT_REQUIRED } from "../message-quote.ts";
 import { loadTasks } from "../dispatch.ts";
+import { isLabEnabled } from "../labs.ts";
 import { createSessionService } from "../session-service.ts";
 import { forkUnavailableReason, quotaUnavailable } from "./session-indicators.ts";
 import { DATA, cfg, expandHome } from "../util.ts";
@@ -105,6 +106,7 @@ export async function routeSessionGateway(req: Request, url: URL): Promise<Respo
         ...shown, cwd, extraDirs, ...(breaker && { breaker }),
         forkUnavailableReason: forkUnavailableReason(task, session, cfg.providers?.codex?.fork === true),
         ...(quotaUnavailable(session) && { quotaUnavailable: true }),
+        ...(isLabEnabled("sharedInfoPages") && { forkGuidePage: "v1" }),
       }, tail);
       return jsonWithEtag(req, { ...page, messages: withQuoteIds(id, page.messages ?? []) });
     } catch (e) { return sessionError(e); }

@@ -17,6 +17,7 @@ struct ComposerBar: View {
     @Binding var pickerItems: [PhotosPickerItem]
     var canSend: Bool
     var busy: Bool
+    var sendBlocked = false
     var running = false
     /// agent 忙时已发出、等本轮结束的消息
     var queued: [QueuedView] = []
@@ -46,7 +47,7 @@ struct ComposerBar: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty || !pendingUploads.isEmpty
     }
     private var sendEnabled: Bool {
-        canSend && uploadingCount == 0 && hasDraft && (quote.map { $0.allowsReply(text, in: $0.scope) } ?? true)
+        canSend && !sendBlocked && uploadingCount == 0 && hasDraft && (quote.map { $0.allowsReply(text, in: $0.scope) } ?? true)
     }
     private var mode: Mode {
         if busy { return .busy }

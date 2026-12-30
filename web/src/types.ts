@@ -28,6 +28,7 @@ export interface WorkItem {
   column: WorkColumn;
   reason: string;
   pending: number;
+  queuedCount?: number;
   decisionIds?: string[];
   nodes: WorkNode[];
   shiftAlert?: boolean;
@@ -161,6 +162,7 @@ export interface AssistantThreadOrigin {
   title: string;
   headline: string;
   siblings: AssistantThreadSibling[];
+  history?: { role: "user" | "assistant"; text: string; ts: string }[];
 }
 export interface WorkItemDetailResponse { ok: boolean; msg?: string; item?: WorkItemDetail | null; card?: WorkItem | null; ask?: string; report?: string; thread?: WorkThreadSlice | null; collaboration?: CollaborationView | null; assistantThread?: AssistantThreadOrigin | null }
 
@@ -187,10 +189,12 @@ export interface AssistantActiveTurn {
   lastEventAt?: string;
   phase?: AssistantTurnPhase;
   currentTool?: { tool: string; detail?: string };
+  runningTools?: { tool: string; startedAt: string }[];
   stepCount?: number;
   errorCount?: number;
   recentSteps?: AssistantTurnStep[];
   partial?: string;
+  lastProgress?: string;
   model?: string;
   effort?: string;
   contextTokens?: number;
@@ -204,6 +208,7 @@ export interface AssistantTurnControl {
 /** GET /api/dev/messages（KernelSessionState + workbench 拼的几项） */
 export interface DevMessages {
   codexServiceTier?: "priority" | "default";
+  forkGuidePage?: string;
   forkUnavailableReason?: string; quotaUnavailable?: boolean; stale?: boolean;
   messages: Msg[]; turnEnds?: { type: string; at: string; commandId?: string; reason?: string }[]; turn: string; alive?: boolean; partial?: string; pending?: PendingItem[]; queued?: QueuedView[];
   backend?: string; providerId?: string; control?: string; resume?: { id: string; tool: string; cmd: string } | null;
@@ -224,6 +229,7 @@ export interface UsageResponse {
   ok?: boolean;
   claude?: { windows: UsageWindow[]; plan?: string; fetchedAt?: string } | null;
   codex?: { windows: UsageWindow[]; plan?: string; fetchedAt?: string; nonDefaultAccount?: boolean } | null;
+  quotaGuidePage?: "v1";
 }
 
 /* ============ W2：发起这一侧（＋ 新建 / 派发 / 主助手 / 随便问 / 旁观）用到的形状 ============ */

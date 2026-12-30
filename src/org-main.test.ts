@@ -832,3 +832,100 @@ describe("orgMainOutgoing：指令信封与未读结论", () => {
     expect(gitOut2.text).toContain("先确认要删哪几个 worktree？");
   });
 });
+
+describe("同一事项按需续办", () => {
+  const role = "owner-internal";
+  const first = user("prior", "核查巡检", { isolated: true });
+  const next = user("follow", "继续改", { isolated: true, threadId: first.id });
+  const args = { role, instruction: "先核查" };
+  test("派发卡未回写时也按创建台账防重复，新指令不静默转交，续聊保留审批路径", async () => {
+    const options = { users: [first, next], current: first.id };
+    const w = world(options);
+    await dispatchTaskTool(caller(), args);
+    expect(await dispatchTaskTool(caller(), args)).toMatchObject({ task_id: "t-1", deduped: true });
+    options.current = next.id;
+    await expect(dispatchTaskTool(caller(), { role, instruction: "接着改" })).rejects.toThrow(/t-1.*follow_task/);
+    expect(readLedger(w.root)).toHaveLength(1);
+    expect(w.sent).toHaveLength(0);
+    expect(w.dispatched).toHaveLength(1);
+    await followTaskTool(caller(), { task_id: "t-1", message: "接着改" });
+    expect(w.sent[0]).toMatchObject({ taskId: "t-1", input: { text: "接着改", solo: true } });
+    expect(readLedger(w.root).map(r => r.kind)).toEqual(["start", "continue"]);
+    await dispatchTaskTool(caller(), { role, instruction: "独立验收", separate_reason: "验收需要独立工作区" });
+    await dispatchTaskTool(caller(), { role: roles[1]!.id, instruction: "核查另一端" });
+    expect(w.dispatched).toHaveLength(3);
+  });
+  test("共享主会话下不同话题同指令不错误复用，已清理的任务允许另开", async () => {
+    const options = { users: [user("one", "甲"), user("two", "乙")], current: "one", cwdExists: () => false };
+    const w = world(options);
+    await dispatchTaskTool(caller(), args);
+    options.current = "two";
+    expect(await dispatchTaskTool(caller(), args)).toMatchObject({ task_id: "t-2" });
+    await dispatchTaskTool(caller(), { role, instruction: "重新执行" });
+    expect(w.dispatched).toHaveLength(3);
+  });
+  test("已有执行记录时给出可续任务，排队期间不将尚未投影说成没有任务", async () => {
+    const w = world({ list: [ORG, task("active", { roleId: role, status: "running" })] });
+    const dir = join(w.root, "assistant");
+    mkdirSync(dir);
+    const outgoing = async (rows: AssistantMsg[]) => {
+      writeFileSync(join(dir, "thread.jsonl"), [...rows, next].map(m => JSON.stringify(m)).join("\n"));
+      return (await orgMainOutgoing(ORG, next.text, { nativeRef: "old", busy: true }, w.root, () => "", next)).text;
+    };
+    expect(await outgoing([first])).toContain("先看上一轮结果");
+    expect(await outgoing([first, { role: "assistant", id: "r", ts: NOW, replyTo: first.id, text: "已派", dispatch: { mode: "new", taskId: "active" } }])).toContain("直接 follow_task 到 active");
+  });
+});
+
+test("相同文字的不同消息分别转交新附件，显式独立任务保留同轮幂等", async () => {
+  const role = "owner-internal";
+  const first = user("one", "看一下");
+  const more = (id: string) => user(id, "看一下", { threadId: first.id, images: [{ file: id, mediaType: "image/png" }] });
+  const opts = { users: [first, more("two"), more("three")], current: first.id };
+  const w = world(opts);
+  const args = { role, instruction: "看一下" };
+  await dispatchTaskTool(caller(), args);
+  opts.current = "two";
+  await expect(dispatchTaskTool(caller(), args)).rejects.toThrow("follow_task");
+  const follow = { task_id: "t-1", message: "看一下" };
+  await followTaskTool(caller(), follow);
+  opts.current = "three";
+  await followTaskTool(caller(), follow);
+  expect(await followTaskTool(caller(), follow)).toMatchObject({ deduped: true });
+  expect(w.sent.map(s => s.input.images.length)).toEqual([1, 1]);
+  const separate = { ...args, separate_reason: "用户要求单独开工作区" };
+  await dispatchTaskTool(caller(), separate);
+  expect(await dispatchTaskTool(caller(), separate)).toMatchObject({ task_id: "t-2", deduped: true });
+  expect(w.dispatched).toHaveLength(2);
+  expect(w.dispatched[1]!.images).toHaveLength(1);
+});
+
+test("切换引擎、重载会话和冷启动摘要不会回填撤回或仍在排队的原文", async () => {
+  const { SessionInputQueueStore, parseQueued } = await import("./kernel/sessions/input-queue.ts");
+  const w = world();
+  const current = user("last", "你继续", { threadId: "first" });
+  const msgs: AssistantMsg[] = [
+    user("first", "讨论方案"), user("withdrawn", "撤回的秘密", { threadId: "first" }),
+    { id: "w", role: "assistant", replyTo: "withdrawn", delivery: "withdrawn", text: "已撤回", ts: NOW },
+    user("queued", "排队的秘密", { threadId: "first" }), current,
+  ];
+  mkdirSync(join(w.root, "assistant"));
+  writeFileSync(join(w.root, "assistant/thread.jsonl"), msgs.map(m => JSON.stringify(m)).join("\n"));
+  new SessionInputQueueStore(w.root).push("org", { ...parseQueued("排队的秘密", [], "assistant:queued", true), taskId: ORG.id });
+  for (const u of [current, user("bare", "其他话题")]) {
+    const out = await orgMainOutgoing(ORG, u.text, { nativeRef: null, busy: false }, w.root, () => "测试", u);
+    expect(out.text).toContain("讨论方案");
+    expect(out.text).not.toContain("秘密");
+  }
+});
+
+test("同一用户轮同文案明确并行的不同工作目录分别去重，不覆盖角色默认目录", async () => {
+  const w = world({ users: [user("dirs", "核查两个项目")], current: "dirs" });
+  const args = { role: "owner-internal", instruction: "检查当前仓库" };
+  const second = { ...args, dir: "/w/other", separate_reason: "独立仓库" };
+  await dispatchTaskTool(caller(), args);
+  await dispatchTaskTool(caller(), second);
+  expect(await dispatchTaskTool(caller(), args)).toMatchObject({ task_id: "t-1", deduped: true });
+  expect(await dispatchTaskTool(caller(), second)).toMatchObject({ task_id: "t-2", deduped: true });
+  expect(w.dispatched.map(x => x.dir)).toEqual(["/w/internal", "/w/other"]);
+});

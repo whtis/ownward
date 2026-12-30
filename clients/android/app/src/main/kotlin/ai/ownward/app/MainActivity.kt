@@ -2,6 +2,7 @@ package ai.ownward.app
 
 import ai.ownward.app.data.DEFAULT_TOP_LEVEL_ROOT
 import ai.ownward.app.data.ServerConfig
+import ai.ownward.app.data.ServerProfileException
 import ai.ownward.app.data.ServerRegistrySnapshot
 import ai.ownward.app.data.UpdatePolicy
 import ai.ownward.app.data.WorkItem
@@ -135,7 +136,12 @@ private fun Root(restoringActivityState: Boolean, link: String?, onLinkConsumed:
     var topLevelRoot by remember { mutableStateOf<String?>(null) }
     var reopenSettingsAfterSwitch by remember { mutableStateOf(false) }
     LaunchedEffect(app.settings) {
-        app.settings.ensureMigrated()
+        try {
+            app.settings.ensureMigrated()
+        } catch (e: ServerProfileException.SecureStorage) {
+            // 原有档案仍可读取，下一次启动重试迁移。
+            android.widget.Toast.makeText(app, e.message, android.widget.Toast.LENGTH_LONG).show()
+        }
         if (topLevelRoot == null) topLevelRoot = app.settings.topLevelRoot.first()
     }
     val reg = registry

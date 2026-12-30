@@ -36,15 +36,18 @@
 .nx-as-new .nx-composer-bar {
   --tool-size: 32px; gap: 4px; padding: 4px 10px 10px 8px;
 }
-.nx-as-new .nx-composer-bar :is(.nx-attach, .nx-eng-chip, .nx-send, .nx-composer-quota) {
+.nx-as-new .nx-composer-bar :is(.nx-attach, .nx-eng-chip, .nx-fast-toggle, .nx-send, .nx-composer-quota) {
   min-height: var(--tool-size); border-radius: var(--radius-row); font-size: 12.5px; line-height: 1.4;
 }
 .nx-as-new .nx-composer-bar .nx-attach { width: var(--tool-size); padding: 0; }
 .nx-as-new .nx-attach svg { width: 18px; height: 18px; }
 /* 给型号与参数预留可读宽度，放不下时让额度和发送整体换行。 */
-.nx-as-new .nx-composer-bar .nx-pop-anchor { flex: 1 1 0; }
-.nx-as-new .nx-composer-bar:has(.nx-composer-quota) .nx-pop-anchor {
+.nx-as-new .nx-composer-bar .nx-composer-models { flex: 1 1 0; }
+.nx-as-new .nx-composer-bar:has(.nx-composer-quota) .nx-composer-models {
   flex-basis: min(200px, calc(100% - var(--tool-size) - 4px));
+}
+.nx-as-new .nx-composer-bar:has(.nx-composer-quota) .nx-composer-models:has(.nx-fast-toggle) {
+  flex-basis: min(320px, calc(100% - var(--tool-size) - 4px));
 }
 .nx-start-actions { display: flex; align-items: center; gap: 8px; min-width: 0; margin-left: auto; }
 .nx-as-new .nx-composer-bar .nx-eng-chip {
@@ -53,9 +56,7 @@
 .nx-as-new .nx-eng-chip:is(:hover, [aria-expanded="true"]):not(:disabled) { background: var(--surface-hover); }
 .nx-as-new .nx-start-model { color: var(--text-primary); font-size: 13px; font-weight: 500; }
 .nx-as-new [data-override="true"] .nx-start-model { color: color-mix(in srgb, var(--accent) 60%, var(--text-primary)); }
-.nx-as-new .nx-start-effort, .nx-as-new .nx-start-fast { flex: none; }
-.nx-as-new .nx-start-fast { display: inline-flex; align-items: center; gap: 2px; }
-.nx-as-new .nx-start-fast svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.nx-as-new .nx-start-effort { flex: none; }
 .nx-as-new :is(.nx-eng-chip, .nx-composer-quota)::after {
   content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0;
   border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
@@ -84,11 +85,23 @@ html[data-wp]:not([data-theme="light"]) .nx-as-new .nx-send:hover:not(:disabled)
 @media (max-width: 759px), (pointer: coarse) {
   .nx-as-new .nx-composer-bar { --tool-size: 44px; }
 }
-@container composer (max-width: 260px) {
-  .nx-as-new .nx-start-fast { display: none; }
-}
 .nx-as-new .nx-item-head { flex-wrap: wrap; padding-block: 8px; }
 .nx-as-focus .nx-rr-head { flex-wrap: wrap; }
+/* 当前轮摘要靠近输入框。多条补充共享一条提示，队列独立滚动，不挤掉当前进度。 */
+.nx-as-meta-sep { margin-inline: 6px; color: var(--text-tertiary); }
+.nx-as-turn-head > b, .nx-as-turn-partial { min-width: 0; overflow-wrap: anywhere; }
+.nx-as-turn-head .nx-as-turn-detail { max-width: min(100%, 420px); }
+.nx-as-turn-trail, .nx-as-turn-steps { grid-template-columns: minmax(0, 1fr); }
+.nx-as-turn-verb { max-width: 45%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-as-queue { min-width: 0; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.nx-as-queue-hint { display: block; color: var(--text-secondary); margin-bottom: 4px; }
+.nx-as-queue-list { display: grid; gap: 4px; max-height: clamp(84px, 23dvh, 192px); overflow-y: auto; }
+.nx-as-queue-list .nx-composer-notice { flex-wrap: nowrap; min-width: 0; }
+.nx-as-queue-list .nx-composer-notice-text > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-secondary); }
+.nx-as-queue-list button { flex: none; }
+@media (max-width: 759px), (pointer: coarse) {
+  .nx-as-notices :is(.nx-btn, .nx-as-turn-toggle) { min-height: 44px; }
+}
 @media (max-width: 640px) {
   .nx-as-greeting h2 { font-size: 20px; }
   .nx-as-start-body { padding-bottom: 24px; }

@@ -52,9 +52,13 @@ enum Config {
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
     static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
 
-    /// 同源 = 协议 + 端口相同，主机相同或都是本机回环（127.0.0.1 / localhost / ::1 互认）
+    /// 授权和原生桥严格比较协议、主机名与有效端口。
     static func sameOrigin(_ u: URL) -> Bool {
         ConnectionLogic.sameOrigin(u, base)
+    }
+
+    static func isWorkbench(_ u: URL) -> Bool {
+        sameOrigin(u) && ["", "/", "/index.html"].contains(u.path)
     }
 }
 
@@ -74,6 +78,8 @@ enum Web {
         let activeProfileIdLit = jsonLiteral(cm.isRemote ? (cm.activeProfile?.id ?? "") : "")
         let desktopScript = """
         (() => {
+          if (location.origin !== new URL(\(jsonLiteral(cm.baseURL.absoluteString))).origin ||
+              !["/", "/index.html"].includes(location.pathname)) return;
           window.__ownwardDesktop = {
             isDesktop: true,
             mode: \(jsonLiteral(cm.mode.rawValue)),
@@ -287,7 +293,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     func route(_ path: String) {
         let targetURL = Config.url(path)
         pendingURL = targetURL
-        guard isPageReady, let curURL = webView.url, Config.sameOrigin(curURL) else {
+        guard isPageReady, let curURL = webView.url, Config.isWorkbench(curURL) else {
             load(targetURL)
             return
         }
@@ -340,9 +346,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "ownwardDesktop",
-              message.frameInfo.isMainFrame,
+              message.webView === webView, message.frameInfo.isMainFrame,
+              let current = webView.url, Config.isWorkbench(current),
+              !ConnectionManager.shared.needsCookieSyncForCurrentOrigin,
               let reqURL = message.frameInfo.request.url,
-              Config.sameOrigin(reqURL),
+              Config.isWorkbench(reqURL),
               let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
         switch action {
@@ -401,7 +409,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
             load(pendingURL ?? Config.base)
             return
         }
-        guard let url = webView.url, Config.sameOrigin(url) else { return }
+        guard let url = webView.url, Config.isWorkbench(url) else { return }
         let json = DesktopUpdater.shared.statePayloadJSON()
         let js = """
         (() => {
@@ -423,7 +431,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     }
 
     @objc private func pushUpdaterState() {
-        guard let url = webView.url, Config.sameOrigin(url) else { return }
+        guard let url = webView.url, Config.isWorkbench(url) else { return }
         let json = DesktopUpdater.shared.statePayloadJSON()
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('ownward:desktop-update',{detail:\(json)}));") { _, _ in }
     }
@@ -619,7 +627,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         if let tok = snap.token, !tok.isEmpty {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+        HostRequestPolicy.api.dataTask(with: req) { [weak self] _, resp, _ in
             guard let code = (resp as? HTTPURLResponse)?.statusCode, let self else { return }
             DispatchQueue.main.async { [self] in
                 MainActor.assumeIsolated {
@@ -629,7 +637,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
                         ConnectionManager.shared.reportAuthFailure(statusCode: code)
                         return
                     }
-                    guard (200..<400).contains(code), self.mayReconnect else { return }
+                    guard code == 200, self.mayReconnect else { return }
                     self.stopRetry()
                     self.load(self.pendingURL ?? Config.base)
                 }
@@ -913,7 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func handleMenuUpdateAction(forceCheckIfIdle: Bool = false) {
         switch DesktopUpdater.shared.phase {
         case .ready, .available:
-            if let wc = windows.first, let url = wc.webView.url, Config.sameOrigin(url) {
+            if let wc = windows.first, let url = wc.webView.url, Config.isWorkbench(url) {
                 wc.showWindow(nil)
                 wc.window?.deminiaturize(nil)
                 NSApp.activate()
