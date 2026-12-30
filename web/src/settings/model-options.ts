@@ -2,7 +2,7 @@
 // 全部模型清单来自服务端 /api/providers/catalog（web/src/new/catalog.ts），前端不手写具体模型列表；
 // 兼容带前缀的代理/网关型号（如 codex/*、workbuddy/*、pi 的 provider/model），按前缀分 <optgroup> 展示，
 // 同时妥善回显不在当前实时目录里的历史自定义值，离线或探测失败时不丢值。
-import { capOf, modelDisplayName, providerEfforts, providerEnabled, type Caps } from "../new/catalog.ts";
+import { capOf, knownDefaultEffort, modelDisplayName, providerEfforts, providerEnabled, type Caps } from "../new/catalog.ts";
 
 export const ALL_PROVIDERS = ["claude", "codex", "agy", "codebuddy", "pi"] as const;
 /** 支持 Ownward 主会话 MCP 编排与后台 llmJson 决策的引擎（不含 pi） */
@@ -175,14 +175,14 @@ export function modelOptionsFor(
     ] };
   }
   if (pointer === "/activeEngine/provider") {
-    return { options: providerOptions(c, ALL_PROVIDERS, currentValue, { value: "", label: "跟随角色与派发默认" }) };
+    return { options: providerOptions(c, ALL_PROVIDERS, currentValue, { value: "", label: "跟随角色与派发兜底" }) };
   }
   if (pointer === "/activeEngine/model") {
     const p = String(shownAt("/activeEngine/provider") || "");
     if (!p) {
-      if (!currentValue) return { options: [{ value: "", label: "跟随角色与派发默认" }], disabled: true };
+      if (!currentValue) return { options: [{ value: "", label: "跟随角色与派发兜底" }], disabled: true };
       return {
-        options: [{ value: "", label: "跟随角色与派发默认" }],
+        options: [{ value: "", label: "跟随角色与派发兜底" }],
         unknownLabel: (cur) => ({ text: tr("{0}（未选活跃引擎，当前不生效）", cur), raw: true }),
       };
     }
@@ -199,10 +199,14 @@ export function modelOptionsFor(
       };
     }
     const efforts = providerEfforts(c, p, m);
+    const defEff = providerDefaultForSummary(c, p, shownAt, m).effort;
+    const emptyOption: OptionItem = defEff
+      ? { value: "", label: tr("{0}（当前：{1}）", tr("跟随引擎默认"), defEff), raw: true }
+      : { value: "", label: "跟随引擎默认" };
     return {
-      options: efforts.map((e) => ({ value: e, label: e, raw: true })),
+      options: efforts.length ? [emptyOption, ...efforts.map((e) => ({ value: e, label: e, raw: true }))] : [],
       disabled: !efforts.length,
-      emptyDisabledLabel: efforts.length ? "未指定" : "无档位",
+      emptyDisabledLabel: "无档位",
     };
   }
 
@@ -220,7 +224,7 @@ export function modelOptionsFor(
       if (!currentValue) return { options: [], disabled: true, emptyDisabledLabel: "未指定" };
       return {
         options: [{ value: "", label: "未指定" }],
-        unknownLabel: (cur) => ({ text: tr("{0}（未选默认引擎，当前不生效）", cur), raw: true }),
+        unknownLabel: (cur) => ({ text: tr("{0}（未选兜底引擎，当前不生效）", cur), raw: true }),
       };
     }
     const efforts = providerEfforts(c, p, m);
@@ -310,4 +314,127 @@ export function catalogSummaryItems(c: Caps): Array<{ id: string; label: string;
     out.push({ id, label: PROVIDER_LABELS[id] || cap.label || id, count: cap.models.length, unavailable });
   }
   return out;
+}
+
+const PROVIDER_CONFIG_KEY: Readonly<Record<string, string>> = {
+  claude: "claude-code",
+  codex: "codex",
+  agy: "agy",
+  codebuddy: "codebuddy",
+  pi: "pi",
+};
+
+export interface EffectiveDispatchResolved {
+  providerId?: string;
+  model?: string;
+  effort?: string;
+  source?: string;
+}
+
+export interface EffectiveDispatchSummary {
+  provider: string;
+  model: string;
+  effort: string;
+  source: "activeEngine" | "dispatchDefaults" | "autoCli" | "fallback" | "auto";
+  tupleText: string;
+  sourceText: string;
+}
+
+function providerDefaultForSummary(
+  c: Caps,
+  provider: string,
+  shownAt: (pointer: string) => unknown,
+  targetModel: string,
+): { model: string; effort: string } {
+  const clean = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const cap = capOf(c, provider);
+  const key = PROVIDER_CONFIG_KEY[provider] || provider;
+  const cfgModel = clean(shownAt(`/providers/${key}/defaultModel`));
+  const cfgEffort = clean(shownAt(`/providers/${key}/defaultEffort`));
+  const model = targetModel || cfgModel || cap.defaultModel || cap.cliDefault?.model || cap.models[0] || "";
+  const efforts = providerEfforts(c, provider, model);
+  if (!efforts.length) return { model, effort: "" };
+  const cfgMatches = !cfgModel || !model || cfgModel === model;
+  if (cfgMatches && cfgEffort && efforts.includes(cfgEffort)) return { model, effort: cfgEffort };
+  return { model, effort: knownDefaultEffort(c, provider, model) };
+}
+
+/** 计算设置页「派发实际」预览与来源，实时反映草稿、活跃引擎、派发兜底与各引擎默认回落结果 */
+export function effectiveDispatchSummary(
+  c: Caps,
+  shownAt: (pointer: string) => unknown,
+  tr: Translate,
+  serverResolved?: EffectiveDispatchResolved | null,
+): EffectiveDispatchSummary {
+  const clean = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const fmt = (provider: string, model: string, effort: string) => [
+    PROVIDER_LABELS[provider] || provider,
+    model ? modelDisplayName(c, provider, model) : "",
+    effort,
+  ].filter(Boolean).join(" · ");
+
+  const activeProv = clean(shownAt("/activeEngine/provider"));
+  if (activeProv) {
+    const activeModel = clean(shownAt("/activeEngine/model"));
+    const activeEffort = clean(shownAt("/activeEngine/effort"));
+    const def = providerDefaultForSummary(c, activeProv, shownAt, activeModel);
+    const model = activeModel || def.model;
+    const effort = activeEffort || def.effort;
+    const sourceText = !activeEffort && effort
+      ? tr("来自当前活跃引擎，深度跟随引擎默认")
+      : tr("来自当前活跃引擎");
+    return {
+      provider: activeProv,
+      model,
+      effort,
+      source: "activeEngine",
+      tupleText: fmt(activeProv, model, effort),
+      sourceText,
+    };
+  }
+
+  const fbProv = clean(shownAt("/dispatch/defaults/provider"));
+  if (fbProv) {
+    const fbModel = clean(shownAt("/dispatch/defaults/model"));
+    const fbEffort = clean(shownAt("/dispatch/defaults/effort"));
+    const def = providerDefaultForSummary(c, fbProv, shownAt, fbModel);
+    const model = fbModel || def.model;
+    const effort = fbEffort || def.effort;
+    return {
+      provider: fbProv,
+      model,
+      effort,
+      source: "dispatchDefaults",
+      tupleText: fmt(fbProv, model, effort),
+      sourceText: tr("角色未指定时，来自派发兜底"),
+    };
+  }
+
+  const srvProv = clean(serverResolved?.providerId);
+  const srvSrc = clean(serverResolved?.source);
+  if (srvProv && srvSrc !== "activeEngine" && srvSrc !== "dispatchDefaults") {
+    const srvModel = clean(serverResolved?.model);
+    const srvEffort = clean(serverResolved?.effort);
+    const def = providerDefaultForSummary(c, srvProv, shownAt, srvModel);
+    const model = srvModel || def.model;
+    const effort = srvEffort || def.effort;
+    const source = srvSrc === "autoCli" ? "autoCli" : "fallback";
+    return {
+      provider: srvProv,
+      model,
+      effort,
+      source,
+      tupleText: fmt(srvProv, model, effort),
+      sourceText: source === "autoCli" ? tr("角色未指定时，来自本机已安装 CLI") : tr("角色未指定时，来自系统兜底"),
+    };
+  }
+
+  return {
+    provider: "",
+    model: "",
+    effort: "",
+    source: "auto",
+    tupleText: tr("跟随角色与本机 CLI 自动选择"),
+    sourceText: "",
+  };
 }

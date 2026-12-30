@@ -92,7 +92,9 @@ function cascadeProviderTuple(
   const p = String(providerValue || "");
   const model = p ? preferredDefaultModel(caps.value, p) : "";
   let next = withValue(d, `${prefix}/model`, model, snap.value);
-  next = withValue(next, `${prefix}/effort`, p ? knownDefaultEffort(caps.value, p, model) : "", snap.value);
+  // 当前活跃引擎切换时默认留空思考深度（回落「各引擎默认」），避免写死当时的默认档位
+  const effort = prefix === "/activeEngine" ? "" : (p ? knownDefaultEffort(caps.value, p, model) : "");
+  next = withValue(next, `${prefix}/effort`, effort, snap.value);
   return next;
 }
 
@@ -101,7 +103,11 @@ function cascadeModelEffort(d: Draft, prefix: "/activeEngine" | "/dispatch/defau
   const nextModel = String(modelValue || "");
   const curEffort = String(shown(`${prefix}/effort`, d) || "");
   const allowed = p ? providerEfforts(caps.value, p, nextModel) : [];
-  const nextEffort = p ? (curEffort && allowed.includes(curEffort) ? curEffort : knownDefaultEffort(caps.value, p, nextModel)) : "";
+  const nextEffort = !p
+    ? ""
+    : prefix === "/activeEngine"
+      ? (curEffort && allowed.includes(curEffort) ? curEffort : "")
+      : (curEffort && allowed.includes(curEffort) ? curEffort : knownDefaultEffort(caps.value, p, nextModel));
   return withValue(d, `${prefix}/effort`, nextEffort, snap.value);
 }
 

@@ -1,10 +1,12 @@
 package ai.ownward.app.ui
 
+import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AgentState
 import ai.ownward.app.data.AppJson
 import ai.ownward.app.data.ApiException
 import ai.ownward.app.data.PendingPerm
 import ai.ownward.app.data.QueuedView
+import ai.ownward.app.data.StateSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -74,6 +76,39 @@ class HandoffTest {
         assertEquals("", normalizedDispatchDefaultEffort("codex", "gpt-5.6-sol", ""))
         assertEquals("ultra", normalizedDispatchDefaultEffort("codex", "gpt-5.6-sol", "ultra"))
         assertEquals("medium", normalizedDispatchDefaultEffort("codex", "gpt-5.6-luna", "ultra"))
+    }
+
+    @Test fun dispatchFormPrefersActiveEngineBeforeDispatchDefaults() {
+        fun snap(json: String) = AppJson.decodeFromString<StateSnapshot>(json)
+        // 1. activeEngine 非空时覆盖 dispatchDefaults
+        assertEquals(
+            ActiveEngineSpec(provider = "codex", model = "gpt-5.6-sol", effort = "xhigh"),
+            resolveDispatchDefaultEngine(snap("""{"activeEngine":{"provider":"codex","model":"gpt-5.6-sol","effort":"xhigh"},"dispatchDefaults":{"provider":"claude","model":"opus","effort":"max"}}""")),
+        )
+        // 2. activeEngine 留空 effort 时不借用 dispatchDefaults.effort（留空让服务端回落各引擎默认）
+        assertEquals(
+            ActiveEngineSpec(provider = "codex", model = "gpt-5.6-sol", effort = ""),
+            resolveDispatchDefaultEngine(snap("""{"activeEngine":{"provider":"codex","model":"gpt-5.6-sol","effort":""},"dispatchDefaults":{"provider":"codex","model":"gpt-5.6-sol","effort":"ultra"}}""")),
+        )
+        // 3. activeEngine 留空 model 时回落该引擎默认，不串入 dispatchDefaults.model
+        assertEquals(
+            ActiveEngineSpec(provider = "codex", model = "gpt-5.6-sol", effort = ""),
+            resolveDispatchDefaultEngine(snap("""{"activeEngine":{"provider":"codex","model":"","effort":""},"dispatchDefaults":{"provider":"claude","model":"opus","effort":"high"}}""")),
+        )
+        // 4. activeEngine 未设时回落 dispatchDefaults（含旧 codex 开关）
+        assertEquals(
+            ActiveEngineSpec(provider = "codex", model = "gpt-5.6-sol", effort = "ultra"),
+            resolveDispatchDefaultEngine(snap("""{"activeEngine":{"provider":"","model":"","effort":""},"dispatchDefaults":{"provider":"codex","model":"gpt-5.6-sol","effort":"ultra"}}""")),
+        )
+        assertEquals(
+            ActiveEngineSpec(provider = "codex", model = "gpt-5.6-sol", effort = ""),
+            resolveDispatchDefaultEngine(snap("""{"dispatchDefaults":{"codex":true}}""")),
+        )
+        // 5. 两者都未设时默认 claude
+        assertEquals(
+            ActiveEngineSpec(provider = "claude", model = "", effort = ""),
+            resolveDispatchDefaultEngine(snap("""{}""")),
+        )
     }
 
     @Test fun sameProviderAllowsOneOmittedSentinelButCrossProviderRequiresConcretePair() {

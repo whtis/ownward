@@ -57,7 +57,7 @@ test("侧栏整行可点且引擎值只显示短名，点开轻量菜单无「�
   const root = await mount(h(ActiveEnginePill, {}));
 
   const trigger = root.querySelector(".nx-sb-engine") as HTMLElement;
-  expect(trigger.querySelector(".nx-nav-label")?.textContent).toBe("派发默认引擎");
+  expect(trigger.querySelector(".nx-nav-label")?.textContent).toBe("当前活跃引擎");
   expect(trigger.querySelector(".nx-sb-engine-v")?.textContent).toBe("AGY");
 
   await click(trigger);
@@ -71,22 +71,35 @@ test("侧栏整行可点且引擎值只显示短名，点开轻量菜单无「�
   expect(carbonRow.textContent).not.toContain("gemini-4-carbon");
   expect(carbonRow.textContent).toContain("✓");
 
-  // 切换到 Claude 时直接落到配置的真实默认模型与思考深度，不出现「默认模型」空项
+  // 切换到 Claude 时不把默认思考深度写死进 activeEngine.effort（留空回落到「各引擎默认」），界面以 data-default 标出当前回落档位
   const claudeTab = [...pop.querySelectorAll<HTMLElement>('[role="tab"]')].find((el) => el.textContent === "Claude")!;
   await click(claudeTab);
   expect(calls.findLast((c) => c.path === "/api/engine/active" && c.method === "POST")?.body).toEqual({
-    provider: "claude", model: "opus", effort: "xhigh",
+    provider: "claude", model: "opus", effort: "",
   });
+  expect(pop.querySelector('.nx-etp-eff[data-default="true"]')?.textContent).toBe("xhigh");
+  expect(pop.querySelector('.nx-etp-eff[data-on="true"]')).toBeNull();
+  // 手动点选深度才写死 effort；再次点击同一深度可取消固定恢复跟随引擎默认
+  const maxBtn = [...pop.querySelectorAll<HTMLElement>(".nx-etp-eff")].find((el) => el.textContent === "max")!;
+  await click(maxBtn);
+  expect(calls.findLast((c) => c.path === "/api/engine/active" && c.method === "POST")?.body).toEqual({
+    provider: "claude", model: "opus", effort: "max",
+  });
+  await click(maxBtn);
+  expect(calls.findLast((c) => c.path === "/api/engine/active" && c.method === "POST")?.body).toEqual({
+    provider: "claude", model: "opus", effort: "",
+  });
+  // 切回 AGY 并选模型时未手选深度，同样保持 effort 留空
   const agyTab = [...pop.querySelectorAll<HTMLElement>('[role="tab"]')].find((el) => el.textContent === "AGY")!;
   await click(agyTab);
   const neonRow = [...pop.querySelectorAll(".nx-etp-model")].find((el) => el.textContent?.includes("Gemini 4 Neon")) as HTMLElement;
   await click(neonRow);
   const postCall = calls.findLast((c) => c.path === "/api/engine/active" && c.method === "POST");
-  expect(postCall?.body).toEqual({ provider: "agy", model: "gemini-4-neon", effort: "high" });
+  expect(postCall?.body).toEqual({ provider: "agy", model: "gemini-4-neon", effort: "" });
   await until(() => !document.body.querySelector(".nx-etp-pop"));
 });
 
-test("侧栏只编辑派发默认引擎，折叠与切换不重复展示额度，连接状态独立", async () => {
+test("侧栏只编辑当前活跃引擎，折叠与切换不重复展示额度，连接状态独立", async () => {
   const { App } = await import("./app.tsx");
   const { live } = await import("./state.ts");
   live.value = { ok: true, retries: 0, retryInMs: 0 };
@@ -100,7 +113,7 @@ test("侧栏只编辑派发默认引擎，折叠与切换不重复展示额度�
     expect(engine()).not.toContain("%");
   };
   await until(() => root.querySelector(".nx-sb-engine"));
-  expect(engine()).toContain("派发默认引擎");
+  expect(engine()).toContain("当前活跃引擎");
   expect(engine()).toContain("AGY");
   const gear = await until(() => root.querySelector<HTMLElement>(".nx-settings-gear"));
   expect(gear.title).toContain("已连接");

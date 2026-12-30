@@ -80,6 +80,34 @@ struct HandoffTests {
         #expect(normalizedDispatchDefaultEffort("codex", model: "gpt-5.6-luna", configured: "ultra") == "medium")
     }
 
+    @Test func 派发表单默认引擎优先活跃引擎再回落派发兜底() throws {
+        func snap(_ json: String) throws -> StateSnapshot {
+            try JSONDecoder().decode(StateSnapshot.self, from: Data(json.utf8))
+        }
+        // 1. activeEngine 非空时覆盖 dispatchDefaults
+        #expect(resolveDispatchDefaultEngine(try snap(
+            #"{"activeEngine":{"provider":"codex","model":"gpt-5.6-sol","effort":"xhigh"},"dispatchDefaults":{"provider":"claude","model":"opus","effort":"max"}}"#
+        )) == ActiveEngineSpec(provider: "codex", model: "gpt-5.6-sol", effort: "xhigh"))
+        // 2. activeEngine 留空 effort 时不借用 dispatchDefaults.effort（留空让服务端回落各引擎默认）
+        #expect(resolveDispatchDefaultEngine(try snap(
+            #"{"activeEngine":{"provider":"codex","model":"gpt-5.6-sol","effort":""},"dispatchDefaults":{"provider":"codex","model":"gpt-5.6-sol","effort":"ultra"}}"#
+        )) == ActiveEngineSpec(provider: "codex", model: "gpt-5.6-sol", effort: ""))
+        // 3. activeEngine 留空 model 时回落该引擎默认，不串入 dispatchDefaults.model
+        #expect(resolveDispatchDefaultEngine(try snap(
+            #"{"activeEngine":{"provider":"codex","model":"","effort":""},"dispatchDefaults":{"provider":"claude","model":"opus","effort":"high"}}"#
+        )) == ActiveEngineSpec(provider: "codex", model: "gpt-5.6-sol", effort: ""))
+        // 4. activeEngine 未设时回落 dispatchDefaults（含旧 codex 开关）
+        #expect(resolveDispatchDefaultEngine(try snap(
+            #"{"activeEngine":{"provider":"","model":"","effort":""},"dispatchDefaults":{"provider":"codex","model":"gpt-5.6-sol","effort":"ultra"}}"#
+        )) == ActiveEngineSpec(provider: "codex", model: "gpt-5.6-sol", effort: "ultra"))
+        #expect(resolveDispatchDefaultEngine(try snap(
+            #"{"dispatchDefaults":{"codex":true}}"#
+        )) == ActiveEngineSpec(provider: "codex", model: "gpt-5.6-sol", effort: ""))
+        // 5. 两者都未设时默认 claude
+        #expect(resolveDispatchDefaultEngine(try snap(#"{}"#))
+            == ActiveEngineSpec(provider: "claude", model: "", effort: ""))
+    }
+
     @Test func 同Provider允许单个省略哨兵_跨Provider仍要求具体组合() {
         #expect(workProviderSelectionIsValid("codex", model: "", effort: "ultra", allowOmitted: true))
         #expect(workProviderSelectionIsValid("codex", model: "gpt-5.6-luna", effort: "", allowOmitted: true))

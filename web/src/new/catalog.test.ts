@@ -169,12 +169,17 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
       codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high"], defaultEffort: "low" }] },
       agy: { label: "Antigravity", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"] },
     })!;
-    // 1. 全局 activeEngine 优先覆盖角色和 dispatchDefaults
+    // 1. 全局 activeEngine 优先覆盖角色和 dispatchDefaults；未写死深度/模型时补齐各引擎默认
     expect(resolveDraftEngineDefault({
       activeEngine: { provider: "agy", model: "gemini-4-carbon", effort: "high" },
       role: { engine: "codex", model: "gpt-5.6-sol", effort: "low" },
       dispatchDefaults: { provider: "claude", model: "opus", effort: "medium" },
     }, c)).toEqual({ provider: "agy", model: "gemini-4-carbon", effort: "high" });
+    expect(resolveDraftEngineDefault({
+      activeEngine: { provider: "codex", model: "gpt-5.6-sol", effort: "" },
+      role: { engine: "claude", model: "opus", effort: "high" },
+      dispatchDefaults: { provider: "codex", model: "gpt-5.6-sol", effort: "high" },
+    }, c)).toEqual({ provider: "codex", model: "gpt-5.6-sol", effort: "low" });
     // 2. 全局自动（空 provider）时回显角色自身默认配置
     expect(resolveDraftEngineDefault({
       activeEngine: { provider: "", model: "", effort: "" },

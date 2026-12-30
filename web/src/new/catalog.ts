@@ -283,10 +283,14 @@ export function resolveDraftEngineDefault(
   const clean = (v: unknown) => (typeof v === "string" ? v.trim() : "");
   const activeProvider = clean(input.activeEngine?.provider);
   if (activeProvider) {
+    const activeModel = clean(input.activeEngine?.model);
+    const activeEffort = clean(input.activeEngine?.effort);
+    const model = activeModel || preferredDefaultModel(c, activeProvider);
+    const effort = activeEffort || knownDefaultEffort(c, activeProvider, model);
     return {
       provider: activeProvider,
-      model: clean(input.activeEngine?.model),
-      effort: clean(input.activeEngine?.effort),
+      model,
+      effort,
     };
   }
   const draft = input.role?.draftEngine;

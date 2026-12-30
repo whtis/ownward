@@ -84,11 +84,16 @@ describe("V4 动态引擎路由器 resolveEngineSpec", () => {
       claude: { model: "opus", effort: "xhigh" },
       agy: { model: "gemini-4-neon", effort: "xhigh" },
     };
-    // 1. 仅指定引擎（或活跃引擎留空模型/深度）时自动落到该引擎默认模型与深度
+    // 1. 仅指定引擎（或活跃引擎留空模型/深度）时自动落到该引擎默认模型与深度，不被 dispatchDefaults 劫持
     expect(resolveEngineSpec({
       activeEngine: { provider: "claude", model: "", effort: "" },
       providerDefaults,
     })).toEqual({ providerId: "claude", model: "opus", effort: "xhigh", source: "activeEngine" });
+    expect(resolveEngineSpec({
+      activeEngine: { provider: "codex", model: "gpt-5.6-sol", effort: "" },
+      dispatchDefaults: { provider: "codex", model: "gpt-5.6-sol", effort: "low" },
+      providerDefaults: { codex: { model: "gpt-5.6-sol", effort: "ultra" } },
+    })).toEqual({ providerId: "codex", model: "gpt-5.6-sol", effort: "ultra", source: "activeEngine" });
     expect(resolveEngineSpec({
       explicit: { provider: "agy", model: "", effort: "" },
       providerDefaults,

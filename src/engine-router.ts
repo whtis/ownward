@@ -218,19 +218,24 @@ export function resolveEngineSpec(input: ResolveEngineInput = {}): ResolvedEngin
   const activeModel = activeProvider === providerId ? opt(input.activeEngine?.model) : undefined;
   const activeEffort = activeProvider === providerId ? opt(input.activeEngine?.effort) : undefined;
 
-  // 当 activeEngine 激活时，静态 role.json 的 model/effort 不覆盖 activeEngine；未激活时保留角色专属 model/effort
+  // 当 activeEngine 激活时，静态 role.json 与 dispatch.defaults 的 model/effort 均不覆盖 activeEngine（留空直接回落到各引擎默认）
   const allowRoleLayer = source !== "activeEngine" && source !== "explicit";
   const roleMatches = allowRoleLayer && (!roleProviderRaw || roleProvider === providerId);
   const roleModel = roleMatches ? opt(input.role?.model) : undefined;
   const roleEffort = roleMatches ? opt(input.role?.effort) : undefined;
 
-  const defaultsMatches = (defaultsProvider ?? legacyProvider ?? "claude") === providerId;
-  const defaultsModel = defaultsProvider === providerId
-    ? opt(input.dispatchDefaults?.model)
-    : (defaultsMatches && !defaultsProvider ? opt(input.dispatchDefaults?.model) : undefined);
-  const defaultsEffort = defaultsProvider === providerId
-    ? opt(input.dispatchDefaults?.effort)
-    : (defaultsMatches && !defaultsProvider ? opt(input.dispatchDefaults?.effort) : undefined);
+  const allowDefaultsLayer = source !== "activeEngine";
+  const defaultsMatches = allowDefaultsLayer && (defaultsProvider ?? legacyProvider ?? "claude") === providerId;
+  const defaultsModel = !allowDefaultsLayer
+    ? undefined
+    : defaultsProvider === providerId
+      ? opt(input.dispatchDefaults?.model)
+      : (defaultsMatches && !defaultsProvider ? opt(input.dispatchDefaults?.model) : undefined);
+  const defaultsEffort = !allowDefaultsLayer
+    ? undefined
+    : defaultsProvider === providerId
+      ? opt(input.dispatchDefaults?.effort)
+      : (defaultsMatches && !defaultsProvider ? opt(input.dispatchDefaults?.effort) : undefined);
 
   const legacyMatches = (legacyProvider ?? "claude") === providerId;
   const legacyModel = legacyMatches ? opt(input.legacyFallback?.model) : undefined;

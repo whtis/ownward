@@ -33,7 +33,7 @@ test.each(["local", "remote"] as const)("%s 桌面侧栏只在异常时显示连
     const gear = () => footer().querySelector<HTMLElement>(".nx-settings-gear")!;
     const detail = () => footer().querySelector(".nx-connection-detail")?.textContent;
     await until(() => footer() && root.querySelector(".nx-sb-engine"));
-    expect(root.querySelector(".nx-sidebar[data-integrated-footer] .nx-sb-engine")?.textContent).toContain("派发默认引擎Codex");
+    expect(root.querySelector(".nx-sidebar[data-integrated-footer] .nx-sb-engine")?.textContent).toContain("当前活跃引擎Codex");
     expect(root.querySelector(".nx-sb-remote")?.textContent).toBe(mode === "remote" ? "Mac" : undefined);
     expect(root.querySelector(".nx-connection")).toBeNull();
     expect(footer().dataset.tone).toBe("connecting");

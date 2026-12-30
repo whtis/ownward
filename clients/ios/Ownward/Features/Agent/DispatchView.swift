@@ -106,6 +106,30 @@ func normalizedDispatchDefaultEffort(_ provider: String, model: String, configur
         ? configured : workProviderDefaultEffort(provider, model: model)
 }
 
+/// 派发表单默认引擎（对齐 web DispatchForm 与 android DispatchScreen）：
+/// 优先使用全局 activeEngine，未设时回落到 dispatchDefaults（含旧 codex 开关），最后默认 claude。
+func resolveDispatchDefaultEngine(_ state: StateSnapshot) -> ActiveEngineSpec {
+    if let active = state.activeEngine,
+       !active.provider.isEmpty,
+       workEngines.contains(where: { $0.key == active.provider }) {
+        let model = active.model.isEmpty ? workProviderDefaultModel(active.provider) : active.model
+        let effort = normalizedDispatchDefaultEffort(active.provider, model: model, configured: active.effort)
+        return ActiveEngineSpec(provider: active.provider, model: model, effort: effort)
+    }
+    let d = state.dispatchDefaults
+    let provider: String
+    if let p = d.provider, workEngines.contains(where: { $0.key == p }) {
+        provider = p
+    } else if let codex = d.codex {
+        provider = codex ? "codex" : "claude"
+    } else {
+        provider = "claude"
+    }
+    let model = d.model.flatMap { $0.isEmpty ? nil : $0 } ?? workProviderDefaultModel(provider)
+    let effort = normalizedDispatchDefaultEffort(provider, model: model, configured: d.effort)
+    return ActiveEngineSpec(provider: provider, model: model, effort: effort)
+}
+
 /// 描述留空时的开场白（与 web 同款）：开一个「待命会话」，进会话再说要干啥
 private let standbyPrompt = "你是常驻结对助手。本条只是开场，简短确认待命即可，等我下一条消息再开始干活。"
 
@@ -645,10 +669,10 @@ struct DispatchView: View {
             let d = s.dispatchDefaults
             if !defaultsApplied {
                 if dir.isEmpty, let dd = d.dir, !dd.isEmpty { dir = dd }
-                if let p = d.provider, workEngines.contains(where: { $0.key == p }) { provider = p }
-                else if let codex = d.codex { provider = codex ? "codex" : "claude" }
-                model = d.model.flatMap { $0.isEmpty ? nil : $0 } ?? workProviderDefaultModel(provider)
-                effort = normalizedDispatchDefaultEffort(provider, model: model, configured: d.effort)
+                let resolved = resolveDispatchDefaultEngine(s)
+                provider = resolved.provider
+                model = resolved.model
+                effort = resolved.effort
                 if d.permission == "safe" || (d.permission == "bypass" && s.allowFullAccess) { permission = d.permission ?? "safe" }
                 defaultsApplied = true
             }

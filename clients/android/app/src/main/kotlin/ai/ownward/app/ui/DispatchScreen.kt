@@ -83,6 +83,7 @@ import ai.ownward.app.data.ProjectDir
 import ai.ownward.app.data.ReadUploadResult
 import ai.ownward.app.data.RoleCross
 import ai.ownward.app.data.RolePreview
+import ai.ownward.app.data.StateSnapshot
 import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.data.UploadReader
 import ai.ownward.app.ui.theme.ownwardColors
@@ -177,6 +178,28 @@ internal fun normalizedDispatchDefaultEffort(provider: String, model: String, co
     else -> workProviderDefaultEffort(provider, model)
 }
 
+/**
+ * 派发表单默认引擎（对齐 web DispatchForm 与 iOS DispatchView）：
+ * 优先使用全局 activeEngine，未设时回落到 dispatchDefaults（含旧 codex 开关），最后默认 claude。
+ */
+internal fun resolveDispatchDefaultEngine(state: StateSnapshot): ActiveEngineSpec {
+    val active = state.activeEngine
+    if (active != null && active.provider.isNotBlank() && ENGINES.any { it.first == active.provider }) {
+        val model = active.model.takeIf { it.isNotBlank() } ?: workProviderDefaultModel(active.provider)
+        val effort = normalizedDispatchDefaultEffort(active.provider, model, active.effort)
+        return ActiveEngineSpec(provider = active.provider, model = model, effort = effort)
+    }
+    val d = state.dispatchDefaults
+    val provider = when {
+        d.provider != null && ENGINES.any { it.first == d.provider } -> d.provider
+        d.codex != null -> if (d.codex) "codex" else "claude"
+        else -> "claude"
+    }
+    val model = d.model?.takeIf { it.isNotBlank() } ?: workProviderDefaultModel(provider)
+    val effort = normalizedDispatchDefaultEffort(provider, model, d.effort)
+    return ActiveEngineSpec(provider = provider, model = model, effort = effort)
+}
+
 internal data class DirPickerNav(
     val requestedPath: String?,
     val canFallbackToRoots: Boolean = true,
@@ -225,7 +248,7 @@ fun DispatchScreen(
     var effort by rememberSaveable { mutableStateOf("") }         // "" = Provider 默认
     var permission by rememberSaveable { mutableStateOf("safe") } // safe | bypass
     var worktree by rememberSaveable { mutableStateOf(true) }
-    var defaultsApplied by rememberSaveable { mutableStateOf(!initialDir.isNullOrBlank()) } // 旋转/返回不重复覆盖用户已改的值
+    var defaultsApplied by rememberSaveable { mutableStateOf(false) } // 旋转/返回不重复覆盖用户已改的值
     var pendingImages by remember { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
     var uploadScope by remember { mutableStateOf<String?>(null) }
     var pendingUploads by remember { mutableStateOf<List<AssistantUpload>>(emptyList()) }
@@ -264,12 +287,10 @@ fun DispatchScreen(
             val d = s.dispatchDefaults
             if (!defaultsApplied) {
                 if (dir.isBlank() && !d.dir.isNullOrBlank()) dir = d.dir
-                when {
-                    d.provider != null && ENGINES.any { it.first == d.provider } -> provider = d.provider
-                    d.codex != null -> provider = if (d.codex) "codex" else "claude"
-                }
-                model = d.model?.takeIf { it.isNotBlank() } ?: workProviderDefaultModel(provider)
-                effort = normalizedDispatchDefaultEffort(provider, model, d.effort)
+                val resolved = resolveDispatchDefaultEngine(s)
+                provider = resolved.provider
+                model = resolved.model
+                effort = resolved.effort
                 if (d.permission == "safe" || (d.permission == "bypass" && s.allowFullAccess)) permission = d.permission
                 defaultsApplied = true
             }

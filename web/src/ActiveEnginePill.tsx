@@ -1,13 +1,14 @@
-// 低调「派发默认引擎」入口：
-// 这里只设置默认值，当前会话额度留在输入框。
+// 低调「当前活跃引擎」入口：
+// 这里只设置全局活跃引擎，当前会话额度留在输入框。
 // 点击统一按需加载轻量无按钮菜单（挂到 document.body 防裁切）。
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postJSON } from "./api.ts";
 import { usesIntegratedFooter } from "./desktop-bridge.ts";
 import type { EngineTuple, EngineTuplePickerProps } from "./EngineTuplePicker.tsx";
-import { lang, t } from "./i18n.ts";
+import { t } from "./i18n.ts";
 import { toastImportError } from "./lazy.tsx";
+import { caps, knownDefaultEffort, preferredDefaultModel } from "./new/catalog.ts";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
 
@@ -65,17 +66,22 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
   }
 
   const shortLabel = activeProvider ? (ENGINE_SHORT[activeProvider] || activeProvider.slice(0, 6)) : t("自动");
+  const c = caps.value;
+  const fallbackEff = activeProvider && !raw.effort
+    ? knownDefaultEffort(c, activeProvider, raw.model || preferredDefaultModel(c, activeProvider))
+    : "";
+  const effortText = raw.effort || (fallbackEff ? t("{0}（默认）", fallbackEff) : "");
   const tupleText = activeProvider
-    ? [ENGINE_SHORT[activeProvider] || activeProvider, raw.model, raw.effort].filter(Boolean).join(" · ")
+    ? [ENGINE_SHORT[activeProvider] || activeProvider, raw.model, effortText].filter(Boolean).join(" · ")
     : t("跟随角色");
   const title = activeProvider
-    ? t("派发默认引擎：{0}（点击切换）", tupleText)
-    : t("派发默认引擎：跟随角色（点击切换）");
+    ? t("当前活跃引擎：{0}（点击切换）", tupleText)
+    : t("当前活跃引擎：跟随角色（点击切换）");
   const integrated = !slim && usesIntegratedFooter();
 
   return (
     <div class="nx-default-engine" ref={rowRef}>
-      {!slim && !integrated && <span>{t("派发默认引擎")}</span>}
+      {!slim && !integrated && <span>{t("当前活跃引擎")}</span>}
       <button
         type="button"
         class={slim ? "nx-rail-engine" : "nx-sb-engine"}
@@ -91,7 +97,7 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
             <rect x="4" y="4" width="12" height="12" rx="2.2" />
             <path d="M7 2v2m6-2v2m5 3h-2m2 6h-2m-3 5v-2m-6 2v-2m-5-3h2M2 7h2M8 8h4v4H8z" />
           </svg>
-          <span class="nx-nav-label">{lang === "en" ? t("默认引擎") : t("派发默认引擎")}</span>
+          <span class="nx-nav-label">{t("当前活跃引擎")}</span>
         </>}
         <span class={slim ? "nx-rail-engine-val" : "nx-sb-engine-v"}>{shortLabel}</span>
         <span class="nx-sb-engine-chev" aria-hidden="true">▾</span>
@@ -101,7 +107,7 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
           mode="global"
           portal
           anchor={rowRef.current}
-          ariaLabel={t("派发默认引擎")}
+          ariaLabel={t("当前活跃引擎")}
           value={{ provider: activeProvider, model: raw.model || "", effort: raw.effort || "" }}
           saving={saving}
           onApply={applyQuick}

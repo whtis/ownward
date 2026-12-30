@@ -87,7 +87,7 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(leafLabel("/llm/agyModel")).toBe("后台 Antigravity 模型");
     expect(leafLabel("/assistant/provider")).toBe("主助手引擎");
     expect(leafLabel("/assistant/model")).toBe("主助手模型");
-    expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
+    expect(leafLabel("/dispatch/defaults/model")).toBe("派发兜底模型");
     expect(leafLabel("/approval/precheck/timeoutSec")).toBe("审批预审超时（秒）");
     expect(leafLabel("/share/defaultVisibility")).toBe("分享链接默认访问方式（凭码 / 免登 / 私密）");
     expect(leafLabel("/gitHygiene/frequency")).toBe("Git 清理提醒频率");

@@ -109,6 +109,10 @@ button.nx-chip:disabled { opacity: 0.72; }
   background: var(--surface-2); color: var(--text-primary); font-weight: 600;
   box-shadow: 0 0 0 1px var(--border-subtle);
 }
+.nx-etp-eff[data-default="true"] {
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
 .nx-etp-relay { padding-top: 4px; border-top: 1px solid var(--border-subtle); }
 .nx-etp-relay-btn {
   width: 100%; height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-control);

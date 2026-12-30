@@ -1,5 +1,5 @@
 import { expect, test, afterEach } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Action } from "./actions.ts";
@@ -12,7 +12,7 @@ afterEach(() => {
   while (cleanup.length) cleanup.pop()!();
 });
 function rig() {
-  const root = mkdtempSync(join(tmpdir(), "ow-work-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ow-work-")));
   const { connectors, assistant, prerelease } = cfg;
   cleanup.push(() => {
     Object.assign(cfg, { connectors, assistant, prerelease });
@@ -221,7 +221,9 @@ test("飞书事件 → 同事收件 → 本人审批卡 → 拒绝或安全派�
     // 真派工边界止于模拟的会话服务，验证审批后的权限、工作区和外部 PR 链接。
     const {mock} = await import("bun:test");
     const {realpathSync} = await import("node:fs");
-    const home = realpathSync(process.env.HOME);
+    const {homedir} = await import("node:os");
+    const {join, sep} = await import("node:path");
+    const home = realpathSync(homedir());
     assert.equal(home, realpathSync(DATA));
     cfg.architecture = {allowedRoots:[home],allowFullAccess:true};
     const launches=[];
@@ -250,7 +252,7 @@ test("飞书事件 → 同事收件 → 本人审批卡 → 拒绝或安全派�
     assert.equal(task.subscriptions,undefined);
     assert.equal(task.roleId,undefined);
     assert.equal(task.roleScope,"work");
-    assert(task.cwd.startsWith(home+"/.ownward/workspaces/"));
+    assert(task.cwd.startsWith(join(home, ".ownward", "workspaces") + sep));
     assert.equal(svc.get(allow.decisionId).outcome.answer,"允许执行");
   `,
     ],
@@ -260,6 +262,7 @@ test("飞书事件 → 同事收件 → 本人审批卡 → 拒绝或安全派�
         ...process.env,
         NODE_ENV: "test",
         HOME: d.root,
+        USERPROFILE: d.root,
         OWNWARD_DATA_ROOT: d.root,
         OWNWARD_PLUGINS_ROOT: join(d.root, "plugins"),
         OWNWARD_CONFIG_ROOT: d.root,

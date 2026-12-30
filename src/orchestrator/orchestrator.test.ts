@@ -132,14 +132,16 @@ describe("主会话编排与内联双脑论证", () => {
     // 子进程隔离会话、授权和配置。记录真正启动的 CLI，避免只断言卡片上的引擎名。
     const root = makeTmp();
     for (const engine of ["codex", "agy", "claude"]) {
-      writeFileSync(join(root, engine), `#!${process.execPath}
-        import { appendFileSync } from "node:fs";
+      const body = `import { appendFileSync } from "node:fs";
         const args = process.argv.slice(2);
         if (args.join(" ") === "exec --help") { console.log("--effort <LEVEL>"); process.exit(0); }
         appendFileSync(${JSON.stringify(join(root, "calls"))}, "${engine}\\n");
         if (args.includes("limited")) { console.error("usage limit"); process.exit(1); }
         console.log(JSON.stringify({ verdict: "proceed", finalPlan: "from-${engine}" }));
-      `, { mode: 0o755 });
+      `;
+      writeFileSync(join(root, engine), `#!${process.execPath}\n${body}`, { mode: 0o755 });
+      writeFileSync(join(root, `${engine}.mjs`), body, { mode: 0o755 });
+      writeFileSync(join(root, `${engine}.cmd`), `@"%dp0%\\${engine}.mjs" %*\r\n`, { mode: 0o755 });
     }
     const script = `
       import { DATA, cfg } from "./util.ts";
@@ -149,7 +151,8 @@ describe("主会话编排与内联双脑论证", () => {
       import { loadAgentTools } from "./agent-tool-registry.ts";
       import { SessionRepository } from "./sessions/repository.ts";
       cfg.activeEngine.provider = "claude";
-      cfg.llm = { engine: "claude", fallbackEngine: "claude", claudeBin: DATA+"/claude", codexBin: DATA+"/codex", agyBin: DATA+"/agy" };
+      const { join: pJoin } = await import("node:path");
+      cfg.llm = { engine: "claude", fallbackEngine: "claude", claudeBin: pJoin(DATA, "claude"), codexBin: pJoin(DATA, "codex"), agyBin: pJoin(DATA, "agy") };
       await loadAgentTools();
       async function call(providerId, n) {
         const id = "org-" + n;
@@ -166,14 +169,14 @@ describe("主会话编排与内联双脑论证", () => {
       const results = [await call("codex", 1), await call("agy", 2)];
       cfg.llm.agyModel = "limited";
       results.push(await call("codex", 3));
-      cfg.llm.agyBin = DATA + "/missing";
+      cfg.llm.agyBin = pJoin(DATA, "missing");
       results.push(await call("codex", 4));
       console.log(JSON.stringify(results));
     `;
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("OWNWARD_")));
     const proc = Bun.spawnSync([process.execPath, "-e", script], {
       cwd: join(import.meta.dir, ".."),
-      env: { ...env, HOME: root, OWNWARD_DATA_ROOT: root, OWNWARD_CONFIG_ROOT: root, OWNWARD_PLUGINS_ROOT: join(root, "plugins") },
+      env: { ...env, HOME: root, USERPROFILE: root, OWNWARD_DATA_ROOT: root, OWNWARD_CONFIG_ROOT: root, OWNWARD_PLUGINS_ROOT: join(root, "plugins") },
     });
     expect(proc.exitCode, proc.stderr.toString()).toBe(0);
     expect(JSON.parse(proc.stdout.toString().trim().split("\n").at(-1)!)).toMatchObject([

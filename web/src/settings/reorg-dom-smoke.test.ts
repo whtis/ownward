@@ -102,7 +102,7 @@ test("模型节：改派发默认引擎为 codex → 派发默认模型跟着换
   try {
     await until(() => at(root, "/dispatch/defaults/provider")?.querySelector("select"));
     const sel = at(root, "/dispatch/defaults/provider")!.querySelector("select") as HTMLSelectElement;
-    expect(at(root, "/dispatch/defaults/provider")!.closest(".nx-set-panel")?.querySelector("h3")?.textContent).toBe("派发默认");
+    expect(at(root, "/dispatch/defaults/provider")!.closest(".nx-set-panel")?.querySelector("h3")?.textContent).toBe("派发兜底（未设活跃引擎时）");
     await act(async () => { sel.value = "codex"; sel.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
     expect(draft.value.get("/dispatch/defaults/provider")).toMatchObject({ value: "codex" });
     expect(draft.value.get("/dispatch/defaults/model")).toMatchObject({ value: "gpt-5.6-sol" });
@@ -151,13 +151,21 @@ test("模型节：活跃引擎可编辑、主助手按引擎联动、后台 AI �
     expect(draft.value.get("/providers/agy/defaultModel")).toMatchObject({ value: "gemini-4-neon" });
     expect(draft.value.get("/providers/agy/defaultEffort")).toMatchObject({ value: "high" });
 
-    // 1. 当前活跃引擎改为可编辑联动下拉
+    // 1. 当前活跃引擎改为可编辑联动下拉；切引擎时思考深度留空跟随引擎默认，顶部「派发实际」实时同步来源
     const activeProv = at(root, "/activeEngine/provider")!.querySelector("select") as HTMLSelectElement;
     expect((at(root, "/activeEngine/model")!.querySelector("select") as HTMLSelectElement).disabled).toBe(true);
     await act(async () => { activeProv.value = "agy"; activeProv.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
     expect(draft.value.get("/activeEngine/provider")).toMatchObject({ value: "agy" });
     expect(draft.value.get("/activeEngine/model")).toMatchObject({ value: "gemini-4-carbon" });
-    expect(draft.value.get("/activeEngine/effort")).toMatchObject({ value: "medium" });
+    expect(draft.value.get("/activeEngine/effort")).toBeUndefined();
+    const effBar = root.querySelector('[data-dispatch-effective="true"]');
+    expect(effBar?.textContent).toContain("派发实际");
+    expect(effBar?.textContent).toContain("Antigravity · Gemini 4 Carbon · medium");
+    expect(effBar?.textContent).toContain("来自当前活跃引擎，深度跟随引擎默认");
+    const activeEff = at(root, "/activeEngine/effort")!.querySelector("select") as HTMLSelectElement;
+    expect(activeEff.querySelector('option[value=""]')?.textContent).toContain("跟随引擎默认");
+    await act(async () => { activeEff.value = "high"; activeEff.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
+    expect(root.querySelector('[data-dispatch-effective="true"]')?.textContent).toContain("Antigravity · Gemini 4 Carbon · high（来自当前活跃引擎）");
 
     // 2. 主助手：默认跟随活跃引擎（模型禁用）；排除 pi；选 claude 后解锁并按前缀展示 <optgroup>
     const asProv = at(root, "/assistant/provider")!.querySelector("select") as HTMLSelectElement;

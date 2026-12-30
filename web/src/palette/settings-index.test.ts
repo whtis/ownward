@@ -12,7 +12,7 @@ test("每个可编辑字段一条设置项，标签是人话、提示是「节 �
   const items = settingItems(schema, tr);
   expect(items.length).toBeGreaterThanOrEqual(55);
   expect(new Set(items.map((x) => x.key)).size).toBe(items.length);
-  expect(items.find((x) => x.key === "field:/dispatch/defaults/model")).toMatchObject({ group: "setting", label: "派发默认模型", hint: "模型 · 派发默认", target: { route: { tab: "settings", item: "models", field: "/dispatch/defaults/model" } } });
+  expect(items.find((x) => x.key === "field:/dispatch/defaults/model")).toMatchObject({ group: "setting", label: "派发兜底模型", hint: "模型 · 派发兜底（未设活跃引擎时）", target: { route: { tab: "settings", item: "models", field: "/dispatch/defaults/model" } } });
   expect(items.some((x) => x.key === "field:/release/observationSec")).toBe(false);   // internal 不出
   expect(settingItems(null, tr)).toEqual([]);
 });

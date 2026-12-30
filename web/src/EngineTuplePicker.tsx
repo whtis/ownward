@@ -159,6 +159,9 @@ export function EngineTuplePicker({
   const models = model && !rawModels.includes(model) ? [model, ...rawModels] : rawModels;
   const rawEfforts = activeProvider ? providerEfforts(c, activeProvider, model) : [];
   const efforts = effort && !rawEfforts.includes(effort) ? [effort, ...rawEfforts] : rawEfforts;
+  const defaultEff = mode === "global" && activeProvider
+    ? knownDefaultEffort(c, activeProvider, model || preferredDefaultModel(c, activeProvider))
+    : "";
 
   const modelLabelOf = (m: string) => modelDisplayName(c, activeProvider, m);
 
@@ -168,9 +171,10 @@ export function EngineTuplePicker({
   const pickModel = (m: string) => {
     if (saving) return;
     const allowed = providerEfforts(c, activeProvider, m);
-    const nextEff = effort && allowed.includes(effort)
-      ? effort
-      : knownDefaultEffort(c, activeProvider, m);
+    // 全局活跃引擎未手动指定思考深度时留空，保持回落到「各引擎默认」，避免把当时快照写死进 config.json
+    const nextEff = mode === "global"
+      ? (effort && allowed.includes(effort) ? effort : "")
+      : (effort && allowed.includes(effort) ? effort : knownDefaultEffort(c, activeProvider, m));
     setModel(m);
     setEffort(nextEff);
     void onApply({ provider: activeProvider, model: m, effort: nextEff }, { keepOpen: false });
@@ -243,9 +247,12 @@ export function EngineTuplePicker({
                     ? value.model
                     : preferredDefaultModel(c, opt.id);
                   const nextEffs = providerEfforts(c, opt.id, nextModel);
-                  const nextEff = opt.id === value.provider && value.effort && nextEffs.includes(value.effort)
-                    ? value.effort
-                    : knownDefaultEffort(c, opt.id, nextModel);
+                  // 全局活跃引擎切换时只要用户没手动点深度就不写 effort，空值回落到「各引擎默认」
+                  const nextEff = mode === "global"
+                    ? (opt.id === value.provider && value.effort && nextEffs.includes(value.effort) ? value.effort : "")
+                    : (opt.id === value.provider && value.effort && nextEffs.includes(value.effort)
+                      ? value.effort
+                      : knownDefaultEffort(c, opt.id, nextModel));
                   setProvider(opt.id); setModel(nextModel); setEffort(nextEff);
                   void onApply({ provider: opt.id, model: nextModel, effort: nextEff }, { keepOpen: true });
                 }}
@@ -295,24 +302,34 @@ export function EngineTuplePicker({
         <div class="nx-etp-eff-bar">
           <span class="nx-etp-eff-lbl">{t("深度")}</span>
           <div class="nx-etp-effs" role="group" aria-label={t("思考深度")}>
-            {efforts.map((ef) => (
-              <button
-                key={ef}
-                type="button"
-                class="nx-etp-eff mono"
-                data-on={effort === ef ? "true" : undefined}
-                disabled={saving}
-                title={ef}
-                onClick={() => {
-                  const nextModel = mode === "session" ? model : (model || preferredDefaultModel(c, activeProvider));
-                  setModel(nextModel);
-                  setEffort(ef);
-                  void onApply({ provider: activeProvider, model: nextModel, effort: ef }, { keepOpen: true });
-                }}
-              >
-                {ef}
-              </button>
-            ))}
+            {efforts.map((ef) => {
+              const pinned = effort === ef;
+              const isDefault = mode === "global" && !effort && defaultEff === ef;
+              return (
+                <button
+                  key={ef}
+                  type="button"
+                  class="nx-etp-eff mono"
+                  data-on={pinned ? "true" : undefined}
+                  data-default={isDefault ? "true" : undefined}
+                  disabled={saving}
+                  title={mode === "global" && pinned
+                    ? t("{0}（点击取消固定，恢复跟随引擎默认）", ef)
+                    : isDefault
+                      ? t("{0}（当前跟随引擎默认）", ef)
+                      : ef}
+                  onClick={() => {
+                    const nextModel = mode === "session" ? model : (model || preferredDefaultModel(c, activeProvider));
+                    const nextEff = mode === "global" && pinned ? "" : ef;
+                    setModel(nextModel);
+                    setEffort(nextEff);
+                    void onApply({ provider: activeProvider, model: nextModel, effort: nextEff }, { keepOpen: true });
+                  }}
+                >
+                  {ef}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}

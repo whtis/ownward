@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { applyCatalog, BUILTIN, type Caps } from "../new/catalog.ts";
-import { catalogSummaryItems, groupModelOptions, modelOptionsFor, visibleLlmField } from "./model-options.ts";
+import { catalogSummaryItems, effectiveDispatchSummary, groupModelOptions, modelOptionsFor, visibleLlmField } from "./model-options.ts";
 
 const tr = (k: string, ...a: Array<string | number>) => a.reduce<string>((s, v, i) => s.replace(`{${i}}`, String(v)), k);
 
@@ -173,5 +173,69 @@ describe("modelOptionsFor", () => {
       { id: "codex", label: "Codex", count: 2, unavailable: false },
       { id: "agy", label: "Antigravity", count: 2, unavailable: false },
     ]);
+  });
+
+  test("活跃思考深度允许留空回落引擎默认，且 effectiveDispatchSummary 准确标示实际派发值与来源", () => {
+    const effSpec = modelOptionsFor(
+      "/activeEngine/effort",
+      "",
+      LIVE,
+      makeShown({ "/activeEngine/provider": "codex", "/activeEngine/model": "gpt-5.6-sol", "/providers/codex/defaultEffort": "xhigh" }),
+      tr,
+    )!;
+    expect(effSpec.options[0]).toEqual({ value: "", label: "跟随引擎默认（当前：xhigh）", raw: true });
+    expect(effSpec.options.slice(1).map((o) => o.value)).toEqual(["low", "medium", "high", "xhigh"]);
+
+    // 1. 活跃引擎显式指定深度
+    expect(effectiveDispatchSummary(
+      LIVE,
+      makeShown({ "/activeEngine/provider": "codex", "/activeEngine/model": "gpt-5.6-sol", "/activeEngine/effort": "high" }),
+      tr,
+    )).toMatchObject({
+      source: "activeEngine",
+      tupleText: "Codex · GPT-5.6-Sol · high",
+      sourceText: "来自当前活跃引擎",
+    });
+
+    // 2. 活跃引擎未指定深度时回落「各引擎默认」并注明来源，不被派发兜底覆盖
+    expect(effectiveDispatchSummary(
+      LIVE,
+      makeShown({
+        "/activeEngine/provider": "codex",
+        "/activeEngine/model": "gpt-5.6-sol",
+        "/activeEngine/effort": "",
+        "/providers/codex/defaultEffort": "xhigh",
+        "/dispatch/defaults/provider": "codex",
+        "/dispatch/defaults/effort": "low",
+      }),
+      tr,
+    )).toMatchObject({
+      source: "activeEngine",
+      tupleText: "Codex · GPT-5.6-Sol · xhigh",
+      sourceText: "来自当前活跃引擎，深度跟随引擎默认",
+    });
+
+    // 3. 活跃引擎留空时展示派发兜底（角色未指定时）
+    expect(effectiveDispatchSummary(
+      LIVE,
+      makeShown({ "/dispatch/defaults/provider": "agy", "/dispatch/defaults/model": "gemini-4-neon", "/dispatch/defaults/effort": "high" }),
+      tr,
+    )).toMatchObject({
+      source: "dispatchDefaults",
+      tupleText: "Antigravity · Gemini 4 Neon · high",
+      sourceText: "角色未指定时，来自派发兜底",
+    });
+
+    // 4. 两者均留空时，使用服务端解析的本机 CLI 或自动选择提示
+    expect(effectiveDispatchSummary(LIVE, makeShown({}), tr, { providerId: "codex", model: "gpt-5.6-sol", effort: "low", source: "autoCli" })).toMatchObject({
+      source: "autoCli",
+      tupleText: "Codex · GPT-5.6-Sol · low",
+      sourceText: "角色未指定时，来自本机已安装 CLI",
+    });
+    expect(effectiveDispatchSummary(LIVE, makeShown({}), tr)).toMatchObject({
+      source: "auto",
+      tupleText: "跟随角色与本机 CLI 自动选择",
+      sourceText: "",
+    });
   });
 });
