@@ -54,7 +54,7 @@ function drawerOf(drawer: string | null, view: string | null): DrawerState {
 export function parseRoute(search: string, pathname = "/"): Route {
   const q = new URLSearchParams(search);
   const tab = q.get("tab");
-  const normPath = pathname.replace(/\/+$/, "") || "/";
+  const normPath = pathname.replace(/\/+$/, "").replace(/^\/next(?=\/|$)/, "") || "/";
   const isLibraryPath = normPath === "/library" || normPath === "/notes";
   if (tab === "sources") return parseRoute("?tab=plugins&item=sources");
   if (tab === "portfolio") return parseRoute("?tab=plugins&item=portfolio");
@@ -150,11 +150,13 @@ export function routeToSearch(r: Route): string {
   return `?${q.toString()}`;
 }
 
-/** 规范化地址路径：资料库（notes / shares / files）固定使用 /library，其他 tab 回到 /（保留非资料库的特殊测试前缀如 /next/）。 */
+/** 规范化地址路径：资料库（notes / shares / files）固定使用 /library（在 /next 下保持为 /next/library），其他 tab 回到 / 或 /next。 */
 export function routeToPathname(r: Route, currentPathname = "/"): string {
-  if (r.tab === "notes") return "/library";
   const norm = currentPathname.replace(/\/+$/, "") || "/";
-  if (norm === "/library" || norm === "/notes") return "/";
+  const pfx = /^\/next(?=\/|$)/.test(norm) ? "/next" : "";
+  const sub = norm.slice(pfx.length) || "/";
+  if (r.tab === "notes") return `${pfx}/library`;
+  if (sub === "/library" || sub === "/notes" || pfx) return pfx || "/";
   return currentPathname || "/";
 }
 

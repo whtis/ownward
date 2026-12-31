@@ -70,6 +70,23 @@ struct SettingsView: View {
             }
 
             Section(tr("显示", "Display")) {
+                Toggle(
+                    isOn: Binding(
+                        get: { settings.useUnifiedNextWorkbench },
+                        set: { next in
+                            Haptics.selection()
+                            settings.setUnifiedNextWorkbench(next)
+                        }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("新版统一工作台（/next）", "Unified Next Workbench (/next)"))
+                            .font(.owBody)
+                        Text(tr("开启后直连主机 React 统一界面，顶部可一键切回旧原生版", "Use host-served React unified UI; switch back anytime"))
+                            .font(.owBodyS)
+                            .foregroundStyle(OW.textSecondary)
+                    }
+                }
                 // 语言：跟随系统 / 中文 / English。换了就重建整棵视图树（已经画出来的字不会自己变），再回到这一页
                 Picker(tr("语言", "Language"), selection: $langChoice) {
                     ForEach(UILang.choices, id: \.self) { Text(UILang.choiceLabel($0)).tag($0) }

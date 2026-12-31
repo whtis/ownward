@@ -59,10 +59,10 @@ export function modulePreloads(meta: { outputs: Record<string, MetaOutput> }, ro
 }
 
 /** 把 modulepreload 插到 main.js 那行 <script> 前面。找不到那一行就抛错（index.html 被改了，预加载不能悄悄丢） */
-export function injectPreloads(html: string, files: readonly string[]): string {
-  const tag = '<script type="module" src="/main.js"></script>';
-  if (!html.includes(tag)) throw new Error(`web/index.html 里找不到 ${tag}`);
-  const links = files.map((f) => `<link rel="modulepreload" href="/${f}">`).join("\n");
+export function injectPreloads(html: string, files: readonly string[], prefix = ""): string {
+  const tag = `<script type="module" src="${prefix}/main.js"></script>`;
+  if (!html.includes(tag)) throw new Error(`index.html 里找不到 ${tag}`);
+  const links = files.map((f) => `<link rel="modulepreload" href="${prefix}/${f}">`).join("\n");
   return html.replace(tag, links ? `${links}\n${tag}` : tag);
 }
 
@@ -144,8 +144,41 @@ export async function buildWeb(root: string, outdir = join(root, "web", "dist"),
   } finally { rmSync(workDir, { recursive: true, force: true }); }
 }
 
+/** root 下 web-next/（标准 React 19 新一代跨端统一工作台，挂载于 /next，完整承载 V4 全量侧边栏与业务能力）构建到 outdir。 */
+export async function buildWebNext(root: string, outdir = join(root, "web-next", "dist"), opts: { timeoutMs?: number; bunPath?: string } & CommitDistOpts = {}): Promise<string[]> {
+  root = resolve(root); outdir = resolve(outdir);
+  const entry = join(root, "web-next", "src", "main.tsx"), framework = join(root, "web-next", "src", "framework.ts"), boot = join(root, "web-next", "src", "boot.ts"), html = join(root, "web-next", "index.html");
+  const runner = join(root, "scripts", "build-web-next-bundle.ts");
+  for (const f of [entry, framework, boot, html, runner]) if (!existsSync(f)) throw new Error(`web-next 源码不全：缺 ${f}`);
+  const workDir = mkdtempSync(join(tmpdir(), "ownward-web-next-build-")), stageDir = join(workDir, "dist"), metaFile = join(workDir, "meta.json");
+  mkdirSync(stageDir, { recursive: true });
+  const timeoutMs = opts.timeoutMs ?? WEB_BUILD_TIMEOUT_MS;
+  try {
+    const proc = Bun.spawn([opts.bunPath || process.execPath, runner, root, stageDir, metaFile],
+      { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, NO_COLOR: "1" } });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, Math.max(1, timeoutMs));
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).finally(() => clearTimeout(timer));
+    if (timedOut) throw new Error(`web-next bun build 超时（${Math.round(timeoutMs / 1000)}s），已终止`);
+    if (code !== 0) throw new Error(`web-next bun build 失败：\n${stderr}${stdout}`.trim());
+
+    rmSync(join(stageDir, FRAMEWORK_ANCHOR), { force: true });
+    const nextManifest = join(root, "web-next", "manifest.webmanifest");
+    if (existsSync(nextManifest)) copyFileSync(nextManifest, join(stageDir, "manifest.webmanifest"));
+    const preloads = modulePreloads(JSON.parse(readFileSync(metaFile, "utf8")), PRELOAD_ROUTES);
+    writeFileSync(join(stageDir, "index.html"), injectPreloads(readFileSync(html, "utf8"), preloads, "/next"));
+    const missing = WEB_OUTPUTS.filter((f) => !existsSync(join(stageDir, f)));
+    if (missing.length) throw new Error(`web-next 产物缺 ${missing.join(", ")}`);
+    return commitStageDir(stageDir, outdir, opts);
+  } finally { rmSync(workDir, { recursive: true, force: true }); }
+}
+
 if (import.meta.main) {
   const root = resolve(process.argv[2] || fileURLToPath(new URL("..", import.meta.url)));
-  const files = await buildWeb(root);
+  const [files, nextFiles] = await Promise.all([
+    buildWeb(root),
+    existsSync(join(root, "web-next", "src", "main.tsx")) ? buildWebNext(root) : Promise.resolve([]),
+  ]);
   for (const f of files) console.log(`${f}\t${statSync(join(root, "web", "dist", f)).size}`);
+  for (const f of nextFiles) console.log(`next/${f}\t${statSync(join(root, "web-next", "dist", f)).size}`);
 }

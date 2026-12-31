@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $OutDir "resources") | Out-
 try {
   Write-Host "== Archiving committed release tree from HEAD =="
   $ArchiveTar = Join-Path ([System.IO.Path]::GetTempPath()) ("ownward-head-" + [guid]::NewGuid().ToString("N") + ".tar")
-  & git -C $RepoRoot archive --format=tar -o $ArchiveTar HEAD -- src prompts scripts bin web package.json bun.lock config.default.json examples LICENSE
+  & git -C $RepoRoot archive --format=tar -o $ArchiveTar HEAD -- src prompts scripts bin web web-next package.json bun.lock config.default.json examples LICENSE
   if ($LASTEXITCODE -ne 0) { throw "git archive failed with code $LASTEXITCODE" }
   & tar -xf $ArchiveTar -C $StageRuntime
   Remove-Item -Force $ArchiveTar -ErrorAction SilentlyContinue
@@ -39,6 +39,7 @@ try {
 
     Remove-Item -Recurse -Force (Join-Path $StageRuntime "node_modules") -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force (Join-Path $StageRuntime "web\src") -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force (Join-Path $StageRuntime "web-next\src") -ErrorAction SilentlyContinue
 
     & bun install --frozen-lockfile --production --ignore-scripts
     if ($LASTEXITCODE -ne 0) { throw "bun install --production failed" }

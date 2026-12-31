@@ -6,11 +6,11 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 app="$1"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-git -C "$root" archive HEAD -- src prompts launchd install.sh scripts bin web package.json bun.lock config.default.json examples LICENSE | tar -xf - -C "$stage"
+git -C "$root" archive HEAD -- src prompts launchd install.sh scripts bin web web-next package.json bun.lock config.default.json examples LICENSE | tar -xf - -C "$stage"
 cd "$stage"
 bun install --frozen-lockfile --ignore-scripts
 bun run build:web >/dev/null
-rm -rf node_modules web/src
+rm -rf node_modules web/src web-next/src
 bun install --frozen-lockfile --production --ignore-scripts
 find src scripts -name '*.test.ts' -delete
 rm -rf src/testing

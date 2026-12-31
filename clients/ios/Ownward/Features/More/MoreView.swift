@@ -19,6 +19,40 @@ struct MoreView: View {
                 }
             }
             Section {
+                Button {
+                    Haptics.selection()
+                    settings.setUnifiedNextWorkbench(true)
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.owTitleM)
+                            .foregroundStyle(OW.accent)
+                            .frame(width: 36, height: 36)
+                            .background(OW.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: OWRadius.m))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(tr("体验新版统一工作台（/next）", "Try Unified Next Workbench (/next)"))
+                                .font(.owBody.weight(.semibold))
+                                .foregroundStyle(OW.text)
+                            Text(tr("直连主机标准 React 五端统一界面，顶部可随时一键切回旧原生版", "Live React unified UI from your host; switch back to native UI anytime"))
+                                .font(.owBodyS)
+                                .foregroundStyle(OW.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.owBody)
+                            .foregroundStyle(OW.accent)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .listRowBackground(OW.surface1)
+
+            Section {
                 entry("person.2", tr("角色与记忆", "Roles & Memory"),
                       tr("按角色查找历史会话和长期记忆", "Browse chats and memory by role"), .roles)
                 entry("books.vertical", tr("资料库", "Library"),

@@ -214,7 +214,7 @@ export function CalendarPage() {
             className="nx-split-hide-1200"
           />
         )}
-        <CalendarDetail entry={selected} issue={issue} data={data} onClose={closeCalendarDetail} onReload={() => void refreshAll()} onEdit={(id) => openEdit(id)} />
+        <CalendarDetail key={selected ? `entry:${selected.id}` : issue ? `issue:${issue.id}` : "empty"} entry={selected} issue={issue} data={data} onClose={closeCalendarDetail} onReload={() => void refreshAll()} onEdit={(id) => openEdit(id)} />
       </div>
     </>}
   </section>;

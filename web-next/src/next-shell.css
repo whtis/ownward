@@ -1,0 +1,194 @@
+/* /next React 19 统一外壳附加样式：100% 复用 /style.css 设计变量，零硬编码十六进制色、严格锁定视口高度以保持与旧版 / 像素级一致的内部滚动与吸底输入框 */
+
+html[data-workbench="react-next"] #app,
+.wn-react-host {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  height: calc(100dvh - var(--kb-inset, 0px));
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wn-v4-stage {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  width: 100%;
+  overflow: hidden;
+  position: relative;
+}
+
+.wn-v4-stage > .nx-shell {
+  flex: 1 1 0%;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+/* 隐藏旧版 BrandBar 里的 v4 字样，由相邻的 React 19 标签替代 */
+html[data-workbench="react-next"] .nx-sb-ver {
+  display: none;
+}
+
+.wn-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+}
+
+.wn-react-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.wn-sb-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 8px 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  order: -1;
+}
+
+.wn-sb-switch-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wn-exit-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--surface-1);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease;
+}
+
+.wn-exit-pill:hover {
+  background: var(--surface-hover);
+}
+
+.wn-slim-exit-btn {
+  margin-top: 4px;
+  width: 38px;
+  height: 20px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 手机端 / iOS & Android App 安全区顶部模式切换栏 */
+.wn-react-host.has-mobile-bar {
+  --wn-switchbar-h: calc(env(safe-area-inset-top, 0px) + 38px);
+}
+
+.wn-mobile-switchbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(env(safe-area-inset-top, 0px) + 4px) 12px 4px;
+  min-height: var(--wn-switchbar-h, calc(env(safe-area-inset-top, 0px) + 38px));
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  z-index: 25;
+}
+
+.wn-mobile-switchbar .wn-exit-pill {
+  min-height: 30px;
+  padding: 0 11px;
+}
+
+/* 避让顶部切换栏：防止右上角固定定位的「⋯ 更多」菜单与实时通知遮挡「切回旧版」按钮 */
+.wn-react-host.has-mobile-bar .nx-m-more {
+  top: calc(var(--wn-switchbar-h) + 8px);
+}
+
+.wn-react-host.has-mobile-bar .nx-notify {
+  top: calc(var(--wn-switchbar-h) + 10px);
+}
+
+.wn-crash-fallback {
+  margin: auto;
+  max-width: 420px;
+  padding: 24px;
+  border-radius: 12px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.wn-crash-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.wn-img-lightbox img {
+  max-width: min(94vw, 1280px);
+  max-height: 88vh;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+.wn-mobile-switch-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wn-react-host.has-mobile-bar .wn-v4-stage > .nx-shell {
+  height: 100%;
+}
+
+/* iOS / Android App 内置 WebView 底部安全区内边距补偿 */
+.wn-react-host[data-shell="ios"] .nx-bar,
+.wn-react-host[data-shell="android"] .nx-bar {
+  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+}

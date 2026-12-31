@@ -44,10 +44,15 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const WB_KEYS = ["tab", "item", "session", "draft", "vet", "path", "field", "todayView", "threadId", "roomId"];
 const LEGACY_APPROVAL_RE = /^🔐\s*任务\s*\[([A-Za-z0-9._:#-]{4,80})\]/u;
 
-function internalTarget(search: string): FeedTarget | null {
-  const s = search.startsWith("?") ? search : search.startsWith("/?") ? search.slice(1) : "";
-  if (!s) return null;
-  const route = parseRoute(s);
+const WB_PATH_RE = /^\/?(?:index\.html|(?:next\/)?(?:library|notes)|next)?\/?$/;
+
+function internalTarget(raw: string): FeedTarget | null {
+  const q = raw.indexOf("?");
+  const p = q < 0 ? raw : raw.slice(0, q);
+  if (!WB_PATH_RE.test(p)) return null;
+  const s = q < 0 ? "" : raw.slice(q);
+  if (!s && !/(?:library|notes)\/?$/.test(p)) return null;
+  const route = parseRoute(s, p || "/");
   return { kind: "internal", route, href: routeToSearch(route) };
 }
 
@@ -102,7 +107,7 @@ export function resolveFeedTarget(
 ): FeedTarget | null {
   if (!e) return null;
   const rawRoute = String(e.route || "").trim();
-  if (rawRoute && !rawRoute.startsWith("//") && (rawRoute.startsWith("/?") || rawRoute.startsWith("?"))) {
+  if (rawRoute && !rawRoute.startsWith("//")) {
     const t = internalTarget(rawRoute);
     if (t) return t;
   }
@@ -117,7 +122,7 @@ export function resolveFeedTarget(
 
   const rawLink = String(e.link || "").trim();
   if (rawLink) {
-    if (!rawLink.startsWith("//") && (rawLink.startsWith("/?") || rawLink.startsWith("?"))) {
+    if (!rawLink.startsWith("//")) {
       const t = internalTarget(rawLink);
       if (t) return t;
     }
@@ -131,10 +136,9 @@ export function resolveFeedTarget(
         const u = new URL(ext);
         const origin = currentOrigin ?? (typeof location !== "undefined" ? location.origin : "");
         const sameOrigin = !!origin && u.origin.toLowerCase() === origin.toLowerCase();
-        const isRoot = u.pathname === "/" || u.pathname === "/index.html";
-        const hasWb = WB_KEYS.some((k) => u.searchParams.has(k));
-        if (isRoot && hasWb && (sameOrigin || LOOPBACK.has(u.hostname.toLowerCase()))) {
-          const t = internalTarget(u.search);
+        const isLib = /(?:library|notes)\/?$/.test(u.pathname);
+        if (WB_PATH_RE.test(u.pathname) && (isLib || WB_KEYS.some((k) => u.searchParams.has(k))) && (sameOrigin || LOOPBACK.has(u.hostname.toLowerCase()))) {
+          const t = internalTarget(u.pathname + u.search);
           if (t) return t;
         }
       } catch { /* fallback external */ }

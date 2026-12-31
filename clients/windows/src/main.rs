@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use ownward_windows::connection::{
-    build_bridge_state_json, build_desktop_init_script, load_connection_config,
-    action_allowed, is_panel_url, random_key, same_origin, save_connection_config,
+    action_allowed, adapt_route_for_current_path, build_bridge_state_json, build_desktop_init_script,
+    is_panel_url, load_connection_config, random_key, same_origin, save_connection_config,
     verify_remote_handshake, ConnectionMode, PersistedConnectionConfig, ProfileEdit,
-    SessionCookies, TokenStore, Workbench, PANEL_LABEL,
+    SessionCookies, TokenStore, Workbench, PANEL_LABEL, WORKBENCH_PATHS_JS,
 };
 #[cfg(not(windows))]
 use ownward_windows::connection::MemoryTokenStore;
@@ -252,8 +252,9 @@ fn push_state_to_windows(app: &AppHandle, state: &AppSharedState) {
         {
             if let Some(win) = app.get_webview_window(&active.label) {
                 let _ = win.eval(format!(
-                    "if (location.origin === {} && ['/', '/index.html'].includes(location.pathname)) {{ {js} }}",
-                    payload["serverOrigin"]
+                    "if (location.origin === {} && {}.includes(location.pathname)) {{ {js} }}",
+                    payload["serverOrigin"],
+                    WORKBENCH_PATHS_JS
                 ));
             }
         }
@@ -375,8 +376,16 @@ fn ensure_main_window(
         if let Some(active) = shared.active_workbench() {
             if let Some(win) = app.get_webview_window(&active.label) {
                 if let Some(route) = route {
-                    if let Ok(url) = format!("{}{route}", active.origin).parse() {
-                        let _ = win.navigate(url);
+                    let cur_path = win.url().map(|u| u.path().to_string()).unwrap_or_else(|_| "/".to_string());
+                    let adapted = adapt_route_for_current_path(&route, &cur_path);
+                    let route_lit = serde_json::to_string(&adapted).unwrap_or_else(|_| "\"/\"".to_string());
+                    let spa_js = format!(
+                        "if (typeof window.__ownwardNavigate === 'function' && window.__ownwardNavigate({route_lit})) {{}} else {{ location.assign({route_lit}); }}"
+                    );
+                    if win.eval(&spa_js).is_err() {
+                        if let Ok(url) = format!("{}{adapted}", active.origin).parse() {
+                            let _ = win.navigate(url);
+                        }
                     }
                 }
                 if !minimized {

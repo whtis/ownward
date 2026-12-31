@@ -165,6 +165,7 @@ final class AppSettings {
     static let profilesKey = "ownward.serverProfiles"
     static let activeProfileIdKey = "ownward.activeServerProfileId"
     static let migratedKey = "ownward.serverProfilesMigrated"
+    static let unifiedNextKey = "ownward.useUnifiedNextWorkbench"
 
     private let defaults: UserDefaults
     private let tokenStore: any TokenStoring
@@ -172,6 +173,7 @@ final class AppSettings {
     private(set) var profiles: [ServerProfile] = []
     private(set) var activeProfileId: String?
     private(set) var config = ServerConfig()
+    private(set) var useUnifiedNextWorkbench = false
     private var cachedClient: (ServerConfig, OwnwardClient)?
 
     /// 设置页发现新版本但用户按了「以后再说」：设置入口亮红点，直到装上新版或再查确认已是最新
@@ -185,7 +187,14 @@ final class AppSettings {
     init(defaults: UserDefaults = .standard, tokenStore: any TokenStoring = KeychainTokenStore()) {
         self.defaults = defaults
         self.tokenStore = tokenStore
+        self.useUnifiedNextWorkbench = defaults.bool(forKey: Self.unifiedNextKey)
         loadAndMigrate()
+    }
+
+    func setUnifiedNextWorkbench(_ enabled: Bool) {
+        guard useUnifiedNextWorkbench != enabled else { return }
+        useUnifiedNextWorkbench = enabled
+        defaults.set(enabled, forKey: Self.unifiedNextKey)
     }
 
     static func tokenAccount(for profileId: String) -> String {

@@ -30,7 +30,7 @@ fi
 rm -rf "$VERIFY_TMP/build"
 
 step "2/6 TS 类型检查（根 tsconfig）"
-{ [ -x node_modules/.bin/tsc ] && [ -f node_modules/preact/package.json ] && [ -f node_modules/@preact/signals/package.json ]; } || bun install >/dev/null 2>&1
+{ [ -x node_modules/.bin/tsc ] && [ -f node_modules/preact/package.json ] && [ -f node_modules/@preact/signals/package.json ] && [ -f node_modules/react/package.json ] && [ -f node_modules/@preact/signals-react/package.json ]; } || bun install >/dev/null 2>&1
 if ./node_modules/.bin/tsc --noEmit >"$VERIFY_TMP/tsc.log" 2>&1; then
   ok "tsc --noEmit"
 else
@@ -38,26 +38,37 @@ else
   bad "tsc 类型检查失败"
 fi
 
-step "3/6 单元测试（src 与 web/src 下全部 *.test.ts(x)）"
+step "3/6 单元测试（src、web/src 与 web-next/src 下全部 *.test.ts(x)）"
 TEST_FILES=()
 WEB_DOM_TEST_FILES=()
+WEB_NEXT_DOM_TEST_FILES=()
 while IFS= read -r -d '' f; do
   [ -f "$f" ] || continue
-  case "$f" in web/*dom-smoke.test.ts|web/*.test.tsx) WEB_DOM_TEST_FILES+=("$PWD/$f"); continue;; esac
+  case "$f" in
+    web/*dom-smoke.test.ts|web/*.test.tsx) WEB_DOM_TEST_FILES+=("$PWD/$f"); continue;;
+    web-next/*dom-smoke.test.ts|web-next/*.test.tsx) WEB_NEXT_DOM_TEST_FILES+=("$PWD/$f"); continue;;
+  esac
   TEST_FILES+=("$PWD/$f")
 done \
-  < <(git ls-files -zco --exclude-standard -- 'src/**/*.test.ts' 'src/*.test.ts' 'scripts/*.test.ts' 'web/src/**/*.test.ts' 'web/src/*.test.ts' 'web/src/**/*.test.tsx' 2>/dev/null)
+  < <(git ls-files -zco --exclude-standard -- 'src/**/*.test.ts' 'src/*.test.ts' 'scripts/*.test.ts' 'web/src/**/*.test.ts' 'web/src/*.test.ts' 'web/src/**/*.test.tsx' 'web/src/*.test.tsx' 'web-next/src/**/*.test.ts' 'web-next/src/*.test.ts' 'web-next/src/**/*.test.tsx' 'web-next/src/*.test.tsx' 2>/dev/null)
 
 web_dom_tests() {
   local f
-  for f in "${WEB_DOM_TEST_FILES[@]}"; do
-    (cd web && bun test --timeout 30000 "$f") >>"$VERIFY_TMP/test.log" 2>&1 || return 1
-  done
+  if [ "${#WEB_DOM_TEST_FILES[@]}" -gt 0 ]; then
+    for f in "${WEB_DOM_TEST_FILES[@]}"; do
+      (cd web && bun test --timeout 30000 "$f") >>"$VERIFY_TMP/test.log" 2>&1 || return 1
+    done
+  fi
+  if [ "${#WEB_NEXT_DOM_TEST_FILES[@]}" -gt 0 ]; then
+    for f in "${WEB_NEXT_DOM_TEST_FILES[@]}"; do
+      (cd web-next && bun test --timeout 30000 "$f") >>"$VERIFY_TMP/test.log" 2>&1 || return 1
+    done
+  fi
 }
 if [ "${#TEST_FILES[@]}" -eq 0 ]; then
   bad "找不到任何测试文件"
 elif bun test --timeout 30000 "${TEST_FILES[@]}" >"$VERIFY_TMP/test.log" 2>&1 \
-  && { [ "${#WEB_DOM_TEST_FILES[@]}" -eq 0 ] || web_dom_tests; }; then
+  && { [ "${#WEB_DOM_TEST_FILES[@]}" -eq 0 ] && [ "${#WEB_NEXT_DOM_TEST_FILES[@]}" -eq 0 ] || web_dom_tests; }; then
   ok "$(grep -oE '[0-9]+ pass' "$VERIFY_TMP/test.log" | paste -sd+ -) bun test"
 else
   awk '/^(::group::)?[^ #].*\.test\.tsx?:$/ { f = $0; sub(/^::group::/, "", f); sub(/:$/, "", f); next }
@@ -142,6 +153,12 @@ if bun scripts/build-web.ts >"$VERIFY_TMP/web.log" 2>&1; then
   if [ "$FIRST_N" -gt 1 ] && [ "$FIRST_GZ" -lt 90112 ]; then ok "首屏 JS ${FIRST_N} 个文件，gzip ${FIRST_GZ} B"; else bad "首屏 JS ${FIRST_N} 个文件 gzip ${FIRST_GZ} B：超过 88KB"; fi
   CSS_CHUNKS=$(ls web/dist | grep -c '^chunk-.*\.css$' || true)
   if [ "$CSS_CHUNKS" = 0 ]; then ok "dist 里没有 chunk-*.css（样式全在 main.css）"; else bad "dist 里有 ${CSS_CHUNKS} 个 chunk-*.css"; fi
+  if [ -f web-next/dist/index.html ] && [ -f web-next/dist/main.js ]; then
+    NEXT_CSS_CHUNKS=$(ls web-next/dist | grep -c '^chunk-.*\.css$' || true)
+    if [ "$NEXT_CSS_CHUNKS" = 0 ]; then ok "web-next bun build（/next 统一工作台产物齐备）"; else bad "web-next/dist 里有 ${NEXT_CSS_CHUNKS} 个 chunk-*.css"; fi
+  else
+    bad "web-next/dist 产物缺失"
+  fi
 else
   tail -15 "$VERIFY_TMP/web.log"
   bad "web bun build 失败"
@@ -151,6 +168,12 @@ if ./node_modules/.bin/tsc -p web/tsconfig.json --noEmit >"$VERIFY_TMP/web-tsc.l
 else
   head -20 "$VERIFY_TMP/web-tsc.log"
   bad "web 类型检查失败"
+fi
+if ./node_modules/.bin/tsc -p web-next/tsconfig.json --noEmit >"$VERIFY_TMP/web-next-tsc.log" 2>&1; then
+  ok "tsc -p web-next/tsconfig.json --noEmit"
+else
+  head -20 "$VERIFY_TMP/web-next-tsc.log"
+  bad "web-next 类型检查失败"
 fi
 if [ "$BOOT_OK" = 1 ]; then
   for ep in "" "?tab=today&item=x&view=chat" "index.html" "?tab=tasks&session=x"; do
@@ -164,7 +187,13 @@ if [ "$BOOT_OK" = 1 ]; then
   MAIN_ETAG=$(curl -sfI "http://127.0.0.1:$PORT/main.js" 2>/dev/null | grep -i '^etag:' | sed 's/^[^:]*: *//' | tr -d '\r')
   MAIN_304=$(curl -s -o /dev/null -w '%{http_code}' -H "If-None-Match: $MAIN_ETAG" "http://127.0.0.1:$PORT/main.js" 2>/dev/null)
   if [ -n "$MAIN_ETAG" ] && [ "$MAIN_304" = 304 ]; then ok "main.js no-cache + ETag 回 304"; else bad "main.js 校验器不对：ETag=${MAIN_ETAG:-无}，回 ${MAIN_304}"; fi
-  for ep in "tasks.js" "app.js" "legacy" "legacy/" "legacy/app.js" "legacy-banner.js" "next" "next/" "next/main.js" "public/style.css" "dist/main.js" "web/public/style.css"; do
+  for ep in "next" "next/" "next?tab=work&shell=ios"; do
+    if curl -sf "http://127.0.0.1:$PORT/$ep" 2>/dev/null | grep -q 'src="/next/main.js"'; then ok "/$ep 是 /next React 统一工作台壳"; else bad "/$ep 没回 /next 壳"; fi
+  done
+  for ep in "next/main.js" "next/boot.js" "next/main.css"; do
+    if curl -sf "http://127.0.0.1:$PORT/$ep" >/dev/null 2>&1; then ok "$ep"; else bad "$ep"; fi
+  done
+  for ep in "tasks.js" "app.js" "legacy" "legacy/" "legacy/app.js" "legacy-banner.js" "public/style.css" "dist/main.js" "web/public/style.css"; do
     CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/$ep")
     if [ "$CODE" = 404 ]; then ok "/$ep → 404"; else bad "/$ep 应该 404，实际 $CODE"; fi
   done

@@ -1,11 +1,11 @@
 {
   "ok": true,
-  "versionName": "4.15.0",
-  "build": 202612301,
+  "versionName": "4.16.0",
+  "build": 202701011,
   "arch": "x64",
   "minWindows": "10.0.19041",
-  "notes": "Ownward 4.15.0 Windows Desktop",
-  "downloadUrl": "https://github.com/whtis/ownward/releases/download/v4.15.0/Ownward-Windows-x64-Setup.exe",
-  "releaseUrl": "https://github.com/whtis/ownward/releases/tag/v4.15.0",
+  "notes": "Ownward 4.16.0 Windows Desktop",
+  "downloadUrl": "https://github.com/whtis/ownward/releases/download/v4.16.0/Ownward-Windows-x64-Setup.exe",
+  "releaseUrl": "https://github.com/whtis/ownward/releases/tag/v4.16.0",
   "sha256": ""
 }

@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "ownward-windows"
-version = "4.15.0"
+version = "4.16.0"
 dependencies = [
  "cookie",
  "getrandom 0.2.17",

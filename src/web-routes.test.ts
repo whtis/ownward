@@ -6,13 +6,14 @@ import { join } from "path";
 import { webStaticCache, webStaticEtag, webStaticRoute } from "./server.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ownward-web-routes-"));
-const dist = join(root, "dist"), pub = join(root, "public");
+const dist = join(root, "dist"), nextDist = join(root, "next-dist"), pub = join(root, "public");
 const PUBLIC_FILES = ["style.css", "i18n-en.js", "i18n.js", "icon.svg", "favicon.ico", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "manifest.webmanifest", "strategy.html"];
-mkdirSync(dist); mkdirSync(pub);
+mkdirSync(dist); mkdirSync(nextDist); mkdirSync(pub);
 for (const f of ["index.html", "main.js", "boot.js", "main.css", "chunk-abc123.js"]) writeFileSync(join(dist, f), f);
+for (const f of ["index.html", "main.js", "boot.js", "main.css", "chunk-next99.js"]) writeFileSync(join(nextDist, f), f);
 for (const f of PUBLIC_FILES) writeFileSync(join(pub, f), f);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
-const route = (p: string) => webStaticRoute(p, { distRoot: dist, publicRoot: pub });
+const route = (p: string) => webStaticRoute(p, { distRoot: dist, nextDistRoot: nextDist, publicRoot: pub });
 
 describe("webStaticRoute：/ 是前端", () => {
   test("/、/index.html 与 /library 回 dist/index.html（壳）", () => {
@@ -35,14 +36,29 @@ describe("webStaticRoute：/ 是前端", () => {
     expect(route("/extra.html")).toBeNull();
     for (const p of ["/tasks.js", "/app.js", "/board.css", "/nope.js", "/legacy-banner.js"]) expect(route(p)).toBeNull();
   });
-  test("dist 没建出来：/ 回 missing-dist，不假装有页面", () => {
-    expect(webStaticRoute("/", { distRoot: join(root, "no-dist"), publicRoot: pub })).toEqual({ kind: "missing-dist" });
+  test("dist 没建出来：/ 与 /next 回 missing-dist，不假装有页面", () => {
+    expect(webStaticRoute("/", { distRoot: join(root, "no-dist"), nextDistRoot: nextDist, publicRoot: pub })).toEqual({ kind: "missing-dist" });
+    expect(webStaticRoute("/next", { distRoot: dist, nextDistRoot: join(root, "no-next-dist"), publicRoot: pub })).toEqual({ kind: "missing-dist" });
+    expect(webStaticRoute("/next/", { distRoot: dist, nextDistRoot: join(root, "no-next-dist"), publicRoot: pub })).toEqual({ kind: "missing-dist" });
+  });
+  test("/next、/next/ 与 /next/library 回 nextDist/index.html（React 统一工作台壳），/next/* 单段资产从 nextDist 或 public 出", () => {
+    expect(route("/next")).toEqual({ kind: "file", file: join(nextDist, "index.html"), mime: "text/html; charset=utf-8", shell: true });
+    expect(route("/next/")).toEqual({ kind: "file", file: join(nextDist, "index.html"), mime: "text/html; charset=utf-8", shell: true });
+    expect(route("/next/library")).toEqual({ kind: "file", file: join(nextDist, "index.html"), mime: "text/html; charset=utf-8", shell: true });
+    expect(route("/next/library/")).toEqual({ kind: "file", file: join(nextDist, "index.html"), mime: "text/html; charset=utf-8", shell: true });
+    for (const f of ["main.js", "boot.js", "main.css", "chunk-next99.js"]) {
+      expect(route(`/next/${f}`)).toMatchObject({ kind: "file", file: join(nextDist, f) });
+    }
+    expect(route("/next/style.css")).toMatchObject({ kind: "file", file: join(pub, "style.css") });
+    writeFileSync(join(nextDist, "extra.html"), "x");
+    expect(route("/next/extra.html")).toBeNull();
+    expect(route("/next/index.html")).toBeNull();
   });
   test("旧 /legacy/ 已删：不再有页面、不再有资产", () => {
     for (const p of ["/legacy", "/legacy/", "/legacy/index.html", "/legacy/tasks.js", "/legacy/style.css"]) expect(route(p)).toBeNull();
   });
   test("穿越与多段路径一律不认", () => {
-    for (const p of ["/../web/index.html", "/.env.js", "/a/main.js", "/main.ts", "/public/style.css", "/dist/main.js", "/..%2fpackage.json", "/%2e%2e/x.js", "/next", "/next/", "/next/main.js"])
+    for (const p of ["/../web/index.html", "/.env.js", "/a/main.js", "/main.ts", "/public/style.css", "/dist/main.js", "/..%2fpackage.json", "/%2e%2e/x.js", "/next/../web/index.html", "/next/sub/main.js", "/next/.env.js"])
       expect(route(p)).toBeNull();
   });
 });

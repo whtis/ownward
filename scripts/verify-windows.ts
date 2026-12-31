@@ -73,7 +73,7 @@ const POSIX_ONLY_TESTS = new Set([
   "src/stage-config.test.ts",
 ]);
 
-function collectTests(): { serverTests: string[]; webDomTests: string[] } {
+function collectTests(): { serverTests: string[]; webDomTests: string[]; webNextDomTests: string[] } {
   const git = Bun.spawnSync(
     [
       "git",
@@ -87,12 +87,18 @@ function collectTests(): { serverTests: string[]; webDomTests: string[] } {
       "web/src/**/*.test.ts",
       "web/src/*.test.ts",
       "web/src/**/*.test.tsx",
+      "web/src/*.test.tsx",
+      "web-next/src/**/*.test.ts",
+      "web-next/src/*.test.ts",
+      "web-next/src/**/*.test.tsx",
+      "web-next/src/*.test.tsx",
     ],
     { cwd: ROOT, stdout: "pipe", stderr: "ignore" },
   );
   const raw = new TextDecoder().decode(git.stdout);
   const serverTests: string[] = [];
   const webDomTests: string[] = [];
+  const webNextDomTests: string[] = [];
   for (const rel of raw.split("\0").filter(Boolean)) {
     const posixRel = rel.replace(/\\/g, "/");
     if (process.platform === "win32" && POSIX_ONLY_TESTS.has(posixRel)) continue;
@@ -100,11 +106,13 @@ function collectTests(): { serverTests: string[]; webDomTests: string[] } {
     if (!existsSync(abs)) continue;
     if (/^web\/.*dom-smoke\.test\.ts$|^web\/.*\.test\.tsx$/.test(posixRel)) {
       webDomTests.push(abs);
+    } else if (/^web-next\/.*dom-smoke\.test\.ts$|^web-next\/.*\.test\.tsx$/.test(posixRel)) {
+      webNextDomTests.push(abs);
     } else {
       serverTests.push(abs);
     }
   }
-  return { serverTests, webDomTests };
+  return { serverTests, webDomTests, webNextDomTests };
 }
 
 async function main() {
@@ -113,6 +121,9 @@ async function main() {
   const tscJs = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 
   try {
+    if (!existsSync(tscJs) || !existsSync(join(ROOT, "node_modules", "@preact", "signals-react", "package.json"))) {
+      Bun.spawnSync([bunBin, "install"], { cwd: ROOT, env, stdout: "ignore", stderr: "ignore" });
+    }
     step("1/6 TS 语法与打包检查");
     const buildDir = join(verifyTmp, "build");
     const buildRes = Bun.spawnSync(
@@ -138,9 +149,15 @@ async function main() {
       console.error(new TextDecoder().decode(webTsc.stdout).split("\n").slice(0, 20).join("\n"));
       bad("web tsconfig 类型检查失败");
     }
+    const webNextTsc = Bun.spawnSync([bunBin, tscJs, "-p", "web-next/tsconfig.json", "--noEmit"], { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" });
+    if (webNextTsc.exitCode === 0) ok("tsc -p web-next/tsconfig.json --noEmit");
+    else {
+      console.error(new TextDecoder().decode(webNextTsc.stdout).split("\n").slice(0, 20).join("\n"));
+      bad("web-next tsconfig 类型检查失败");
+    }
 
     step("3/6 单元测试（跨平台服务端 + Web 单测与 DOM 冒烟）");
-    const { serverTests, webDomTests } = collectTests();
+    const { serverTests, webDomTests, webNextDomTests } = collectTests();
     if (!serverTests.length) {
       bad("未找到服务端测试文件");
     } else {
@@ -175,7 +192,21 @@ async function main() {
             break;
           }
         }
-        if (domOk) ok(`bun test (${serverTests.length} files + ${webDomTests.length} DOM suites)`);
+        for (const domTest of webNextDomTests) {
+          if (!domOk) break;
+          const dom = Bun.spawnSync([bunBin, "test", "--timeout", "30000", domTest], {
+            cwd: join(ROOT, "web-next"),
+            env,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          if (dom.exitCode !== 0) {
+            console.error(`web-next DOM test failed: ${domTest}\n${new TextDecoder().decode(dom.stderr).slice(-1200)}`);
+            domOk = false;
+            break;
+          }
+        }
+        if (domOk) ok(`bun test (${serverTests.length} files + ${webDomTests.length + webNextDomTests.length} DOM suites)`);
         else bad("Web DOM 冒烟单测失败");
       }
     }
@@ -241,6 +272,9 @@ async function main() {
         const shellHtml = await (await fetch(`http://127.0.0.1:${port}/`)).text();
         if (shellHtml.includes('src="/main.js"')) ok("/ 返回前端壳");
         else bad("/ 未返回前端壳");
+        const nextHtml = await (await fetch(`http://127.0.0.1:${port}/next`)).text();
+        if (nextHtml.includes('src="/next/main.js"')) ok("/next 返回 React 统一工作台壳");
+        else bad("/next 未返回 React 统一工作台壳");
       }
     } finally {
       try { daemon.kill(); } catch {}

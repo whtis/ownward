@@ -693,9 +693,47 @@ impl Workbench {
     pub fn allows(&self, label: &str, key: &str, url: &Url) -> bool {
         self.label == label
             && self.key == key
-            && matches!(url.path(), "/" | "/index.html")
+            && is_workbench_path(url.path())
             && same_origin(url.as_str(), &self.origin)
     }
+}
+
+pub const WORKBENCH_PATHS_JS: &str = "['/', '/index.html', '/library', '/library/', '/notes', '/notes/', '/next', '/next/', '/next/library', '/next/library/', '/next/notes', '/next/notes/']";
+
+pub fn is_workbench_path(path: &str) -> bool {
+    matches!(
+        path,
+        "" | "/"
+            | "/index.html"
+            | "/library"
+            | "/library/"
+            | "/notes"
+            | "/notes/"
+            | "/next"
+            | "/next/"
+            | "/next/library"
+            | "/next/library/"
+            | "/next/notes"
+            | "/next/notes/"
+    )
+}
+
+pub fn adapt_route_for_current_path(route: &str, current_path: &str) -> String {
+    if current_path == "/next" || current_path.starts_with("/next/") {
+        if let Some(rest) = route.strip_prefix("/?") {
+            return format!("/next?{rest}");
+        }
+        if route == "/library" || route.starts_with("/library?") {
+            return format!("/next{route}");
+        }
+        if route == "/notes" {
+            return "/next/library".to_string();
+        }
+        if let Some(rest) = route.strip_prefix("/notes?") {
+            return format!("/next/library?{rest}");
+        }
+    }
+    route.to_string()
 }
 
 pub fn action_allowed(panel: bool, action: &str) -> bool {
@@ -729,8 +767,9 @@ pub fn build_desktop_init_script(
         format!("location.protocol + '//' + location.host + location.pathname === '{PANEL_ORIGIN}/connection.html'")
     } else {
         format!(
-            "location.origin === {} && ['/', '/index.html'].includes(location.pathname)",
-            initial_state["serverOrigin"]
+            "location.origin === {} && {}.includes(location.pathname)",
+            initial_state["serverOrigin"],
+            WORKBENCH_PATHS_JS
         )
     };
     let key = serde_json::json!(key);
@@ -1123,10 +1162,27 @@ mod tests {
         let current = Workbench::new(&cfg, 4517).unwrap();
         let here = Url::parse("https://device.example/?tab=settings").unwrap();
         assert!(current.allows(&current.label, &current.key, &here));
+        for allowed in [
+            "https://device.example/library?tab=shares",
+            "https://device.example/next?tab=work",
+            "https://device.example/next/library?tab=files",
+        ] {
+            assert!(current.allows(&current.label, &current.key, &Url::parse(allowed).unwrap()));
+        }
+        assert_eq!(
+            adapt_route_for_current_path("/?tab=settings", "/next"),
+            "/next?tab=settings"
+        );
+        assert_eq!(
+            adapt_route_for_current_path("/library?tab=shares", "/next/library"),
+            "/next/library?tab=shares"
+        );
         assert!(!current.allows("other-window", &current.key, &here));
         assert!(!current.allows(&current.label, "", &here));
         for url in [
             "https://device.example/api/providers/draft-model-page",
+            "https://device.example/share/link/test",
+            "https://device.example/next/other",
             "https://other.example/",
             "https://device.example:8443/",
             "http://tauri.localhost/connection.html",

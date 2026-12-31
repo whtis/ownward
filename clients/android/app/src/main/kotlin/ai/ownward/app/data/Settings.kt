@@ -434,6 +434,7 @@ class Settings internal constructor(private val dataStore: DataStore<Preferences
     private val keyDismissedUpdateCode = intPreferencesKey("dismissed_update_code")
     private val keyPromptedUpdateCode = intPreferencesKey("prompted_update_code")
     private val keyAutoDownloadWifi = booleanPreferencesKey("auto_download_wifi")
+    private val keyUseUnifiedNext = booleanPreferencesKey("use_unified_next_workbench")
 
     private fun tokenKey(profileId: String) = stringPreferencesKey("profile_token_$profileId")
 
@@ -504,6 +505,10 @@ class Settings internal constructor(private val dataStore: DataStore<Preferences
 
     val topLevelRoot: Flow<String> = dataStore.data
         .map { p -> normalizeTopLevelRoot(p[keyTopLevelRoot]) }
+        .distinctUntilChanged()
+
+    val useUnifiedNextWorkbench: Flow<Boolean> = dataStore.data
+        .map { p -> p[keyUseUnifiedNext] ?: false }
         .distinctUntilChanged()
 
     val updatePrefs: Flow<UpdatePrefs> = dataStore.data
@@ -638,5 +643,9 @@ class Settings internal constructor(private val dataStore: DataStore<Preferences
 
     suspend fun saveAutoDownloadWifi(enabled: Boolean) {
         dataStore.edit { p -> p[keyAutoDownloadWifi] = enabled }
+    }
+
+    suspend fun setUseUnifiedNextWorkbench(enabled: Boolean) {
+        dataStore.edit { p -> p[keyUseUnifiedNext] = enabled }
     }
 }

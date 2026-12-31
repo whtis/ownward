@@ -416,6 +416,16 @@ function Editor() {
     if (next === text.value) { toast(t("没对上这条待办，切到编辑模式改吧"), "bad"); box.checked = !box.checked; return; }
     setText(next);
   };
+  const onViewChangeRef = useRef(onViewChange);
+  onViewChangeRef.current = onViewChange;
+  useEffect(() => {
+    if (!reading) return;
+    const box = viewRef.current;
+    if (!box) return;
+    const onNativeChange = (e: Event) => onViewChangeRef.current(e);
+    box.addEventListener("change", onNativeChange);
+    return () => box.removeEventListener("change", onNativeChange);
+  }, [reading]);
   const applyEdit = (ta: HTMLTextAreaElement, edit: Exclude<TextEdit, { noop: true }>) => {
     ta.setSelectionRange(edit.from, edit.to);
     let done = false;
@@ -521,7 +531,7 @@ function Editor() {
         </div>
       )}
       {reading ? (
-        <div class="nt-view" ref={viewRef} onScroll={onScroll} onClick={onViewClick} onChange={onViewChange}>
+        <div class="nt-view" ref={viewRef} onScroll={onScroll} onClick={onViewClick}>
           <div class="nt-paper">
             {/* html 由 ntRender 产出：先 esc 全文再组装，链接只放行 http(s) 与 daemon 自己的笔记 / 图片地址 */}
             <article class="nt-doc" dangerouslySetInnerHTML={{ __html: html }} />

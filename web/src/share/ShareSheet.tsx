@@ -36,6 +36,13 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
   const [redactOn, setRedact] = useState(true);
   const [preview, setImg] = useState<{ key: string; blob: Blob; url: string } | null>(null), [err, setErr] = useState(""), [canShare, setCanShare] = useState(false);
   const seq = useRef(0), dlg = useRef<HTMLDivElement>(null);
+  const objectUrlRef = useRef(""), aliveRef = useRef(true);
+  const revokeCurrentUrl = () => {
+    if (objectUrlRef.current) {
+      try { URL.revokeObjectURL(objectUrlRef.current); } catch { /* ignore */ }
+      objectUrlRef.current = "";
+    }
+  };
 
   const messages = useMemo(() => usePreset && preset ? preset : toCard(list, picked), [usePreset, preset, list, picked]);
   // 只在没有编辑过时跟随选区。手动清空也要保留。
@@ -44,7 +51,7 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
   // 重画期间不能导出上一版，尤其是切回划选或重新打开脱敏时。
   const img = preview?.key === key ? preview : null;
   useEffect(() => {
-    if (!messages.length) { setImg(null); setErr(""); return; }
+    if (!messages.length) { revokeCurrentUrl(); setImg(null); setErr(""); return; }
     const mine = ++seq.current;
     const timer = setTimeout(() => {
       let canvas: HTMLCanvasElement;
@@ -52,16 +59,23 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
         canvas = renderCard({ theme, format, redact: redactOn, title, project: ctx.project, provider: ctx.provider, messages, date: new Date().toLocaleDateString(lang === "en" ? "en-US" : "zh-CN", { year: "numeric", month: "short", day: "numeric" }) });
       } catch (e) { setErr(t("没画出来：{0}", String((e as Error)?.message || e))); return; }
       canvas.toBlob((blob) => {
-        if (mine !== seq.current) return;
+        if (!aliveRef.current || mine !== seq.current) return;
         if (!blob) { setErr(t("浏览器没把画布转成图片")); return; }
         setErr("");
-        setImg((old) => { if (old) URL.revokeObjectURL(old.url); return { key, blob, url: URL.createObjectURL(blob) }; });
+        revokeCurrentUrl();
+        const nextUrl = URL.createObjectURL(blob);
+        objectUrlRef.current = nextUrl;
+        setImg({ key, blob, url: nextUrl });
         try { setCanShare(typeof navigator.canShare === "function" && navigator.canShare({ files: [new File([blob], fileName(), { type: "image/png" })] })); } catch { setCanShare(false); }
       }, "image/png");
     }, 200);
     return () => clearTimeout(timer);
   }, [key]);
-  useEffect(() => () => { setImg((old) => { if (old) URL.revokeObjectURL(old.url); return null; }); }, []);
+  useEffect(() => () => {
+    aliveRef.current = false;
+    seq.current++;
+    revokeCurrentUrl();
+  }, []);
   useEffect(() => {
     dlg.current?.focus({ preventScroll: true });
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } };

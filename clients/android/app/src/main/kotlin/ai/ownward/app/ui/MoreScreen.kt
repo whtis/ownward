@@ -29,6 +29,9 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.RssFeed
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Web
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,6 +63,7 @@ fun MoreScreen(
     val updateState by app.updater.state.collectAsState()
     val updateDot = updateState.showMoreBadge
     val registry by app.settings.registry.collectAsState(initial = ServerRegistrySnapshot())
+    val scope = rememberCoroutineScope()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -85,6 +89,22 @@ fun MoreScreen(
                         state = updateState,
                         onOpen = { app.updater.openSheet() },
                         onDismiss = { app.updater.dismissCurrent() },
+                    )
+                }
+            }
+            item(key = "unified-next-card") {
+                MoreGroup {
+                    MoreEntryRow(
+                        icon = Icons.Outlined.Web,
+                        title = tr("体验新版统一工作台（/next）", "Try Unified Next Workbench (/next)"),
+                        sub = tr(
+                            "直连主机标准 React 五端统一界面，顶部可随时一键切回旧原生版",
+                            "Live React unified UI from your host; switch back to native UI anytime",
+                        ),
+                        dot = true,
+                        onClick = {
+                            scope.launch { app.settings.setUseUnifiedNextWorkbench(true) }
+                        },
                     )
                 }
             }

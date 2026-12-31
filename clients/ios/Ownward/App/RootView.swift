@@ -92,14 +92,133 @@ struct MainShell: View {
         return out
     }
 
+    @State private var pendingNextWebPath: String?
+
+    private static func nextWebPath(for route: Route) -> String? {
+        func enc(_ s: String) -> String {
+            s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)?
+                .replacingOccurrences(of: "&", with: "%26")
+                .replacingOccurrences(of: "=", with: "%3D")
+                .replacingOccurrences(of: "+", with: "%2B") ?? s
+        }
+        switch route {
+        case .task(let id), .item(id: let id, view: _), .decision(taskId: let id, requestId: _):
+            return "/next?tab=work&item=\(enc(id))"
+        case .taskThread(id: let id, thread: _):
+            return "/next?tab=work&item=\(enc(id))"
+        case .assistant(let focus):
+            if let focus, !focus.isEmpty {
+                let item = focus.hasPrefix("as:") ? focus : "as:\(focus)"
+                return "/next?tab=work&item=\(enc(item))"
+            }
+            return "/next?tab=work&item=assistant"
+        case .today:
+            return "/next?tab=today"
+        case .todayDraft(let jobId, let date):
+            return "/next?tab=today&draft=\(enc("\(jobId):\(date)"))"
+        case .notes:
+            return "/next/library"
+        case .noteDetail(let p):
+            return "/next/library?path=\(enc(p))"
+        case .roles:
+            return "/next?tab=roles"
+        case .roleHub(let id):
+            return "/next?tab=roles&item=\(enc("role:\(id)"))"
+        case .settings:
+            return "/next?tab=settings"
+        case .sources:
+            return "/next?tab=plugins&item=sources"
+        default:
+            return nil
+        }
+    }
+
     var body: some View {
-        tabShell
-            .modifier(UpdateShellOverlay(
-                client: client,
-                isAtTopLevel: isAtTopLevel,
-                hasVisibleApprovals: !visibleApprovals.isEmpty,
-                hasOpenModal: showApprovalSheet || showNew
-            ))
+        Group {
+            if settings.useUnifiedNextWorkbench {
+                UnifiedNextWorkbenchView(
+                    client: client,
+                    profileId: settings.config.profileId,
+                    pendingWebPath: pendingNextWebPath,
+                    onConsumedPendingWebPath: { pendingNextWebPath = nil },
+                    onExitToLegacy: { target in
+                        settings.setUnifiedNextWorkbench(false)
+                        applyLegacyExit(target)
+                    }
+                )
+            } else {
+                tabShell
+            }
+        }
+        .onChange(of: links.pending, initial: true) { _, route in
+            guard let route else { return }
+            links.pending = nil
+            if settings.useUnifiedNextWorkbench, let wp = Self.nextWebPath(for: route) {
+                pendingNextWebPath = wp
+            } else {
+                if settings.useUnifiedNextWorkbench {
+                    settings.setUnifiedNextWorkbench(false)
+                }
+                open(route)
+            }
+        }
+        .modifier(UpdateShellOverlay(
+            client: client,
+            isAtTopLevel: !settings.useUnifiedNextWorkbench && isAtTopLevel,
+            hasVisibleApprovals: !visibleApprovals.isEmpty,
+            hasOpenModal: showApprovalSheet || showNew
+        ))
+    }
+
+    private func applyLegacyExit(_ target: UnifiedExitTarget) {
+        let item = target.item ?? ""
+        switch target.tab {
+        case "today":
+            tab = .today
+            todayPath = []
+        case "roles":
+            tab = .more
+            if item.hasPrefix("role:") {
+                let rid = String(item.dropFirst(5))
+                morePath = rid.isEmpty || rid == "+new" ? [.roles] : [.roles, .roleHub(rid)]
+            } else {
+                morePath = [.roles]
+            }
+        case "notes":
+            tab = .more
+            if let notePath = target.path, !notePath.isEmpty {
+                morePath = [.notes, .noteDetail(notePath)]
+            } else {
+                morePath = [.notes]
+            }
+        case "settings":
+            tab = .more
+            morePath = [.settings]
+        case "plugins":
+            tab = .more
+            morePath = item == "sources" ? [.sources] : []
+        case "more":
+            tab = .more
+            morePath = []
+        default:
+            if item.hasPrefix("role:") {
+                let rid = String(item.dropFirst(5))
+                tab = .more
+                morePath = rid.isEmpty || rid == "+new" ? [.roles] : [.roles, .roleHub(rid)]
+            } else if item == "roles" {
+                tab = .more
+                morePath = [.roles]
+            } else if item.hasPrefix("as:") {
+                tab = .assistant
+                assistantPath = [.assistant(focus: String(item.dropFirst(3)))]
+            } else if !item.isEmpty && item != "assistant" && !item.hasPrefix("new:") && !item.hasPrefix("pr:") {
+                tab = .work
+                workPath = [.task(item)]
+            } else {
+                tab = .assistant
+                assistantPath = []
+            }
+        }
     }
 
     private func refreshWorkBadge() async -> Duration {
@@ -219,11 +338,6 @@ struct MainShell: View {
             guard let r = settings.routeAfterRebuild else { return }
             settings.routeAfterRebuild = nil
             open(r)
-        }
-        .onChange(of: links.pending, initial: true) { _, route in
-            guard let route else { return }
-            links.pending = nil
-            open(route)
         }
         .environment(approvalCenter)
     }

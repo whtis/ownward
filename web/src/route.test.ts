@@ -118,6 +118,9 @@ describe("W4：笔记 path / 方案论证 vet", () => {
     expect(routeToUrl(sh, "/")).toBe("/library?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv");
     expect(routeToPathname(parseRoute("?tab=work"), "/library")).toBe("/");
     expect(routeToPathname(parseRoute("?tab=today"), "/notes")).toBe("/");
+    expect(routeToPathname(sh, "/next")).toBe("/next/library");
+    expect(routeToPathname(parseRoute("?tab=work"), "/next/library")).toBe("/next");
+    expect(parseRoute("", "/next/library")).toMatchObject({ tab: "notes", path: null });
     expect(mergeRoute(sh, { libraryTab: null }).libraryTab).toBeUndefined();
     expect(mergeRoute(parseRoute("?tab=notes&path=a.md"), { libraryTab: "shares", shareId: "tok123" })).toMatchObject({ tab: "notes", libraryTab: "shares", shareId: "tok123", path: null });
   });

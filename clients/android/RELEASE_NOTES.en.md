@@ -1,9 +1,9 @@
-# Ownward for Android 4.15.0
+# Ownward for Android 4.16.0
 
-Build 202612301.
+Build 202701011.
 
-- Toggle Codex default Fast directly beside the model picker in Main chat, new drafts, role chats, and Codex tasks, and choose whether a forked Codex chat keeps its parent service tier.
-- Require fresh credentials when changing host addresses, isolate pairing storage, and prewarm WebView off the main thread for smoother first opens on low-memory devices.
-- Support opt-in host-served pages for draft Codex model comparison, quota guides, model capabilities, and session fork rules when enabled in Settings → Labs on the host.
+- Switch straight into the next-generation React 19 unified workbench (`/next`) from the More tab with HttpOnly session cookie handoff (no URL tokens), giving full V4 feature parity and instant one-tap return to the legacy native UI.
+- Add native container support for same-origin Library share preview subframes, authenticated downloads and `FileProvider` exports, camera capture and MIME-validated file uploads, back-button overlay dismissal, continuous approval notifications while in `/next`, and first-screen native fallback & timeout recovery.
+- Retain all native conversation features including composer default Fast toggling, Codex fork tier inheritance, and isolated pairing storage.
 
-Use Ownward 4.15.0 or later on the host for fork tier inheritance and shared guide pages.
+Use Ownward 4.16.0 or later on the host for `/next` unified workbench support.

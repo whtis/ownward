@@ -113,6 +113,7 @@ fun SettingsScreen(
         else -> null
     }
     val aboutError = updateState.phase is UpdatePhase.Failed
+    val useUnifiedNext by app.settings.useUnifiedNextWorkbench.collectAsState(initial = false)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     // 时间显示按服务端时区（/api/state.timezone），不按手机本地：这里写明是哪个
@@ -239,6 +240,31 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
+
+            Spacer(Modifier.height(24.dp))
+            SectionHeader(tr("界面模式", "Workbench Mode"))
+            Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(tr("新版统一工作台（/next）", "Unified Next Workbench (/next)"), style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            tr("开启后直连主机 React 统一界面，顶部可一键切回旧原生版", "Use host-served React unified UI; switch back anytime"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(
+                        checked = useUnifiedNext,
+                        onCheckedChange = { enabled ->
+                            scope.launch { app.settings.setUseUnifiedNextWorkbench(enabled) }
+                        },
+                    )
+                }
+            }
 
             Spacer(Modifier.height(24.dp))
             // 界面语言：跟随系统 / 中文 / English。换了就重启 App（ui/Lang.kt：顶层文案只在进程启动时求值）

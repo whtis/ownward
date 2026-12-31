@@ -1,5 +1,5 @@
 import type { MouseEventHandler } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import type { AutomationCalendarEntry, AutomationCalendarIssue, AutomationCalendarOverview, AutomationRuleView } from "./types.ts";
 import { safeUrl } from "../conversation/md.ts";
@@ -71,16 +71,22 @@ export function CalendarDetail({ entry, issue, data, onClose, onReload, onEdit }
       toast(t("删除失败"), "bad");
     } finally { setBusy(false); }
   }
+  const histReqRef = useRef(0);
+  useEffect(() => () => { histReqRef.current++; }, []);
   async function loadHistory(id: string) {
     if (history !== null || histLoading) return;
+    const reqSeq = ++histReqRef.current;
     setHistLoading(true);
     try {
       const res = await getJSON<{ ok?: boolean; shift?: { recentRuns?: ShiftRunHistoryItem[] } }>(`/api/shifts/${encodeURIComponent(id)}`);
+      if (reqSeq !== histReqRef.current || rule?.id !== id) return;
       const list = Array.isArray(res?.shift?.recentRuns) ? [...res.shift.recentRuns].reverse() : [];
       setHistory(list);
     } catch {
-      setHistory([]);
-    } finally { setHistLoading(false); }
+      if (reqSeq === histReqRef.current && rule?.id === id) setHistory([]);
+    } finally {
+      if (reqSeq === histReqRef.current) setHistLoading(false);
+    }
   }
 
   return <aside class="nx-cal-detail" tabIndex={-1} aria-label={t("定时任务详情")}>

@@ -100,9 +100,69 @@ function Control({ f, id }: { f: Field; id: string }) {
   }
   if (isChipField(f, v)) return <ChipsInput f={f} id={id} value={(v as string[] | undefined) || []} />;
   if (f.type === "array" || f.type === "object") return <ListInput id={id} pointer={f.pointer} value={v} disabled={off || (!!f.metadata?.sensitive && draft.value.get(f.pointer)?.op === "remove")} change={(value) => put(f.pointer, value)} />;
+  if (f.type === "number") return <NumberFieldInput f={f} id={id} value={v} disabled={off} />;
   return (
-    <input id={id} class="nx-set-input" type="text" inputMode={f.type === "number" ? "decimal" : undefined} disabled={off} spellcheck={false} value={v === undefined || v === null ? "" : String(v)}
-      onChange={(e) => { const r = parseInput(f.type === "number" ? "number" : "string", (e.currentTarget as HTMLInputElement).value); if (r.ok) put(f.pointer, r.value); else setLocalIssue(f.pointer, r.error); }} />
+    <input id={id} class="nx-set-input" type="text" disabled={off} spellcheck={false} value={v === undefined || v === null ? "" : String(v)}
+      onChange={(e) => { const r = parseInput("string", (e.currentTarget as HTMLInputElement).value); if (r.ok) put(f.pointer, r.value); else setLocalIssue(f.pointer, r.error); }} />
+  );
+}
+
+function NumberFieldInput({ f, id, value, disabled }: { f: Field; id: string; value: unknown; disabled: boolean }) {
+  const external = value === undefined || value === null ? "" : String(value);
+  const [editing, setEditing] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const externalRef = useRef(external);
+  externalRef.current = external;
+  const pointerRef = useRef(f.pointer);
+  pointerRef.current = f.pointer;
+  const prevExternal = useRef(external);
+  useEffect(() => {
+    if (prevExternal.current !== external) {
+      prevExternal.current = external;
+      setEditing((cur) => (cur !== null && cur.trim() !== "" && String(Number(cur.trim())) === external ? cur : null));
+    }
+  }, [external]);
+  const commit = (raw: string, el?: HTMLInputElement | null) => {
+    const r = parseInput("number", raw);
+    if (r.ok) put(pointerRef.current, r.value);
+    else {
+      setLocalIssue(pointerRef.current, r.error);
+      if (el) el.value = externalRef.current;
+    }
+    setEditing(null);
+  };
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const onNativeChange = () => commit(el.value, el);
+    el.addEventListener("change", onNativeChange);
+    return () => el.removeEventListener("change", onNativeChange);
+  }, []);
+  return (
+    <input
+      ref={inputRef}
+      id={id}
+      class="nx-set-input"
+      type="text"
+      inputMode="decimal"
+      disabled={disabled}
+      spellcheck={false}
+      value={editing ?? external}
+      onInput={(e) => {
+        const raw = (e.currentTarget as HTMLInputElement).value;
+        setEditing(raw);
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed === "-" || trimmed === "." || trimmed === "-." || /\.$/.test(trimmed)) return;
+        const r = parseInput("number", trimmed);
+        if (r.ok) put(f.pointer, r.value);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.isComposing && editing !== null) commit(editing, e.currentTarget as HTMLInputElement);
+      }}
+      onBlur={(e) => {
+        if (editing !== null) commit((e.currentTarget as HTMLInputElement).value, e.currentTarget as HTMLInputElement);
+      }}
+    />
   );
 }
 /** 字符串数组：芯片编辑器（W8-B3）。回车 / 失焦把输入框里的字加成一项，粘贴多行整段按行拆开；不按逗号拆（glob、带逗号的值是一项），不去重。

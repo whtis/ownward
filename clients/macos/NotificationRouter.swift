@@ -75,19 +75,27 @@ enum NotificationRouteResolver {
         }
     }
 
-    /// 校验并规范化站内相对路径（只允许 `/?...` 或 `?tab=...`；拒绝协议相对 `//`、换行与外部域名）
+    static let allowedRoutePaths: Set<String> = [
+        "/", "/index.html", "/library", "/notes", "/next", "/next/library", "/next/notes"
+    ]
+
+    /// 校验并规范化站内相对路径（允许 `/?...`、`?tab=...`、`/library?...`、`/next?...`、`/next/library?...`；拒绝协议相对 `//`、换行与外部域名）
     static func normalizeInternalRoute(_ raw: String?) -> String? {
         guard let raw else { return nil }
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
         if s.hasPrefix("?") { s = "/" + s }
-        guard s.hasPrefix("/?"), !s.hasPrefix("//") else { return nil }
+        guard s.hasPrefix("/"), !s.hasPrefix("//") else { return nil }
         if s.contains("\n") || s.contains("\r") || s.contains("\0") { return nil }
         guard let comps = URLComponents(string: "http://ownward.local" + s),
-              comps.host == "ownward.local",
-              comps.path == "/" || comps.path == "/index.html",
-              let q = comps.percentEncodedQuery, !q.isEmpty else { return nil }
-        return "/?\(q)"
+              comps.host == "ownward.local" else { return nil }
+        let normPath = comps.path == "/index.html" ? "/" : (comps.path.count > 1 && comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path)
+        guard allowedRoutePaths.contains(normPath) else { return nil }
+        let isBareLibrary = normPath == "/library" || normPath == "/notes" || normPath == "/next/library" || normPath == "/next/notes"
+        if let q = comps.percentEncodedQuery, !q.isEmpty {
+            return "\(normPath)?\(q)"
+        }
+        return isBareLibrary ? normPath : nil
     }
 
     static func taskRoute(_ id: String) -> String {
@@ -141,6 +149,16 @@ enum NotificationRouteResolver {
             let taskId = String(decodedPath[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !taskId.isEmpty else { return nil }
             return taskRoute(taskId)
+        case "library", "shares":
+            var items = comps?.queryItems ?? []
+            if host == "shares" {
+                items.removeAll { $0.name == "tab" }
+                items.insert(URLQueryItem(name: "tab", value: "shares"), at: 0)
+            } else if !items.contains(where: { $0.name == "tab" }) {
+                items.insert(URLQueryItem(name: "tab", value: "notes"), at: 0)
+            }
+            let encoded = items.map { "\(encodeQueryValue($0.name))=\(encodeQueryValue($0.value ?? ""))" }.joined(separator: "&")
+            return "/library?\(encoded)"
         case "work", "roles", "notes", "plugins", "settings":
             var items = [URLQueryItem(name: "tab", value: host)]
             for q in comps?.queryItems ?? [] where q.name != "tab" {
@@ -162,7 +180,8 @@ enum NotificationRouteResolver {
     /// 从工作台 http(s) URL 提取站内相对路由（含同源、localhost/127.0.0.1/::1 与旧 session= 兼容）
     static func extractWorkbenchRoute(from url: URL, baseURL: URL = Config.base) -> String? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
-        guard url.path.isEmpty || url.path == "/" || url.path == "/index.html" else { return nil }
+        let normPath = url.path.isEmpty || url.path == "/index.html" ? "/" : (url.path.count > 1 && url.path.hasSuffix("/") ? String(url.path.dropLast()) : url.path)
+        guard allowedRoutePaths.contains(normPath) else { return nil }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = comps.queryItems, !items.isEmpty else { return nil }
         let keys = Set(items.map(\.name))

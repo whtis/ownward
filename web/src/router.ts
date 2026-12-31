@@ -64,7 +64,7 @@ export function navigateToPath(path: string, opts: { replace?: boolean; via?: st
   const qIdx = raw.indexOf("?");
   const rawPathname = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
   const search = qIdx >= 0 ? raw.slice(qIdx) : "";
-  const normPathname = rawPathname.replace(/\/+$/, "") || "/";
+  const normPathname = (rawPathname.replace(/\/+$/, "") || "/").replace(/^\/next(?=\/|$)/, "") || "/";
   if (!search && normPathname !== "/library" && normPathname !== "/notes") return false;
   let next = parseRoute(search, rawPathname || "/");
   if (!search && normPathname === "/library") next = applyPreferredLibTab(next);
@@ -115,7 +115,7 @@ function applyPreferredLibTab(r: Route): Route {
 }
 
 function syncLocation() {
-  const norm = location.pathname.replace(/\/+$/, "") || "/";
+  const norm = (location.pathname.replace(/\/+$/, "") || "/").replace(/^\/next(?=\/|$)/, "") || "/";
   let next = parseRoute(location.search, location.pathname);
   if (norm === "/library" && !location.search) next = applyPreferredLibTab(next);
   route.value = next;

@@ -937,6 +937,12 @@ class OwnwardClient(
 
     suspend fun skipReportDraft(jobId: String, date: String): ReportDraftActionResponse =
         post("/api/report-drafts/" + jobId.urlEnc() + "/" + date.urlEnc() + "/skip", buildJsonObject {})
+
+    internal suspend fun authenticateUnifiedNext(english: Boolean): UnifiedHandshakeSession = withContext(Dispatchers.IO) {
+        val callReady = synchronized(callsLock) { !closed }
+        check(callReady) { tr("连接已关闭", "Connection closed") }
+        UnifiedNextHandshake.authenticate(baseUrl, token, english, directHttp)
+    }
 }
 
 fun larkSendBody(chatId: String, text: String): JsonObject = buildJsonObject { put("chat_id", chatId); put("text", text) }

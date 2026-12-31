@@ -432,7 +432,13 @@ struct ConnectionLogicTests {
                 assertEq(mgr.activeProfile?.id, profileA.id, "deleting inactive device keeps A connected")
 
                 assertTrue(Config.isWorkbench(Config.url("/?tab=work")), "workbench bridge available")
+                assertTrue(Config.isWorkbench(Config.url("/library?tab=shares")), "workbench bridge available on /library")
+                assertTrue(Config.isWorkbench(Config.url("/next?tab=work")), "workbench bridge available on /next")
+                assertTrue(Config.isWorkbench(Config.url("/next/library?tab=files")), "workbench bridge available on /next/library")
+                assertEq(Config.adaptRoute("/?tab=settings", forCurrent: Config.url("/next?tab=work")), "/next?tab=settings", "adaptRoute keeps /next prefix")
+                assertEq(Config.adaptRoute("/library?tab=shares", forCurrent: Config.url("/next")), "/next/library?tab=shares", "adaptRoute maps /library to /next/library")
                 assertTrue(!Config.isWorkbench(Config.url("/share/link/test")), "no bridge on shared content")
+                assertTrue(!Config.isWorkbench(Config.url("/next/other")), "no bridge on unknown /next subpath")
                 assertTrue(!Config.isWorkbench(URL(string: mockURLB)!), "no bridge on another port")
 
                 // 同 IP 换端口也必须重新配对。拒绝跳转、伪登录页、错误握手与不可用的钥匙串。

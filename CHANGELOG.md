@@ -2,6 +2,13 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.16.0] — 2027-01-01
+
+- **Try the next-generation React 19 unified workbench at `/next`** alongside the existing `/` Preact workbench across Web, macOS, Windows, iOS, and Android. Run the full V4 workbench—resizable 248px WideSidebar and 56px SlimRail, multi-select batch actions, Collaboration Rooms, Today Session Board & Calendar, Roles, Library (`/next/library`), Plugins, and full Settings—on standard React 19 (`react@19.3.1` + `@preact/signals-react`) with instant one-tap switching back to `/` or the legacy native mobile UI while keeping `/` under its 80 KB bundle budget.
+- **Switch seamlessly between native UI and `/next` inside iOS and Android apps** via `POST /api/auth/session` (Bearer-to-HttpOnly session cookie exchange without URL tokens), complete with same-origin Library share preview subframes, authenticated file downloads and native `UIActivityViewController` / `FileProvider` exports, camera capture and MIME-validated file uploads, first-screen native fallback & timeout recovery, deep-link routing, and Android back-button overlay dismissal.
+- **Extend macOS and Windows native desktop bridges to `/next` and `/library`** with strict workbench path allowlists, mode-preserving notification and menu navigation, and isolated `/next/manifest.webmanifest` standalone PWA launch metadata.
+- **Polish Markdown notes, Settings numeric editors, notifications, and resource cleanup**: preserve reading-mode todo checkbox auto-save and managed read-only `status.md` rollback under React 19, allow clearing and typing intermediate values in Settings numeric inputs with instant draft discard reset, key Calendar rule history views against stale responses, support `/library`, `/next`, and `ownward://shares` in-app notification targets, and revoke conversation share-card Blob URLs immediately on redraw and close.
+
 ## [4.15.0] — 2026-12-30
 
 - **Switch Codex default Fast directly in the composer and inherit tiers on fork** across Web, iOS, and Android. Toggle the default Fast tier beside the model selector without leaving your conversation, and choose whether a forked Codex session keeps its parent service tier or follows the default setting.

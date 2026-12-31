@@ -57,8 +57,24 @@ enum Config {
         ConnectionLogic.sameOrigin(u, base)
     }
 
+    static let workbenchPaths: Set<String> = [
+        "", "/", "/index.html",
+        "/library", "/library/", "/notes", "/notes/",
+        "/next", "/next/", "/next/library", "/next/library/", "/next/notes", "/next/notes/"
+    ]
+
     static func isWorkbench(_ u: URL) -> Bool {
-        sameOrigin(u) && ["", "/", "/index.html"].contains(u.path)
+        sameOrigin(u) && workbenchPaths.contains(u.path)
+    }
+
+    static func adaptRoute(_ path: String, forCurrent curURL: URL?) -> String {
+        guard let curPath = curURL?.path, (curPath == "/next" || curPath.hasPrefix("/next/")) else {
+            return path
+        }
+        if path.hasPrefix("/?") { return "/next" + path.dropFirst() }
+        if path == "/library" || path.hasPrefix("/library?") { return "/next" + path }
+        if path == "/notes" || path.hasPrefix("/notes?") { return "/next/library" + path.dropFirst(6) }
+        return path
     }
 }
 
@@ -79,7 +95,7 @@ enum Web {
         let desktopScript = """
         (() => {
           if (location.origin !== new URL(\(jsonLiteral(cm.baseURL.absoluteString))).origin ||
-              !["/", "/index.html"].includes(location.pathname)) return;
+              !["/", "/index.html", "/library", "/library/", "/notes", "/notes/", "/next", "/next/", "/next/library", "/next/library/", "/next/notes", "/next/notes/"].includes(location.pathname)) return;
           window.__ownwardDesktop = {
             isDesktop: true,
             mode: \(jsonLiteral(cm.mode.rawValue)),
@@ -291,14 +307,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     /// 站内跳转不整页刷新：优先调前端 window.__ownwardNavigate（支持同路由重聚焦刷新），回退 pushState + popstate；页面未就绪时直接 load
     @objc func openSettings(_ sender: Any?) { route("/?tab=settings") }
     func route(_ path: String) {
-        let targetURL = Config.url(path)
+        let effectivePath = Config.adaptRoute(path, forCurrent: webView.url)
+        let targetURL = Config.url(effectivePath)
         pendingURL = targetURL
         guard isPageReady, let curURL = webView.url, Config.isWorkbench(curURL) else {
             load(targetURL)
             return
         }
         // 地址按 JSON 字符串字面量写进脚本（引号、反斜杠、换行都转义好）
-        guard let data = try? JSONSerialization.data(withJSONObject: [path]), let arr = String(data: data, encoding: .utf8) else { load(targetURL); return }
+        guard let data = try? JSONSerialization.data(withJSONObject: [effectivePath]), let arr = String(data: data, encoding: .utf8) else { load(targetURL); return }
         let lit = String(arr.dropFirst().dropLast())
         let js = """
         (() => {

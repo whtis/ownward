@@ -110,6 +110,17 @@ export function LabsSection() {
     if (!schema.value || !snap.value) return <Loading text="正在读取设置…" />;
     return (
       <div class="nx-set-policy">
+        <div class="nx-set-policy-row" data-lab="nextWorkbench" data-enabled="true">
+          <div>
+            <b>{t("新一代五端统一工作台（/next · React）")}</b>
+            <span>{t("独立路径 /next 上的标准 React 跨端统一界面，与当前旧版并存验证；手机 App 也支持一键切入对比，随时可切回旧版。")}</span>
+          </div>
+          <div class="nx-set-policy-ctl">
+            <a class="nx-btn sm primary" href="/next" data-act="open-next-workbench">
+              {t("打开 /next 新版")} ›
+            </a>
+          </div>
+        </div>
         {LAB_EXPERIMENTS.map((exp) => {
           const on = currentVal(exp);
           const busy = savingId === exp.id;

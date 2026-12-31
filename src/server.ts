@@ -37,6 +37,8 @@ import { privateGatePolicy, privateGateScript, privateShareViewer, shareLoginRes
 
 /** 前端（web/，Preact + Bun 打包）的构建产物；见 scripts/build-web.ts。它就是 / */
 export const WEB_DIST = join(ROOT, "web", "dist");
+/** 新一代五端统一前端（web-next/，React 19 + Bun 打包）的构建产物；独立挂载于 /next，与 / 并存验证 */
+export const WEB_NEXT_DIST = join(ROOT, "web-next", "dist");
 /** 不经打包器、原样在根上提供的静态文件（皮肤 token style.css、英文词典 i18n-en.js / i18n.js、PWA 清单与图标、策略扩展页 strategy.html） */
 export const WEB_PUBLIC = join(ROOT, "web", "public");
 const UI_SESSION_COOKIE = "ownward_ui_session";
@@ -101,22 +103,37 @@ export type WebStaticHit =
   | { kind: "missing-dist" };
 
 /** 页面与静态资产的路由（纯函数，src/web-routes.test.ts 测）：
- *  - `/`、`/index.html`（任意 query）→ dist/index.html（shell：调用方按 config.lang 改写 <html lang>、发 ui_session cookie）
- *  - `/<名>.<后缀>` 单段 → 先找 dist（main.js / boot.js / main.css / chunk-*.js），找不到再看 web/public/（style.css、i18n-en.js、
- *    i18n.js、icon.svg、manifest.webmanifest）；别的一律 null（404）
- *  单段文件名正则本身排除 / 和 ..；两个目录内再各做一次「解析后必须落在目录内」。dist 没建出来时 `/` 回 missing-dist，不假装有页面。 */
-export function webStaticRoute(pathname: string, opts: { distRoot?: string; publicRoot?: string; exists?: (f: string) => boolean } = {}): WebStaticHit | null {
-  const dist = opts.distRoot ?? WEB_DIST, pub = opts.publicRoot ?? WEB_PUBLIC, exists = opts.exists ?? existsSync;
+ *  - `/`、`/index.html`、`/library` → dist/index.html（Preact 旧版壳）
+ *  - `/next`、`/next/` → nextDist/index.html（React 19 新一代跨端统一工作台壳）
+ *  - `/next/<名>.<后缀>` 单段 → 先找 nextDist（main.js / boot.js / main.css / chunk-*.js），找不到再看 web/public/
+ *  - `/<名>.<后缀>` 单段 → 先找 dist，找不到再看 web/public/；别的一律 null（404）
+ *  单段文件名正则本身排除 / 和 ..；所有目录内再各做一次「解析后必须落在目录内」。dist 没建出来时回 missing-dist，不假装有页面。 */
+export function webStaticRoute(pathname: string, opts: { distRoot?: string; nextDistRoot?: string; publicRoot?: string; exists?: (f: string) => boolean } = {}): WebStaticHit | null {
+  const dist = opts.distRoot ?? WEB_DIST, nextDist = opts.nextDistRoot ?? WEB_NEXT_DIST, pub = opts.publicRoot ?? WEB_PUBLIC, exists = opts.exists ?? existsSync;
   if (pathname === "/" || pathname === "/index.html" || pathname === "/library" || pathname === "/library/") {
     const file = join(dist, "index.html");
     return exists(file) ? { kind: "file", file, mime: STATIC_MIME.html, shell: true } : { kind: "missing-dist" };
   }
+  if (pathname === "/next" || pathname === "/next/" || pathname === "/next/library" || pathname === "/next/library/") {
+    const file = join(nextDist, "index.html");
+    return exists(file) ? { kind: "file", file, mime: STATIC_MIME.html, shell: true } : { kind: "missing-dist" };
+  }
+  const inside = (root: string, rel: string) => { const r = resolve(root), f = resolve(r, rel); return f.startsWith(r + sep) ? f : null; };
+  if (pathname.startsWith("/next/")) {
+    const sub = pathname.slice("/next/".length);
+    const nm = /^([\w-][\w.-]*)\.(js|css|svg|png|ico|woff2|webmanifest|json|map)$/.exec(sub);
+    if (!nm) return null;
+    const inNext = inside(nextDist, sub);
+    if (inNext && exists(inNext)) return { kind: "file", file: inNext, mime: STATIC_MIME[nm[2]] };
+    const inPublic = inside(pub, sub);
+    if (inPublic && exists(inPublic)) return { kind: "file", file: inPublic, mime: STATIC_MIME[nm[2]] };
+    return null;
+  }
   const m = /^([\w-][\w.-]*)\.(js|css|html|svg|png|ico|woff2|webmanifest|json|map)$/.exec(pathname.slice(1));
   if (!m) return null;
-  const inside = (root: string) => { const r = resolve(root), f = resolve(r, pathname.slice(1)); return f.startsWith(r + sep) ? f : null; };
-  const inDist = inside(dist);
+  const inDist = inside(dist, pathname.slice(1));
   if (inDist && m[2] !== "html" && exists(inDist)) return { kind: "file", file: inDist, mime: STATIC_MIME[m[2]] };
-  const inPublic = inside(pub);
+  const inPublic = inside(pub, pathname.slice(1));
   if (inPublic && exists(inPublic)) return { kind: "file", file: inPublic, mime: STATIC_MIME[m[2]] };
   return null;
 }
@@ -1041,7 +1058,7 @@ async function tryServeShareRoute(
   return new Response(req.method === "HEAD" ? null : resolved.bin, { headers });
 }
 
-export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 4517 }: { webDist?: string; port?: number } = {}) {
+export function startServer({ webDist = WEB_DIST, webNextDist = WEB_NEXT_DIST, port = cfg.dashboard?.port || 4517 }: { webDist?: string; webNextDist?: string; port?: number } = {}) {
   const listenAll = cfg.dashboard?.listen === "all";
   const apiToken = listenAll ? loadApiToken() : "";
   const browserSessionKey = randomBytes(32);
@@ -1274,10 +1291,10 @@ location.replace(next.href);
         nextQuery.set("tab", "notes");
         return new Response(null, { status: 302, headers: { Location: `/library?${nextQuery.toString()}`, "Cache-Control": "no-cache" } });
       }
-      // / = 前端（web/dist），根上单段文件 dist → web/public。路由表在 webStaticRoute（有单测）。
+      // / = 前端（web/dist），/next = 新一代跨端统一工作台（web-next/dist），单段文件回退 web/public。路由表在 webStaticRoute（有单测）。
       // 鉴权与上面的 Host/Origin 校验对它们同样生效
       if (req.method === "GET" || req.method === "HEAD") {
-        const hit = webStaticRoute(p, { distRoot: webDist });
+        const hit = webStaticRoute(p, { distRoot: webDist, nextDistRoot: webNextDist });
         if (hit?.kind === "missing-dist") {
           return new Response(`<!doctype html><meta charset="utf-8"><title>Ownward</title>${BRAND_FAVICON_LINK_TAG}<p>工作台前端还没构建：在 Ownward 源码目录跑 <code>bun run build:web</code>（或重新运行 <code>./install.sh</code>）。</p>`,
             { status: 503, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
@@ -1396,6 +1413,7 @@ location.replace(next.href);
           version: snap.version,
           build: snap.build,
           assistantName: snap.assistantName,
+          nextWorkbench: existsSync(join(webNextDist, "index.html")),
         }), { status: 200, headers });
       }
       if (req.method === "POST" && p === "/api/auth/logout") {

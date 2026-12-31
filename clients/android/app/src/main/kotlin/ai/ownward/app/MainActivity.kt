@@ -31,6 +31,7 @@ import ai.ownward.app.ui.SetupScreen
 import ai.ownward.app.ui.SourcesScreen
 import ai.ownward.app.ui.TaskDetailScreen
 import ai.ownward.app.ui.TodayScreen
+import ai.ownward.app.ui.UnifiedNextScreen
 import ai.ownward.app.ui.UpdateBottomPill
 import ai.ownward.app.ui.UpdateBottomSheet
 import ai.ownward.app.ui.WorkScreen
@@ -269,10 +270,24 @@ private fun MainShell(
         }
     }
 
-    LaunchedEffect(link) {
+    val useUnifiedNext by app.settings.useUnifiedNextWorkbench.collectAsState(initial = false)
+    var pendingNextWebPath by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(link, useUnifiedNext) {
         val l = link ?: return@LaunchedEffect
-        parseAppLink(l)?.let(navigateAppRoute)
-        onLinkConsumed()
+        val parsed = parseAppLink(l)
+        if (useUnifiedNext && parsed != null) {
+            pendingNextWebPath = when (parsed) {
+                AppRoute.Today -> "/next?tab=today"
+                is AppRoute.TodayDraft -> "/next?tab=today&draft=" + navEnc(parsed.draftKey)
+                is AppRoute.Decision -> "/next?tab=work&item=" + navEnc(parsed.taskId)
+                is AppRoute.Item -> "/next?tab=work&item=" + navEnc(parsed.id)
+            }
+            onLinkConsumed()
+        } else {
+            parsed?.let(navigateAppRoute)
+            onLinkConsumed()
+        }
     }
 
     val backStack by nav.currentBackStackEntryAsState()
@@ -287,6 +302,76 @@ private fun MainShell(
     var showApprovalSheet by remember { mutableStateOf(false) }
     var showNewSheet by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val suppressedTaskId = if (!useUnifiedNext && currentRoute == TASK_ROUTE) backStack?.arguments?.getString("id") else null
+    val currentSuppressed by androidx.compose.runtime.rememberUpdatedState(suppressedTaskId)
+    LaunchedEffect(client) {
+        while (true) {
+            try {
+                client.events().collect { (ev, data) ->
+                    if (ev != "decision") return@collect
+                    val fresh = approvalCenter.onDecisionEvent(data) ?: return@collect
+                    if (fresh.workItemId == "" && (fresh.taskId == currentSuppressed || fresh.sessionId == currentSuppressed)) return@collect
+                    notifyNewDecision(context, ai.ownward.app.ui.pendingSentence(fresh))
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            kotlinx.coroutines.delay(3000)
+        }
+    }
+
+    if (useUnifiedNext) {
+        UnifiedNextScreen(
+            client = client,
+            config = config,
+            pendingWebPath = pendingNextWebPath,
+            onConsumedPendingWebPath = { pendingNextWebPath = null },
+            onExitToLegacy = { target ->
+                scope.launch {
+                    app.settings.setUseUnifiedNextWorkbench(false)
+                }
+                val item = target.item.orEmpty()
+                val dest = when (target.tab) {
+                    "today" -> "today"
+                    "roles" -> "roles"
+                    "notes" -> "notes"
+                    "settings" -> "settings"
+                    "plugins" -> if (item == "sources") "sources" else "more"
+                    "more" -> "more"
+                    else -> when {
+                        item.startsWith("role:") || item == "roles" -> "roles"
+                        item.startsWith("as:") -> assistantRoute(item.removePrefix("as:"))
+                        item.isNotEmpty() && item != "assistant" && !item.startsWith("new:") && !item.startsWith("pr:") ->
+                            appRouteNav(AppRoute.Item(item, "chat"))
+                        else -> "assistant"
+                    }
+                }
+                if (dest in TAB_ROUTES) {
+                    nav.navigate(dest) {
+                        popUpTo(graphRoot) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                } else if (dest.startsWith("task/") || dest.startsWith("assistant/")) {
+                    val root = if (dest.startsWith("task/")) "work" else "assistant"
+                    nav.navigate(root) {
+                        popUpTo(graphRoot) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                    nav.navigate(dest) { launchSingleTop = true }
+                } else {
+                    nav.navigate("more") {
+                        popUpTo(graphRoot) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                    nav.navigate(dest) { launchSingleTop = true }
+                }
+            },
+        )
+        return
+    }
 
     Poller(key = "main-approval-center") { approvalCenter.tick() }
     Poller(key = "main-work-badge") {
@@ -297,7 +382,6 @@ private fun MainShell(
         30_000L
     }
 
-    val suppressedTaskId = if (currentRoute == TASK_ROUTE) backStack?.arguments?.getString("id") else null
     val visibleApprovals = remember(approvalCenter.pending, suppressedTaskId) {
         approvalCenter.pending.filter { it.workItemId != "" || (it.taskId != suppressedTaskId && it.sessionId != suppressedTaskId) }
     }
@@ -336,22 +420,6 @@ private fun MainShell(
     LaunchedEffect(updateCode, pillVisible) {
         if (pillVisible) kotlinx.coroutines.delay(5_000L)
         pillVisible = false
-    }
-    val currentSuppressed by androidx.compose.runtime.rememberUpdatedState(suppressedTaskId)
-    LaunchedEffect(client) {
-        while (true) {
-            try {
-                client.events().collect { (ev, data) ->
-                    if (ev != "decision") return@collect
-                    val fresh = approvalCenter.onDecisionEvent(data) ?: return@collect
-                    if (fresh.workItemId == "" && (fresh.taskId == currentSuppressed || fresh.sessionId == currentSuppressed)) return@collect
-                    notifyNewDecision(context, ai.ownward.app.ui.pendingSentence(fresh))
-                }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-            }
-            kotlinx.coroutines.delay(3000)
-        }
     }
 
     CompositionLocalProvider(LocalHazeState provides hazeState, ai.ownward.app.ui.LocalLibraryBase provides client.absUrl("")) {

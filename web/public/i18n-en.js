@@ -5317,4 +5317,8 @@ window.I18N_EN = {
 "用于新会话和分叉，已有会话保留原档位":"Applies to new conversations and forks. Existing conversations keep their tier",
 "正在保存 Fast 设置，请稍候":"Saving Fast settings. Please wait",
 "Fast 已保存，但设置状态刷新失败，请刷新页面":"Fast was saved, but settings could not refresh. Please reload the page",
+"新一代五端统一工作台（/next · React）":"Next-Gen Unified Multi-Client Workbench (/next · React)",
+"独立路径 /next 上的标准 React 跨端统一界面，与当前旧版并存验证；手机 App 也支持一键切入对比，随时可切回旧版。":"Standard React unified interface served separately at /next alongside the legacy UI; mobile apps can also switch in to compare and return anytime.",
+"打开 /next 新版":"Open /next",
+"导出文件未保存，已保留原规则":"Export not saved; existing rules kept",
 };

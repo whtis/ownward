@@ -3,7 +3,7 @@
 // ③ 已记住的授权一张表：范围 · 命令模式 · 角色·项目 · 批于（在哪件事里批的，链到那件事）· 撤销；「导出旧规则并清空」只动 W6 之前
 //    不知道来源的那些（legacyRules）；④ 最近已决定（审计尾巴）。撤销只影响之后的请求。
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
@@ -85,11 +85,8 @@ function Policy() {
         </Row>
         <Row title="Codex 预审" pointers={[P.precheck, P.timeout]} desc="请求到你之前先让 Codex 判一次风险，结果写在坞的「为什么问你」里">
           <Switch pointer={P.precheck} label="Codex 预审" />
-          {/* 超时也走同一份草稿（评审 L1）；1–600 整数秒的范围由服务端校验，错了底部条写「需要处理」。解析不了的输入退回当前值 */}
-          <label class="nx-set-policy-num">{t("超时（秒）")}
-            <input class="nx-set-input" type="text" inputMode="numeric" data-ptr={P.timeout} disabled={frozen.value} value={String(timeout)} spellcheck={false}
-              onChange={(e) => { const el = e.currentTarget as HTMLInputElement, n = Number(el.value.trim()); if (el.value.trim() !== "" && Number.isFinite(n)) setField(P.timeout, n); else el.value = String(timeout); }} />
-          </label>
+          {/* 超时也走同一份草稿（评审 L1）；1–600 整数秒的范围由服务端校验，错了底部条写「需要处理」。解析不了的输入在失焦/回车时退回当前值，编辑中途允许清空重输 */}
+          <TimeoutInput timeout={Number(timeout)} disabled={frozen.value} onCommit={(n) => setField(P.timeout, n)} />
           <span class="nx-dim">{t("预审引擎固定为 Codex")}</span>
         </Row>
         <Row title="手机胶囊一键放行" pointers={[P.quick]} desc="开着时，手机工作列表底部的胶囊对策略判「问」且非高危的请求给「允许一次」；关掉后胶囊只给「看」，进卡片再批。高危永远只给「看」">
@@ -104,8 +101,71 @@ function Policy() {
   return <Panel title="策略" desc="改完点底部「审阅并应用」：批准后 Ownward 事务化重启，重启完才生效">{body}</Panel>;
 }
 
-/** 导出：浏览器下载一份 JSON（happy-dom / 旧浏览器没有 createObjectURL 就退成 data: 链接） */
-export function downloadJson(name: string, text: string) {
+function TimeoutInput({ timeout, disabled, onCommit }: { timeout: number; disabled: boolean; onCommit: (n: number) => void }) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const timeoutRef = useRef(timeout);
+  timeoutRef.current = timeout;
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+  const prevTimeout = useRef(timeout);
+  useEffect(() => {
+    if (prevTimeout.current !== timeout) {
+      prevTimeout.current = timeout;
+      setEditing((cur) => (cur !== null && cur.trim() !== "" && Number(cur.trim()) === timeout ? cur : null));
+    }
+  }, [timeout]);
+  const finish = (raw: string, el?: HTMLInputElement | null) => {
+    const trimmed = raw.trim();
+    const n = Number(trimmed);
+    if (trimmed !== "" && Number.isFinite(n)) onCommitRef.current(n);
+    else if (el) el.value = String(timeoutRef.current);
+    setEditing(null);
+  };
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const onNativeChange = () => finish(el.value, el);
+    el.addEventListener("change", onNativeChange);
+    return () => el.removeEventListener("change", onNativeChange);
+  }, []);
+  return (
+    <label class="nx-set-policy-num">{t("超时（秒）")}
+      <input
+        ref={inputRef}
+        class="nx-set-input"
+        type="text"
+        inputMode="numeric"
+        data-ptr={P.timeout}
+        disabled={disabled}
+        value={editing ?? String(timeout)}
+        spellcheck={false}
+        onInput={(e) => {
+          const raw = (e.currentTarget as HTMLInputElement).value;
+          setEditing(raw);
+          const trimmed = raw.trim();
+          if (trimmed !== "" && trimmed !== "-" && !/\.$/.test(trimmed)) {
+            const n = Number(trimmed);
+            if (Number.isFinite(n)) onCommit(n);
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.isComposing && editing !== null) finish(editing, e.currentTarget as HTMLInputElement);
+        }}
+        onBlur={(e) => {
+          if (editing !== null) finish((e.currentTarget as HTMLInputElement).value, e.currentTarget as HTMLInputElement);
+        }}
+      />
+    </label>
+  );
+}
+
+/** 导出：浏览器下载一份 JSON（若宿主 App 注入了原生保存器则优先等待其完成；happy-dom / 旧浏览器退成 data: 链接） */
+export function downloadJson(name: string, text: string): void | boolean | Promise<boolean> {
+  const win = typeof window !== "undefined" ? (window as unknown as { __ownwardSaveExport?: (n: string, mime: string, body: string, isBase64: boolean) => Promise<boolean> }) : null;
+  if (win && typeof win.__ownwardSaveExport === "function") {
+    return win.__ownwardSaveExport(name, "application/json", text, false);
+  }
   const a = document.createElement("a");
   let url = "";
   try { url = URL.createObjectURL(new Blob([text], { type: "application/json" })); } catch { url = `data:application/json;charset=utf-8,${encodeURIComponent(text)}`; }
@@ -139,7 +199,11 @@ function Rules() {
       ok: t("导出并清空"), danger: true,
     });
     if (!ok) return;
-    io.download(`approval-rules-legacy-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ exportedAt: new Date().toISOString(), rules: legacy }, null, 2));
+    const saved = await io.download(`approval-rules-legacy-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ exportedAt: new Date().toISOString(), rules: legacy }, null, 2));
+    if (saved === false) {
+      toast(t("导出文件未保存，已保留原规则"), "bad");
+      return;
+    }
     await revokeMany(legacy.map((r) => r.id));
   };
   const revokeAll = async () => {
